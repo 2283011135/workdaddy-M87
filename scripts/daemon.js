@@ -683,8 +683,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.0.11';
-const DAEMON_BUILD_ID = 'release-5.2.0.11-official-space-groups';
+const DAEMON_VERSION = '5.2.0.10';
+const DAEMON_BUILD_ID = 'release-5.2.0.10-local.2';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -907,13 +907,12 @@ async function selectCdpPort(logFn = log) {
  * 面板红点提示 → 用户点更新 → daemon 下载 dmg + SHA-256 校验 → 挂载拷贝出新 app →
  * 写 apply-update.sh 由独立脚本接管替换（运行中的 app 无法自删，必须由外部脚本完成）→ relaunch。
  */
-const UPDATE_REPO = process.env.WBSWITCH_UPDATE_REPO || '2283011135/workdaddy-M87';
+const UPDATE_REPO = process.env.WBSWITCH_UPDATE_REPO || 'M87shaonv/workdaddy-M87';
 // Gitee 镜像的 owner 与 GitHub 不同（Gitee 账号为 M87monster），必须单独指定；
 // 之前默认复用 GitHub 仓库名，导致 Gitee 源每次都是 404。
 const UPDATE_GITEE_REPO = process.env.WBSWITCH_GITEE_REPO || 'M87monster/workdaddy-M87';
-// 远程更新源为本仓库（2283011135/workdaddy-M87）的 GitHub Releases：
-// 只有 Release tag 版本严格高于 DAEMON_VERSION 才会提示更新，安装包与
-// SHA256SUMS.txt 全部由本仓库发布流水线生成，不读取任何第三方地址。
+// 更新检查跟随上游仓库（M87shaonv/workdaddy-M87）：需要随时关注原仓库的新功能
+// 本仓库的包基于上游源码重打包并带端口修复，直接覆盖安装会退回上游原版
 // 更新源降级链：GitHub 优先，请求失败（超时/非 200/解析失败）自动降级 Gitee 国内镜像。
 // 检测与下载始终使用同一个源；下载 URL 只允许从这两个白名单 origin 派生，不信任响应里的任意 URL。
 // 注意：Gitee 仓库可能暂时没有发布任何 Release，此时接口返回 404。404 属于
