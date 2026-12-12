@@ -120,7 +120,12 @@ test('四产品三端图标进入构建，面板内嵌图标与源文件同步',
   const embedded = inject.match(/class="wbs-about-logo" src="data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)"/);
   assert.ok(embedded, '面板关于页缺少内嵌图标');
   const iconSource = fs.readFileSync(path.join(repoRoot, 'scripts/assets/workdaddy-app-icon-source.svg'));
-  assert.equal(Buffer.from(embedded[1], 'base64').toString(), iconSource.toString(), '面板内嵌图标必须与图标源一致');
+  // 换行符随检出平台变化：比较图标内容前必须归一化，否则只有 Windows 检出差能通过。
+  assert.equal(
+    Buffer.from(embedded[1], 'base64').toString().replace(/\r\n/g, '\n'),
+    iconSource.toString().replace(/\r\n/g, '\n'),
+    '面板内嵌图标必须与图标源一致'
+  );
 });
 
 test('macOS 无预置壳时用模板生成可构建应用', () => {

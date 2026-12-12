@@ -14,7 +14,11 @@ function readSource(name) {
 const daemon = readSource('daemon.js');
 const block = daemon.match(/\/\/ __wbsInjectionTargetBlockStart([\s\S]*?)\/\/ __wbsInjectionTargetBlockEnd/);
 assert.ok(block, 'daemon injection-target pure-function block must exist');
-const context = { URL, path, process };
+// Windows 盘符路径必须按 win32 语义解析：POSIX 的 path.dirname 会把 C:\... 算成 "."。
+const pathForVm = Object.assign(Object.create(path), {
+  dirname: (value) => (/^[A-Za-z]:[\\/]/.test(String(value)) || String(value).includes('\\') ? path.win32.dirname(value) : path.dirname(value)),
+});
+const context = { URL, path: pathForVm, process };
 vm.createContext(context);
 vm.runInContext(block[1], context);
 
