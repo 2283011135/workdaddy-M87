@@ -156,6 +156,10 @@ function Write-ApplyFailure {
     [bool]$RollbackSucceeded = $false
   )
   if (-not $script:Attempt) { return }
+  # 阶段名必须落在 update-service.js 的 UPDATE_STAGES 里：面板按枚举查文案与百分比，
+  # 未知值（早退分支的 identity/boundary/profile 之类）会让安装面板出现空白阶段。
+  # 早退统一归入 precheck，具体原因由 errorCode 区分。
+  if (-not $script:StageTimeoutMs.ContainsKey($Stage)) { $Stage = 'precheck' }
   $retryable = $false
   $manualRequired = $true
   if ($ErrorCode -in @('timeout', 'directory-busy', 'spawn-error', 'install-failed') -and $RollbackSucceeded) {
@@ -235,20 +239,20 @@ try {
   $isElevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
   $env:WBSWITCH_PRIVILEGE_MODE = if ($isElevated) { 'elevated' } else { 'standard' }
 } catch {
-  Write-ApplyFailure -Stage 'identity' -ErrorCode 'permission-denied' -Message '无法确认当前 PowerShell 的 Windows 权限模式'
+  Write-ApplyFailure -Stage 'precheck' -ErrorCode 'identity-unavailable' -Message '无法确认当前 PowerShell 的 Windows 权限模式'
   [Console]::Error.WriteLine('无法确认当前 PowerShell 的 Windows 权限模式；更新已停止。')
   exit 5
 }
 
 $ErrorActionPreference = 'Stop'
 try { . (Join-Path $PSScriptRoot 'windows-process-boundary.ps1') } catch {
-  Write-ApplyFailure -Stage 'boundary' -ErrorCode 'permission-denied' -Message "无法加载 Windows 进程身份边界: $($_.Exception.Message)"
+  Write-ApplyFailure -Stage 'precheck' -ErrorCode 'boundary-unavailable' -Message "无法加载 Windows 进程身份边界: $($_.Exception.Message)"
   [Console]::Error.WriteLine('无法加载 Windows 进程身份边界；更新已停止。')
   exit 5
 }
 if ([string]::IsNullOrWhiteSpace($Profile) -or $Profile -eq '__WBS_DEFAULT_PROFILE__') { $Profile = 'workbuddy-cn' }
 if ($Profile -notin @('workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl')) {
-  Write-ApplyFailure -Stage 'profile' -ErrorCode 'unknown' -Message "Unknown client profile $Profile"
+  Write-ApplyFailure -Stage 'precheck' -ErrorCode 'unknown-profile' -Message "Unknown client profile $Profile"
   exit 1
 }
 $productName = (@{'workbuddy-cn'='WorkDaddy'; 'workbuddy-ai'='WorkDaddy AI'; 'codebuddy-cn'='CodeDaddy CN'; 'codebuddy-intl'='CodeDaddy'})[$Profile]
@@ -311,11 +315,19 @@ function Wait-ApplyDaemonReady {
     }
   }
   $candidatePorts = @($candidatePorts | Sort-Object -Unique)
+  # /api/status 的公开分支已不返回 pid / cdp 端口，安装期的身份核对必须带 token
+  # 走鉴权分支，否则 Assert-DaemonStatusIdentity 会一直判定未就绪直到超时回滚。
+  $statusHeaders = @{}
+  $statusTokenFile = Join-Path $DataDir '.api-token'
+  if (Test-Path -LiteralPath $statusTokenFile -PathType Leaf) {
+    $statusToken = Get-Content -LiteralPath $statusTokenFile -Raw -ErrorAction SilentlyContinue
+    if ($statusToken) { $statusHeaders['X-WorkDaddy-Token'] = $statusToken.Trim() }
+  }
   $lastProbeError = ''
   while ([DateTimeOffset]::UtcNow -lt $Deadline) {
     foreach ($probePort in $candidatePorts) {
       try {
-        $status = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/api/status" -f $probePort) -Method Get -TimeoutSec 2
+        $status = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/api/status" -f $probePort) -Method Get -Headers $statusHeaders -TimeoutSec 2
         [void](Assert-DaemonStatusIdentity `
           -Status $status `
           -Port ([int]$probePort) `
@@ -344,7 +356,21 @@ function Rollback-App {
   try {
     Stop-WatchdogAndPort
     Stop-WorkBuddyForUpdate
-    if (Test-Path -LiteralPath $TargetDir) { Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction Stop }
+    if (Test-Path -LiteralPath $TargetDir) {
+      # 新版 launcher 可能刚被拉起，cmd/node 退出与句柄释放有延迟；一次删除
+      # 失败就放弃回滚会把安装目录留在「部分文件已被删」的不可用状态。
+      $removed = $false
+      for ($i = 0; $i -lt 20; $i++) {
+        try {
+          Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction Stop
+          $removed = $true
+          break
+        } catch {
+          Start-Sleep -Milliseconds 500
+        }
+      }
+      if (-not $removed) { throw "无法删除新版本安装目录: $TargetDir" }
+    }
     if (-not (Test-Path -LiteralPath $OldDir)) { throw '旧版本备份不存在，无法回滚' }
     Move-Item -LiteralPath $OldDir -Destination $TargetDir -Force -ErrorAction Stop
     $daemonText = Get-Content -LiteralPath (Join-Path $TargetDir 'scripts\daemon.js') -Raw
@@ -356,9 +382,9 @@ function Rollback-App {
     $oldLauncher = Join-Path $TargetDir 'scripts\launcher.cmd'
     $oldLauncherVbs = Join-Path $TargetDir 'scripts\launcher-hidden.vbs'
     if (Test-Path -LiteralPath $oldLauncherVbs) {
-      Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $oldLauncherVbs + '"') -WorkingDirectory (Split-Path $oldLauncher) -ErrorAction Stop | Out-Null
+      Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $oldLauncherVbs + '"') -WorkingDirectory $env:TEMP -ErrorAction Stop | Out-Null
     } elseif (Test-Path -LiteralPath $oldLauncher) {
-      Start-Process -FilePath $oldLauncher -WorkingDirectory (Split-Path $oldLauncher) -ErrorAction Stop | Out-Null
+      Start-Process -FilePath $oldLauncher -WorkingDirectory $env:TEMP -ErrorAction Stop | Out-Null
     } else {
       throw '旧版本 launcher 不存在，无法启动回滚服务'
     }
@@ -504,9 +530,9 @@ try {
   $launcherVbs = Join-Path $AppDir 'scripts\launcher-hidden.vbs'
   Set-ApplyStage 'restart'
   if (Test-Path -LiteralPath $launcherVbs) {
-    $started = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $launcherVbs + '"') -WorkingDirectory (Split-Path $launcher) -PassThru -ErrorAction Stop
+    $started = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $launcherVbs + '"') -WorkingDirectory $env:TEMP -PassThru -ErrorAction Stop
   } else {
-    $started = Start-Process -FilePath $launcher -WorkingDirectory (Split-Path $launcher) -PassThru -ErrorAction Stop
+    $started = Start-Process -FilePath $launcher -WorkingDirectory $env:TEMP -PassThru -ErrorAction Stop
   }
   Write-ApplyLog "已启动新版 launcher pid=$($started.Id)，等待 daemon"
   Set-ApplyStage 'verify'
@@ -553,9 +579,9 @@ try {
       $fallbackLauncher = Join-Path $AppDir 'scripts\launcher.cmd'
       $fallbackVbs = Join-Path $AppDir 'scripts\launcher-hidden.vbs'
       if (Test-Path -LiteralPath $fallbackVbs) {
-        Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $fallbackVbs + '"') -WorkingDirectory (Split-Path $fallbackLauncher) -ErrorAction Stop | Out-Null
+        Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $fallbackVbs + '"') -WorkingDirectory $env:TEMP -ErrorAction Stop | Out-Null
       } elseif (Test-Path -LiteralPath $fallbackLauncher) {
-        Start-Process -FilePath $fallbackLauncher -WorkingDirectory (Split-Path $fallbackLauncher) -ErrorAction Stop | Out-Null
+        Start-Process -FilePath $fallbackLauncher -WorkingDirectory $env:TEMP -ErrorAction Stop | Out-Null
       } else {
         throw '当前安装目录没有可恢复的 launcher'
       }

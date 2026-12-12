@@ -222,7 +222,24 @@ if [ "${STAGED_WALLPAPER_COUNT:-0}" -le 0 ] || [ ! -s "$STAGE/scripts/builtin/ne
 fi
 cp "$NATIVE_LAUNCHER" "$STAGE/WorkDaddyLauncher.exe"
 printf '%s\n' "$PROFILE" > "$STAGE/scripts/profile-id.txt"
+# 3.2c) 许可与归属：NOTICE 里第三方 MIT 声明要求「must be included in every
+#       distributed copy」，便携包与安装包都必须带，不能只放在源码仓库。
+for license_file in NOTICE LICENSE LICENSE.AGPL-3.0.txt; do
+  if [ ! -s "$license_file" ]; then
+    echo "错误：缺少许可文件 ${license_file}（分发物必须携带）" >&2
+    exit 2
+  fi
+  cp "$license_file" "$STAGE/$license_file"
+  test -s "$STAGE/$license_file"
+done
+echo "==> 许可文件: NOTICE + LICENSE + LICENSE.AGPL-3.0.txt"
 echo "==> 原生入口: WorkDaddyLauncher.exe (${PROFILE})"
+# 仓库根目录的本地启动器同步为本次构建产物：直接双击根目录 EXE 的用户也应拿到
+# 最新逻辑和图标。根目录 EXE 被 .gitignore 忽略，只作本地入口，不进入发布物。
+if [ "$PROFILE" = "workbuddy-cn" ]; then
+  cp "$NATIVE_LAUNCHER" "$DIR/WorkDaddyLauncher.exe" 2>/dev/null \
+    || echo "==> 根目录启动器正在运行，跳过同步"
+fi
 # Windows cmd.exe expects CRLF in batch files.  Normalise every staged .cmd
 # after copying so a source edit made on macOS cannot leave a mixed-ending
 # launcher that silently stops before invoking Node.
@@ -368,6 +385,8 @@ if [ ! -f "$ICON_SRC" ]; then
 fi
 if [ -f "$ICON_SRC" ]; then
   cp "$ICON_SRC" "$STAGE/scripts/WorkDaddy.ico"
+  # 旧版 1.2.23 图标只作源码树回退；打包后删除，避免安装器按文件名挑到旧图标。
+  rm -f "$STAGE/scripts/WorkDaddy-1.2.23.ico"
   echo "==> 内置 logo 图标: ${ICON_SRC#"$DIR"/} -> scripts/WorkDaddy.ico"
 else
   echo "==> 警告: 未找到 WorkDaddy.ico，桌面图标将回退为 cmd 默认"
@@ -521,24 +540,21 @@ for root, _dirs, files in os.walk(stage):
             open(path, 'wb').write(prefix + updated.encode('utf-8'))
             touched += 1
 print('==> renamed entries + patched %d script files' % touched)
-
-# 面板文案品牌化：inject.js 的 i18n 表里长期把品牌写成 WorkDaddy，CodeDaddy 包里
-# 用户会在面板看到"WorkDaddy 主题""通过 WorkDaddy 启动"之类的错品牌文案。
-# WorkDaddyAutomationRepository 是对外协议关键词（仓库描述必须原样），必须保护。
-inject_path = os.path.join(stage, 'scripts', 'inject.js')
-if base != 'WorkDaddy' and os.path.exists(inject_path):
-    raw = open(inject_path, 'rb').read()
-    text = raw.decode('utf-8-sig')
-    repo_token = '\x00WBS_REPO_TOKEN\x00'
-    ai_token = '\x00WBS_AI_TOKEN\x00'
-    text = text.replace('WorkDaddyAutomationRepository', repo_token)
-    text = text.replace('WorkDaddy AI', ai_token)
-    text = re.sub(r'WorkDaddy', brand, text)
-    text = text.replace(ai_token, brand).replace(repo_token, 'WorkDaddyAutomationRepository')
-    prefix = b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b''
-    open(inject_path, 'wb').write(prefix + text.encode('utf-8'))
-    print('==> 面板品牌化: WorkDaddy -> %s' % brand)
 PY
+fi
+# 3.3.3b) 面板文案品牌化：只替换展示文案，协议标识（请求头名 / 仓库关键词）必须原样。
+#         早先这里是整体 re.sub(r'WorkDaddy', brand)，结果 WorkDaddy AI 包里
+#         'X-WorkDaddy-Token' 被换成 'X-WorkDaddy AI-Token'——HTTP 头名不允许空格，
+#         浏览器直接抛 "TypeError: Failed to execute 'fetch' on 'Window': Invalid name"，
+#         面板所有接口全挂（初始化设置点确定就报这个错）；CodeDaddy 包则是头名漂移成
+#         'X-CodeDaddy-Token'，daemon 仍只认原头名，全部 401。改由 brand-panel.js
+#         做「保护协议标识 + 校验头名」，失败即终止打包，不产出残包。
+if [ "${FILE_BASE}" != "WorkDaddy" ]; then
+  if ! node scripts/brand-panel.js "$(winpath "$STAGE/scripts/inject.js")" "${FILE_BASE}" "${PACKAGE_APP_NAME:-$FILE_BASE}"; then
+    echo "==> ERROR: 面板品牌化失败，已终止打包！" >&2
+    find "$STAGE" -depth -delete 2>/dev/null || rm -rf "$STAGE" || true
+    exit 4
+  fi
 fi
 # 3.3.4) 安装器与便携版共用此暂存树；打包前强制执行同一份资源/版本/更新脚本契约。
 STAGE_ROOT="$STAGE" BUILD_PROFILE="$PROFILE" BUILD_VERSION="$VERSION" node - <<'NODE'

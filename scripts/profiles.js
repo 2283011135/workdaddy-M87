@@ -57,6 +57,18 @@ function sharedDataDir() {
   return path.join(appSupport, 'WorkDaddy');
 }
 
+// WorkBuddy 5.13 起把登录凭据从 CodeBuddyExtension 目录迁移到数据根的 auth/ 下
+// （迁移时留下 <文件名>.migrated 标记），之后官方只读写新位置。继续写旧文件会出现
+// 「面板显示切换成功、客户端账号没变」，而会话归属已迁到目标账号，用户看到会话全部消失。
+// 新位置有文件或迁移标记时优先新位置；未迁移的旧版客户端继续使用旧路径。
+function resolveWorkBuddyAuthFile(dataRoot, legacyFile) {
+  const candidate = path.join(dataRoot, 'auth', path.basename(legacyFile));
+  try {
+    if (fs.existsSync(candidate) || fs.existsSync(candidate + '.migrated')) return candidate;
+  } catch (_) { /* 目录不可读时按旧路径处理 */ }
+  return legacyFile;
+}
+
 const PROFILES = {
   'workbuddy-cn': {
     id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', fileBase: 'WorkDaddy', packageName: 'workdaddy', macBundleId: 'com.workdaddy.launcher', region: 'cn', kind: 'workbuddy', mode: 'agents',
@@ -65,7 +77,7 @@ const PROFILES = {
     // 只探测 workbuddy.exe 会把「客户端正在运行」误判成 false。
     binaryNames: ['WorkBuddy.exe', 'WorkBuddy-app.exe'],
     dataRoot: path.join(home, '.workbuddy'),
-    authFile: path.join(extensionAuth, 'workbuddy-desktop.info'),
+    authFile: resolveWorkBuddyAuthFile(path.join(home, '.workbuddy'), path.join(extensionAuth, 'workbuddy-desktop.info')),
     sessionDb: path.join(home, '.workbuddy', 'workbuddy.db'),
     modelsFile: path.join(home, '.workbuddy', 'models.json'),
     // billing/积分/签到/无感登录 API host（与 auth.domain 一致；国际版为 www.workbuddy.ai）
@@ -80,7 +92,7 @@ const PROFILES = {
     // 部分预览版会复用 WorkBuddy-app.exe，一并探测，避免运行状态误判。
     binaryNames: ['WorkBuddyAI.exe', 'WorkBuddyAI-app.exe', 'WorkBuddy-app.exe'],
     dataRoot: path.join(home, '.workbuddy-ai'),
-    authFile: path.join(extensionAuth, 'workbuddy-desktop-ai.info'),
+    authFile: resolveWorkBuddyAuthFile(path.join(home, '.workbuddy-ai'), path.join(extensionAuth, 'workbuddy-desktop-ai.info')),
     sessionDb: path.join(home, '.workbuddy-ai', 'workbuddy.db'),
     // 模型配置文件：国际版用 ~/.workbuddy-ai/models.json，国内版用 ~/.workbuddy/models.json，
     // 两者独立（勿改共用）。“从 XX 导入”即把另一端文件中的模型合并进本端文件。
@@ -129,6 +141,9 @@ const CAPABILITY_MATRIX = {
     enhance: true,
     sharedPool: true,
     theme: true,
+    // 悬浮机器人外观曾登记为差异项，但四个产品取值完全相同（黑色），
+    // 差异表里放一个 overrides 为空、reason 却描述宿主差异的项只会误导读者。
+    robotStyle: 'black',
   },
   differences: {
     apiTransport: {
@@ -166,15 +181,15 @@ const CAPABILITY_MATRIX = {
       overrides: { 'codebuddy-cn': 'vscode', 'codebuddy-intl': 'vscode' },
       reason: 'WorkBuddy 用 6px 原生滚动条并在悬停时显色；CodeBuddy 是 VS Code 宿主，侧边栏与右侧面板走 .monaco-scrollable-element 自绘滚动条，必须单独收窄、圆角化并改为悬停显示，否则和 WorkDaddy 视觉不一致。',
     },
-    robotStyle: {
-      defaultValue: 'theme',
-      overrides: { 'codebuddy-cn': 'black', 'codebuddy-intl': 'black' },
-      reason: 'CodeBuddy 宿主使用黑色机器人标识；WorkBuddy 机器人跟随当前主题色。',
-    },
     checkin: {
       defaultValue: true,
-      overrides: { 'codebuddy-intl': false },
-      reason: 'CodeBuddy 国际版官方未提供签到活动，不能伪造签到入口或成功状态。',
+      overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
+      reason: '两个国际版官方未提供签到活动，不能伪造签到入口或成功状态。',
+    },
+    modelRateLimitSource: {
+      defaultValue: 'renderer',
+      overrides: { 'codebuddy-cn': 'ide-log', 'codebuddy-intl': 'ide-log' },
+      reason: 'WorkBuddy 的聊天在 renderer 内，限速可以直接从会话 controller 读取；CodeBuddy 的聊天是 IDE 的 vscode-webview，注入页（workbench）发现不到 controller，只能读宿主扩展写在 dataRoot/logs 里的 429 日志。两种来源都写同一张模型限流表，面板展示与刷新行为完全一致。',
     },
     growthDaily: {
       defaultValue: true,
@@ -184,7 +199,7 @@ const CAPABILITY_MATRIX = {
     builtinAutomations: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '内置自动化模板仅在国产生效，国际版没有对应官方服务。',
+      reason: '内置自动化模板只在国产版安装；国际版没有对应官方签到与成长服务，安装后只会反复失败。',
     },
     poolDbName: {
       defaultValue: 'workbuddy.db',
@@ -196,17 +211,40 @@ const CAPABILITY_MATRIX = {
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
       reason: 'WorkBuddy 共享池支持去重；CodeBuddy 当前仅支持归属迁移，不执行去重。',
     },
-    clientName: {
-      defaultValue: 'WorkBuddy',
-      overrides: { 'workbuddy-ai': 'WorkBuddy AI', 'codebuddy-cn': 'CodeBuddy CN', 'codebuddy-intl': 'CodeBuddy' },
-      reason: '面板与共享池弹窗必须显示当前客户端官方名称。',
+    sessionFork: {
+      defaultValue: true,
+      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
+      reason: 'CodeDaddy 宿主（CodeBuddy 5.13 起）自带原生 Fork（分支对话），自建分支入口与宿主重复；且自建实现只操作 WorkBuddy 会话库，CodeDaddy 无法落地。WorkDaddy 保留自建分支。',
+    },
+    sidebarGroups: {
+      defaultValue: true,
+      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
+      reason: '侧边栏分组写入 WorkBuddy 会话库的 spaces 表；CodeBuddy 的会话目录不含该表结构，接口与面板入口一并隐藏。',
+    },
+    softwareRendering: {
+      defaultValue: false,
+      overrides: { 'workbuddy-ai': true },
+      reason: '软件渲染（闪屏兼容）开关只对 WorkDaddy AI 在 Windows 生效；国内 WorkBuddy 与 CodeDaddy 宿主不提供该启动参数。',
+    },
+    clientTempCleanup: {
+      defaultValue: true,
+      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
+      reason: '客户端临时文件清理只针对 WorkBuddy 的数据目录布局；CodeDaddy 是 IDE，临时文件由宿主自身管理，面板不提供清理卡。',
+    },
+    avatarLibrary: {
+      defaultValue: true,
+      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
+      reason: '头像库与毛玻璃机器人选项依赖 WorkDaddy 自绘面板；CodeDaddy 走 IDE 原生输入框与原生外观，没有对应落点。',
     },
   },
 };
 
+// clientName 只有一份事实源：PROFILES.name（宿主官方名称，见上方每个 profile）。
+// 以前差异表里抄了一份同样的字符串，改名时两处必然漂移。
 for (const [profileId, profile] of Object.entries(PROFILES)) {
   const keys = [...Object.keys(CAPABILITY_MATRIX.shared), ...Object.keys(CAPABILITY_MATRIX.differences)];
   profile.capabilities = Object.fromEntries(keys.map((key) => [key, capabilityValue(profileId, key)]));
+  profile.capabilities.clientName = profile.name;
 }
 
 const DMG_LAYOUTS = {
@@ -251,11 +289,11 @@ function productFileBaseFor(profileId) {
 // 新增运行时模块必须进入此清单，避免某个平台继续携带旧壳代码。
 const BUILD_RUNTIME_FILES = [
   'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js',
-  'shared-session-pool.js', 'shared-pool-journal.js', 'search-request.js',
+  'shared-session-pool.js', 'shared-pool-journal.js', 'ownership-migration.js', 'search-request.js',
   'session-search.js', 'account-identity.js', 'session-copy-error.js',
   'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js', 'account-bridge.js',
   'codebuddy-native.js', 'codebuddy-native-recovery.js', 'codebuddy-session-store.js',
-  'codebuddy-files.js', 'toast-runtime.js', 'toast-options.js', 'primary-account.js',
+  'codebuddy-files.js', 'codebuddy-rate-limit-log.js', 'toast-runtime.js', 'toast-options.js', 'primary-account.js',
   'account-credit-cache.js', 'completion-report.js', 'automation-runtime.js',
   'automation-model.js', 'automation-packages.js', 'automation-compatibility.js',
   'automation-transfer.js', 'automation-discovery.js', 'automation-likes.js',
@@ -265,12 +303,13 @@ const BUILD_RUNTIME_FILES = [
   'session-pin-sync.js', 'session-dirty.js', 'session-quarantine.js',
   'third-party-models.js', 'secure-transfer.js', 'session-transfer.js',
   'windows-process-boundary.js', 'windows-installer-launch.js',
-  'windows-startup-recovery.js', 'workbuddy-compat.js', 'inject.js',
+  'windows-startup-recovery.js', 'workbuddy-compat.js', 'inject.js', 'daddy-ui.css',
   'theme-patches.js', 'theme-text-shadow.js', 'wallpaper-rotation.js',
   'wallpaper-video.js', 'rotation-plan.js', 'theme-vars.js', 'credit-segments.js',
   'credit-resource-queries.js', 'credit-request-usage.js', 'credit-history-sync.js',
   'credit-usage-store.js', 'credit-rotation.js', 'token-stats.js', 'growth-active.js',
   'growth-daily.js', 'atomic-file-write.js', 'client-launch-settings.js',
+  'codebuddy-launch-workspace.js',
   'client-temp.js', 'workbuddy-launch-env.js', 'ui-port.js', 'checkin-result.js',
   'lib.js', 'platform.js', 'profiles.js', 'workbuddy-target.js', 'cdp-targets.js',
   'sentry-report.js', 'usage-report.js', 'update-service.js', 'watchdog.js',
@@ -287,6 +326,13 @@ const BUILD_RESOURCE_FILES = {
     'assets/workdaddy-logo.svg', 'assets/workdaddy-app-icon.svg',
     'assets/workdaddy-app-icon-source.svg', 'assets/workbuddy-buddy-mark.svg',
     'builtin/nebula/theme.json',
+    // 没有预置 WorkDaddy.app 壳时，构建脚本用这两个文件现场生成最小可运行壳。
+    'macos-app-shell/Info.plist', 'macos-app-shell/launcher',
+  ],
+  linux: [
+    'apply-update-linux.sh', 'install-linux.sh', 'install-desktop-linux.sh',
+    'launch-gui-linux.sh', 'relaunch-with-cdp-linux.sh', 'systemd-install-linux.sh',
+    'uninstall-linux.sh', 'workbuddy-ai-linux.sh', 'linux-daemon-process.js',
   ],
 };
 
@@ -344,7 +390,9 @@ function validateStagedBuild(root, options = {}) {
   if (windows) {
     // 包内文件名跟随产品：CodeDaddy 包必须是 CodeDaddyLauncher.exe / CodeDaddy.portable。
     const fileBase = product.fileBase || String(product.productName || '').replace(/\s+/g, '');
-    for (const name of [`${fileBase}.portable`, `Start-${fileBase}.cmd`, `Stop-${fileBase}.cmd`, `${fileBase}Launcher.exe`, 'scripts/profile-id.txt', `scripts/${fileBase}.ico`]) {      if (!fs.existsSync(path.join(root, name)) || fs.statSync(path.join(root, name)).size <= 0) missing.push(name);
+    // NOTICE 的第三方 MIT 归属要求随每份分发物携带（便携包在 ZIP 根，安装包落到 {app}）。
+    for (const name of [`${fileBase}.portable`, `Start-${fileBase}.cmd`, `Stop-${fileBase}.cmd`, `${fileBase}Launcher.exe`, 'scripts/profile-id.txt', `scripts/${fileBase}.ico`, 'NOTICE', 'LICENSE', 'LICENSE.AGPL-3.0.txt']) {
+      if (!fs.existsSync(path.join(root, name)) || fs.statSync(path.join(root, name)).size <= 0) missing.push(name);
     }
     for (const name of ['runtime/node/node.exe', 'runtime/node/LICENSE', 'builtin/nebula/theme.json']) {
       if (!fs.existsSync(path.join(scripts, name)) || fs.statSync(path.join(scripts, name)).size <= 0) missing.push(`scripts/${name}`);
@@ -473,4 +521,5 @@ module.exports = {
   PACKAGE_NAMES, packageNameFor, productFileBaseFor,
   getBuildProduct, capabilityValue, applyBuildVersion, validateBuildInputs, validateStagedBuild,
   applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir,
+  resolveWorkBuddyAuthFile,
 };

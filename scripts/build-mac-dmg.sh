@@ -21,6 +21,10 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
   exit 2
 fi
 APP="WorkDaddy.app"
+SHELL_TEMPLATE="$DIR/scripts/macos-app-shell"
+NODE_VERSION="${WORKDADDY_NODE_VERSION:-22.23.1}"
+WS_VERSION="8.18.3"
+WS_SHA256=424be604c8e7926fc29a1f067bf2dac256af3bcea62fe30395018bbaf8a9be2a
 DMG_WINDOW_WIDTH=620
 DMG_WINDOW_HEIGHT=400
 DMG_ICON_SIZE=112
@@ -37,6 +41,7 @@ fi
 PRODUCT_FIELDS="$(node -e 'const { getBuildProduct } = require("./scripts/profiles.js"); const p = getBuildProduct(process.argv[1]); console.log([p.packageName, p.productName, p.macBundleId, p.dmgLayout].join("\t"));' "$PROFILE")"
 IFS=$'\t' read -r PACKAGE_NAME PACKAGE_APP_NAME MAC_BUNDLE_ID DMG_LAYOUT <<< "$PRODUCT_FIELDS"
 OUT="release/macos/${PACKAGE_NAME}-${VERSION}.dmg"
+mkdir -p release/macos
 DSSTORE_FALLBACK="scripts/assets/dmg-layout/${DMG_LAYOUT}"
 node -e "require('./scripts/profiles.js').validateBuildInputs(process.cwd(), 'macos')"
 
@@ -45,10 +50,19 @@ echo "==> 版本: ${VERSION}"
 echo "==> 产物: ${OUT}"
 
 # Synchronize source into a temporary shell; keep the reusable app untouched.
+# 仓库不再强依赖预置 WorkDaddy.app：缺失时用 scripts/macos-app-shell 现场生成
+# 最小可运行壳（launcher + Info.plist），让干净 checkout 也能在 CI 产出 dmg。
 SHELL_STAGE="$(mktemp -d)"
-cp -R "$APP" "$SHELL_STAGE/WorkDaddy.app"
-APP="$SHELL_STAGE/WorkDaddy.app"
 trap 'rm -rf -- "$SHELL_STAGE"' EXIT
+if [ -d "$APP" ]; then
+  cp -R "$APP" "$SHELL_STAGE/WorkDaddy.app"
+else
+  echo "==> 未找到预置 ${APP}，使用 scripts/macos-app-shell 生成应用壳"
+  mkdir -p "$SHELL_STAGE/WorkDaddy.app/Contents/MacOS" "$SHELL_STAGE/WorkDaddy.app/Contents/Resources/scripts"
+  cp "$SHELL_TEMPLATE/Info.plist" "$SHELL_STAGE/WorkDaddy.app/Contents/Info.plist"
+  cp "$SHELL_TEMPLATE/launcher" "$SHELL_STAGE/WorkDaddy.app/Contents/MacOS/launcher"
+fi
+APP="$SHELL_STAGE/WorkDaddy.app"
 
 # 1) 壳完整性自检：launcher 必须有可执行位（1.0.3 原版为 -rwxr-xr-x）
 chmod 755 "$APP/Contents/MacOS/launcher"
@@ -61,6 +75,14 @@ if [ ! -f "$APP_ICON" ]; then
 fi
 cp "$APP_ICON" "$APP/Contents/Resources/AppIcon.icns"
 chmod 644 "$APP/Contents/Resources/AppIcon.icns"
+# 预置壳的 Info.plist 可能引用别的图标名；统一改成实拷的 AppIcon，
+# 否则 LaunchServices 找不到图标时会回退成系统通用图标。
+if /usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$APP/Contents/Info.plist" >/dev/null 2>&1; then
+  /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile AppIcon' "$APP/Contents/Info.plist"
+else
+  /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$APP/Contents/Info.plist"
+fi
+[ -s "$APP/Contents/Resources/AppIcon.icns" ] || { echo '错误：应用壳缺少 AppIcon.icns' >&2; exit 1; }
 echo "==> 应用图标已同步（背景 #e1e1e1）"
 
 # 2) 覆盖运行时代码和主题配置，保留 launcher/Info.plist/壁纸/node_modules/theme-audit.js。
@@ -94,6 +116,89 @@ if [ -f "$WALLPAPER_OVERRIDE" ]; then
   cp "$WALLPAPER_OVERRIDE" "$APP/Contents/Resources/scripts/builtin/wallpapers/wallpaper-06.webp"
   cp "$WALLPAPER_OVERRIDE" "$APP/Contents/Resources/scripts/builtin/nebula/background.webp"
 fi
+# 2.1) 自包含运行时：macOS 不保证用户装了 Node，dmg 必须自带 x64/arm64 官方运行时，
+# 由 launcher 按 uname -m 选择。下载缓存放在 release/.cache，CI 可复用。
+NODE_CACHE="$DIR/release/.cache"
+mkdir -p "$NODE_CACHE" "$APP/Contents/Resources/scripts/runtime"
+fetch_mac_node() {
+  local arch="$1" sha="$2"
+  local archive="$NODE_CACHE/node-v${NODE_VERSION}-darwin-${arch}.tar.gz"
+  local target="$APP/Contents/Resources/scripts/runtime/node-${arch}"
+  if [ -x "$target/node" ]; then return 0; fi
+  # 本机网络受限时用 WORKDADDY_LOCAL_NODE 指向的 Node 顶替官方包，省掉约 100MB 下载
+  if [ -n "${WORKDADDY_LOCAL_NODE:-}" ]; then
+    # 只复用本机架构：Intel 包必须走官方 x64 二进制，混用会在对方机器上直接崩
+    [ "$arch" = "arm64" ] || return 0
+    mkdir -p "$target"
+    cp "$WORKDADDY_LOCAL_NODE" "$target/node"
+    printf 'Node.js runtime copied from local installation\n' > "$target/LICENSE"
+    chmod 755 "$target/node"
+    return 0
+  fi
+  if [ ! -f "$archive" ]; then
+    echo "==> 下载 Node.js v${NODE_VERSION} darwin-${arch}"
+    curl --fail --location --http1.1 --retry 3 --retry-all-errors --silent --show-error \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-darwin-${arch}.tar.gz" -o "$archive"
+  fi
+  local actual
+  actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
+  [ "$actual" = "$sha" ] || { echo "错误：Node.js darwin-${arch} SHA-256 不匹配" >&2; exit 1; }
+  local tmp
+  tmp="$(mktemp -d)"
+  tar -xzf "$archive" -C "$tmp"
+  mkdir -p "$target"
+  cp "$tmp/node-v${NODE_VERSION}-darwin-${arch}/bin/node" "$target/node"
+  cp "$tmp/node-v${NODE_VERSION}-darwin-${arch}/LICENSE" "$target/LICENSE"
+  chmod 755 "$target/node"
+  rm -rf "$tmp"
+}
+# 固定 SHA-256 必须与 v22.23.1 官方 SHASUMS256.txt 一致。
+fetch_mac_node arm64 ef28d8fab2c0e4314522d4bb1b7173270aa3937e93b92cb7de79c112ac1fa953
+fetch_mac_node x64 b8da981b8a0b1241b70249204916da76c63573ddf5814dbd2d1e41069105cb81
+
+# 2.2) DevTools 代理依赖 ws：优先用仓库 vendored 版本，干净 checkout 时下载固定版本。
+if [ -d scripts/node_modules/ws ]; then
+  rm -rf "$APP/Contents/Resources/scripts/node_modules/ws"
+  mkdir -p "$APP/Contents/Resources/scripts/node_modules"
+  cp -R scripts/node_modules/ws "$APP/Contents/Resources/scripts/node_modules/ws"
+else
+  WS_ARCHIVE="$NODE_CACHE/ws-${WS_VERSION}.tgz"
+  if [ ! -f "$WS_ARCHIVE" ]; then
+    echo "==> 下载 ws@${WS_VERSION}"
+    curl --fail --location --http1.1 --retry 3 --retry-all-errors --silent --show-error \
+      "https://registry.npmjs.org/ws/-/ws-${WS_VERSION}.tgz" -o "$WS_ARCHIVE"
+  fi
+  WS_ACTUAL="$(shasum -a 256 "$WS_ARCHIVE" | awk '{print $1}')"
+  [ "$WS_ACTUAL" = "$WS_SHA256" ] || { echo '错误：ws 归档 SHA-256 不匹配' >&2; exit 1; }
+  mkdir -p "$APP/Contents/Resources/scripts/node_modules/ws"
+  tar -xzf "$WS_ARCHIVE" -C "$APP/Contents/Resources/scripts/node_modules/ws" --strip-components=1
+fi
+
+# 2.3) 官方壁纸、主题与预置自动化必须随包；模板壳没有预置这些资源。
+rm -rf "$APP/Contents/Resources/scripts/builtin"
+mkdir -p "$APP/Contents/Resources/scripts/builtin"
+cp -R scripts/builtin/. "$APP/Contents/Resources/scripts/builtin/"
+if [ -f scripts/builtin-overrides/wallpaper-06.webp ]; then
+  mkdir -p "$APP/Contents/Resources/scripts/builtin/wallpapers" "$APP/Contents/Resources/scripts/builtin/nebula"
+  cp scripts/builtin-overrides/wallpaper-06.webp "$APP/Contents/Resources/scripts/builtin/wallpapers/wallpaper-06.webp"
+  cp scripts/builtin-overrides/wallpaper-06.webp "$APP/Contents/Resources/scripts/builtin/nebula/background.webp"
+fi
+if [ ! -s "$APP/Contents/Resources/scripts/builtin/nebula/theme.json" ] || \
+   [ -z "$(find "$APP/Contents/Resources/scripts/builtin/wallpapers" -type f -name '*.webp' | head -1)" ]; then
+  echo '错误：应用壳内置资产不完整（缺少主题或壁纸）' >&2
+  exit 1
+fi
+printf '%s\n' "$PROFILE" > "$APP/Contents/Resources/scripts/profile-id.txt"
+
+# 2.4) 分发合规：NOTICE 的第三方 MIT 归属要求随每份分发物携带。
+for license_file in NOTICE LICENSE LICENSE.AGPL-3.0.txt; do
+  if [ ! -s "$license_file" ]; then
+    echo "错误：缺少许可文件 ${license_file}（分发物必须携带）" >&2
+    exit 1
+  fi
+  cp "$license_file" "$APP/Contents/Resources/$license_file"
+done
+
 # 恢复这些文件的壳权限（与 1.0.3 壳内一致：sh/lib/daemon 755，inject/theme-patches 644）
 chmod 755 "$APP/Contents/Resources/scripts/daemon.js" \
   "$APP/Contents/Resources/scripts/lib.js" \
@@ -317,14 +422,16 @@ with open(path, encoding='utf-8') as f:
     source = f.read()
 replacement = r'''is_workbuddy_cdp() {
   local p="$1" body
-  body="$(curl -fsS --max-time 1 "http://127.0.0.1:${p}/json/version" 2>/dev/null || true)"
+  body="$(curl -fsS --max-time 1 "http://127.0.0.1:${p}/json/list" 2>/dev/null || true)"
+  [ -n "$body" ] || return 1
   case "$PROFILE" in
     workbuddy-ai)
-      printf '%s' "$body" | grep -qiE 'WorkBuddy[[:space:]]*AI|WorkBuddyAI'
+      printf '%s' "$body" | grep -Eqi '/WorkBuddy(%20| )AI\.app/|/WorkBuddyAI\.app/'
       ;;
     workbuddy-cn)
-      printf '%s' "$body" | grep -qi 'WorkBuddy' &&
-        ! printf '%s' "$body" | grep -qiE 'WorkBuddy[[:space:]]*AI|WorkBuddyAI'
+      # 归属只认本 profile 的安装包或登录域：同族 Electron 的 /json/version 同样带 WorkBuddy 字样
+      printf '%s' "$body" | grep -Eqi '/WorkBuddy\.app/|//([^/"]*\.)?workbuddy\.cn/' || return 1
+      ! printf '%s' "$body" | grep -Eqi '/CodeBuddy(%20| )?CN\.app/|//([^/"]*\.)?codebuddy\.cn/'
       ;;
     codebuddy-cn|codebuddy-intl)
       local native_port=9244
@@ -388,9 +495,13 @@ if ! /usr/bin/open -a "$TARGET_APP_BUNDLE" "${OPEN_ARGS[@]}"; then
   notify "WorkDaddy" "无法启动 WorkBuddy，请重试"
   exit 1
 fi'''
-if old not in s and new not in s:
-    raise SystemExit('macOS launcher 缺少应用启动锚点')
-p.write_text(s.replace(old, new))
+# 模板壳可能已自带 /usr/bin/open 启动块，并在其中加入额外逻辑（如 CodeBuddy
+# 工作区复用）；只要启动锚点已存在就视为已修复，不能再按旧文本整段比对。
+if '/usr/bin/open -a "$TARGET_APP_BUNDLE"' not in s:
+    if old not in s:
+        raise SystemExit('macOS launcher 缺少应用启动锚点')
+    s = s.replace(old, new)
+p.write_text(s)
 PY
 # 注入完成后把目标 WorkBuddy 置前台，避免复用已有 CDP 时 Dock 仍停留在启动器上。
 python3 - "$PACKAGE_APP/Contents/MacOS/launcher" <<'PY'

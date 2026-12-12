@@ -15,7 +15,11 @@ backup-*/
 *.log
 *.tmp
 *.part.*
-./*90=ikm-ol90
+
+# 本地设计预览与设计工具产物（只用于本地评审，不参与构建，不进仓库）
+/design/
+*.miora
+
 # 本地运行数据（正常位于 %APPDATA%\WorkDaddy）
 accounts/
 .api-token
@@ -54,3 +58,10 @@ scripts/WorkDaddy.ico
 # 推送前钩子（pre-push 执行版本检查与单元测试）
 !.githooks/
 !.githooks/**
+
+# Markdown 文档：仅 README 入库；spec、审查/修复报告等本地文档不纳入版本控制
+*.md
+!README.md
+
+# macOS 打包壳：从已安装 app 复制的构建输入，不属于源码
+WorkDaddy.app/

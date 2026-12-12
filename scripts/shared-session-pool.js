@@ -11,6 +11,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { invalidateReadCache } = require('./session-db.js');
 
 function text(value) {
   return value == null ? '' : String(value).trim();
@@ -451,6 +452,234 @@ function assertBackupDbUsable(backupDbPath) {
   }
 }
 
+// ---- 恢复中断标记 ----
+//
+// 恢复流程会先用 undo 快照覆盖主库；若进程在覆盖过程中被强杀或断电，磁盘上
+// 只剩「部分覆盖的主库 + 一份 undo 快照」。标记文件在覆盖前原子落盘，记录
+// undo 目录与目标库，下次恢复开始前据此把旧库写回，避免用损坏库继续覆盖。
+const RESTORE_MARKER_NAME = '.shared-pool-restore-inflight.json';
+const RESTORE_UNDO_PREFIX = '.shared-restore-undo-';
+const RESTORE_SIDECARS = ['-wal', '-shm', '-journal'];
+
+function restoreMarkerPath(appDataDir) {
+  return path.join(text(appDataDir), RESTORE_MARKER_NAME);
+}
+
+function writeRestoreMarker(appDataDir, marker) {
+  const target = restoreMarkerPath(appDataDir);
+  const temp = target + '.tmp-' + process.pid + '-' + Date.now();
+  fs.writeFileSync(temp, JSON.stringify(marker, null, 2), { mode: 0o600 });
+  try {
+    fs.renameSync(temp, target);
+  } catch (error) {
+    try { fs.rmSync(temp, { force: true }); } catch (_) {}
+    throw error;
+  }
+}
+
+function removeRestoreMarker(appDataDir) {
+  try { fs.rmSync(restoreMarkerPath(appDataDir), { force: true }); } catch (_) {}
+}
+
+// 读取并规范化标记；不存在或内容不可解析时返回 null（无法定位 undo 目录）。
+function readRestoreMarker(appDataDir) {
+  const root = text(appDataDir);
+  if (!root) return null;
+  let raw;
+  try {
+    raw = fs.readFileSync(restoreMarkerPath(root), 'utf8');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch (_) { return null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const undoDir = text(parsed.undoDir);
+  if (!undoDir) return null;
+  return {
+    undoDir,
+    dbFileName: dbFileNameOf(parsed.dbFileName),
+    sessionDbPath: text(parsed.sessionDbPath),
+    startedAt: text(parsed.startedAt),
+    pid: Number(parsed.pid) || 0,
+  };
+}
+
+// 只有文件头不够：半写的主库同样带 SQLite 头，必须再过一遍 quick_check。
+// 返回三态：usable=可用；locked=被客户端占用无法判断；两者都 false 视为损坏。
+function inspectSqliteDb(file) {
+  if (!looksLikeSqlite(file)) return { usable: false, locked: false };
+  const db = openSqliteReadOnly(file);
+  if (!db) return { usable: false, locked: false };
+  let verdict = '';
+  try {
+    const row = db.prepare('PRAGMA quick_check').get();
+    verdict = row ? String(Object.values(row)[0] == null ? '' : Object.values(row)[0]) : '';
+    return { usable: verdict.trim().toLowerCase() === 'ok', locked: false };
+  } catch (error) {
+    const message = String(error && error.message || error);
+    // 库被官方客户端占用时不能把它当成损坏写回 undo，否则会覆盖正在使用的库。
+    return { usable: false, locked: /database is locked|SQLITE_BUSY|busy/i.test(message) };
+  } finally {
+    try { db.close(); } catch (_) {}
+  }
+}
+
+// 复制到同目录临时文件再 rename：写到一半崩溃时原目标与 undo 快照都还在。
+function copyFileAtomic(source, target) {
+  const temp = target + '.restore-recover-' + process.pid + '-' + Date.now();
+  try {
+    fs.copyFileSync(source, temp);
+    fs.renameSync(temp, target);
+  } catch (error) {
+    try { fs.rmSync(temp, { force: true }); } catch (_) {}
+    throw error;
+  }
+}
+
+// session-db.js 按真实 dbPath 复用只读连接。任何「整体替换库文件」的动作之前
+// 都必须失效它：一是释放旧句柄（Windows 上旧句柄会让 copyFileSync 直接失败），
+// 二是保证替换后的读取不会命中恢复前的旧数据。
+function invalidateSessionDbReadCache(sessionDbPath) {
+  const target = text(sessionDbPath);
+  if (!target) return;
+  try { invalidateReadCache(target); } catch (_) {}
+}
+
+function fsyncFileBestEffort(file) {
+  if (!file) return;
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r+');
+  } catch (_) {
+    try { fd = fs.openSync(file, 'r'); } catch (_) { return; }
+  }
+  try { fs.fsyncSync(fd); } catch (_) {}
+  finally { try { fs.closeSync(fd); } catch (_) {} }
+}
+
+// 覆盖成功后必须先把主库与 sidecar 真正落盘，再做完整性校验：只写了页缓存就删
+// undo 快照与标记，崩溃/断电后磁盘上只剩「半写主库 + 没有回滚点」。
+function fsyncSessionDbFiles(sessionDbPath, sidecars) {
+  fsyncFileBestEffort(sessionDbPath);
+  for (const suffix of sidecars) {
+    const file = sessionDbPath + suffix;
+    if (!fs.existsSync(file)) continue;
+    fsyncFileBestEffort(file);
+  }
+}
+
+/**
+ * 上次恢复没做完时的结构化结果：调用方据此把「不可继续」的原因返回接口层，
+ * 而不是静默继续覆盖或抛一个「库不可读」把面板整页打成加载失败。
+ * blocked=真正不能继续（另一个进程在恢复 / 官方客户端还占着库）。
+ */
+function restoreRecoveryResult(reason, marker, extra = {}) {
+  const undoDir = text(marker && marker.undoDir);
+  const sessionDbPath = text(marker && marker.sessionDbPath);
+  const detail = reason === 'in-progress'
+    ? '另一个进程仍在执行恢复'
+    : reason === 'db-locked'
+      ? '会话库仍被官方客户端占用'
+      : 'undo 快照已不存在，无法判断上次覆盖进行到哪一步';
+  return Object.assign({
+    recovered: false,
+    blocked: reason === 'in-progress' || reason === 'db-locked',
+    reason,
+    undoDir,
+    dbFileName: marker ? dbFileNameOf(marker.dbFileName) : '',
+    sessionDbPath,
+    message: '上次共享池恢复没有完成（' + detail + '）',
+  }, extra);
+}
+
+/**
+ * 处理上次中断的恢复：标记与 undo 目录都存在时才动作。
+ *
+ * - 当前主库缺失或无效：把 undo 快照（主库 + 存在的 sidecar）写回原路径，
+ *   成功后删除标记并返回 { recovered: true }。
+ * - 当前主库有效：视为上次覆盖已完成，只删标记并返回 { recovered: false }。
+ * - 无标记、undo 目录缺失，或标记属于仍在运行的进程：不做任何改动。
+ *
+ * 返回值必须能区分三种「上次恢复没做完」的状态，调用方才能把不可继续的原因
+ * 返回接口层，而不是静默继续覆盖：
+ *   reason='in-progress' 且 blocked=true —— 另一个进程还在恢复
+ *   reason='db-locked'   且 blocked=true —— 官方客户端仍占着库
+ *   reason='undo-missing' 且 blocked=false —— undo 快照已不存在，无从判断旧状态
+ *
+ * 任何失败都保留 undo 目录与标记（唯一恢复点），并抛出带路径的错误。
+ */
+function recoverInterruptedRestore(appDataDir) {
+  const root = text(appDataDir);
+  if (!root) return { recovered: false, reason: 'missing-app-data-dir', blocked: false };
+  const marker = readRestoreMarker(root);
+  if (!marker) return { recovered: false, reason: 'no-marker', blocked: false };
+  // 标记属于仍在运行的另一个恢复流程时不能插手，否则会抢走它的 undo 快照。
+  if (marker.pid && marker.pid !== process.pid && isProcessAlive(marker.pid)) {
+    return restoreRecoveryResult('in-progress', marker);
+  }
+  const undoDir = path.resolve(marker.undoDir);
+  const expectedParent = path.resolve(root);
+  if (path.dirname(undoDir) !== expectedParent || !path.basename(undoDir).startsWith(RESTORE_UNDO_PREFIX)) {
+    throw Object.assign(
+      new Error('共享池恢复标记中的 undo 目录不合法，已停止自动恢复：' + marker.undoDir),
+      { code: 'EBADRESTOREMARKER', undoDir }
+    );
+  }
+  if (!fs.existsSync(undoDir)) return restoreRecoveryResult('undo-missing', marker, { undoDir });
+  const dbFileName = marker.dbFileName;
+  const sessionDbPath = marker.sessionDbPath;
+  if (!sessionDbPath) {
+    throw Object.assign(
+      new Error('共享池恢复标记缺少目标会话库路径，已停止自动恢复'),
+      { code: 'EBADRESTOREMARKER', undoDir }
+    );
+  }
+  const undoDb = path.join(undoDir, dbFileName);
+  try {
+    const probe = inspectSqliteDb(sessionDbPath);
+    if (probe.usable) {
+      // 覆盖已经成功，只是没来得及清理标记。
+      removeRestoreMarker(root);
+      return { recovered: false, blocked: false, reason: 'db-valid', undoDir, dbFileName, sessionDbPath };
+    }
+    if (probe.locked) {
+      // 官方客户端还占着库：保留标记与 undo，等下次恢复（客户端已关闭）再处理。
+      return restoreRecoveryResult('db-locked', marker, { undoDir });
+    }
+    if (!fs.existsSync(undoDb)) {
+      throw Object.assign(
+        new Error('共享池恢复标记指向的 undo 快照缺少主库：' + undoDb),
+        { code: 'EBADRESTOREMARKER', undoDir }
+      );
+    }
+    // 马上要把 undo 快照写回主库：先失效只读连接缓存，旧句柄会让覆盖失败，
+    // 也会让随后的查询继续读到覆盖前的数据。
+    invalidateSessionDbReadCache(sessionDbPath);
+    copyFileAtomic(undoDb, sessionDbPath);
+    for (const suffix of RESTORE_SIDECARS) {
+      const source = path.join(undoDir, dbFileName + suffix);
+      const target = sessionDbPath + suffix;
+      // 旧快照里没有的 sidecar 必须移除，否则残留 WAL 会套用到回滚后的主库。
+      if (fs.existsSync(source)) copyFileAtomic(source, target);
+      else removeFileWithRetry(target);
+    }
+    invalidateSessionDbReadCache(sessionDbPath);
+    fsyncSessionDbFiles(sessionDbPath, RESTORE_SIDECARS.filter((suffix) => suffix !== '-journal'));
+    if (!inspectSqliteDb(sessionDbPath).usable) {
+      throw new Error('回滚后的会话库未通过完整性校验：' + sessionDbPath);
+    }
+  } catch (error) {
+    error.undoDir = undoDir;
+    error.message += '；undo 快照仍保留在 ' + undoDir + '，请勿删除';
+    throw error;
+  }
+  removeRestoreMarker(root);
+  try { fs.rmSync(undoDir, { recursive: true, force: true }); } catch (_) {}
+  return { recovered: true, blocked: false, reason: 'recovered', undoDir, dbFileName, sessionDbPath };
+}
+
 // 备份运行中的 SQLite 主库、WAL/SHM 与 meta.json。备份目录固定为
 // shared-pool-backup：重复开启时先完整写入临时目录，再原子替换旧备份，
 // 因此磁盘上永远只有最新一份。调用方必须在修改任何会话数据之前完成备份。
@@ -577,6 +806,33 @@ function restoreSharedPoolState(options = {}) {
   const appDataDir = text(options.appDataDir);
   const sessionDbPath = text(options.sessionDbPath);
   if (!appDataDir || !sessionDbPath) throw new Error('缺少共享池恢复参数');
+  // 上一次恢复若在覆盖主库后崩溃，先按标记把旧库回滚好；否则本次会以
+  // 「部分覆盖的库」作为 undo 快照，一旦失败两份数据都不可用。
+  // 回滚不可能完成时（另一个进程还在恢复 / 官方客户端仍占着库）绝不能静默继续
+  // 覆盖：把结构化原因抛给调用方，由接口层原样告诉面板，而不是伪装成库不可读。
+  const interrupted = recoverInterruptedRestore(appDataDir);
+  if (interrupted && interrupted.blocked) {
+    throw Object.assign(new Error((interrupted.message || '上次共享池恢复没有完成') + '，已停止本次恢复'), {
+      code: 'ERESTOREINTERRUPTED',
+      reason: interrupted.reason,
+      undoDir: interrupted.undoDir || '',
+      sessionDbPath: interrupted.sessionDbPath || sessionDbPath,
+      status: 409,
+      restoreInterrupted: true,
+      // 客户端占库是「等它退出后重试即可」，另一个进程在恢复则不是。
+      retryable: interrupted.reason === 'db-locked',
+    });
+  }
+  // undo-missing：undo 快照已经丢失，没有回滚点，但「恢复备份」本身就是用校验过的
+  // 备份替换主库；阻断会让用户彻底没有出路。这里继续，但把原因结构化带回接口层。
+  const interruptedRestore = interrupted && ['undo-missing', 'recovered'].includes(interrupted.reason)
+    ? {
+      reason: interrupted.reason,
+      recovered: interrupted.recovered === true,
+      undoDir: interrupted.undoDir || '',
+      message: interrupted.message || '',
+    }
+    : null;
   const dbFileName = dbFileNameOf(options.dbFileName);
   const dir = text(options.backupDir) || resolveSharedPoolBackupDir(appDataDir, '', dbFileName);
   if (!dir || !isBackupDirectory(dir, dbFileName)) throw new Error('没有可用的共享池备份');
@@ -589,10 +845,14 @@ function restoreSharedPoolState(options = {}) {
   // -journal 是热回滚日志，套用到恢复后的主库会把库回滚回旧状态，永远不能留。
   const sidecars = ['-wal', '-shm', '-journal'];
   // 目录名带 pid：清理逻辑据此判断这份 undo 快照是否属于仍在运行的恢复流程。
-  const undoDir = path.join(appDataDir, '.shared-pool-restore-undo-' + process.pid + '-' + now.getTime());
+  // 前缀刻意不用 .shared-pool-：崩溃/回滚失败后 undo 快照是唯一恢复点，不能被
+  // removeStaleSharedPoolTemps 当成普通临时目录清掉。
+  const undoDir = path.join(appDataDir, '.shared-restore-undo-' + process.pid + '-' + now.getTime());
   fs.mkdirSync(appDataDir, { recursive: true, mode: 0o700 });
   removeStaleSharedPoolTemps(appDataDir);
   fs.mkdirSync(undoDir, { recursive: true, mode: 0o700 });
+  // 快照/覆盖都要读写主库：先失效只读连接缓存，避免旧句柄导致覆盖失败或读到旧数据。
+  invalidateSessionDbReadCache(sessionDbPath);
   const undo = [];
   const snapshot = (file, name) => {
     if (!fs.existsSync(file)) return;
@@ -605,7 +865,17 @@ function restoreSharedPoolState(options = {}) {
   try {
     snapshot(sessionDbPath, dbFileName);
     for (const suffix of sidecars) snapshot(sessionDbPath + suffix, dbFileName + suffix);
+    // undo 快照完整落盘后、覆盖主库之前写标记：崩溃时下次启动据此自动回滚。
+    writeRestoreMarker(appDataDir, {
+      undoDir,
+      dbFileName,
+      sessionDbPath,
+      startedAt: now.toISOString(),
+      pid: process.pid,
+    });
     phase = 'overwrite';
+    // 覆盖前再失效一次：快照阶段之后可能又有查询建立了新连接。
+    invalidateSessionDbReadCache(sessionDbPath);
     copyFileSync(path.join(dir, dbFileName), sessionDbPath);
     for (const suffix of sidecars) {
       const source = path.join(dir, dbFileName + suffix);
@@ -614,6 +884,8 @@ function restoreSharedPoolState(options = {}) {
       if (suffix !== '-journal' && fs.existsSync(source)) copyFileSync(source, target);
       else removeFileWithRetry(target);
     }
+    // 主库与 sidecar 都已换掉：缓存里的旧连接必须立刻失效。
+    invalidateSessionDbReadCache(sessionDbPath);
   } catch (error) {
     let rollbackError = null;
     if (phase === 'overwrite') {
@@ -627,6 +899,8 @@ function restoreSharedPoolState(options = {}) {
       } catch (rollback) {
         rollbackError = rollback;
       }
+      // 回滚同样重写了主库与 sidecar：缓存必须失效，否则恢复失败的库还会被读到。
+      invalidateSessionDbReadCache(sessionDbPath);
     }
     if (rollbackError) {
       // 覆盖失败 + 回滚失败：数据库处于部分覆盖状态，这份 undo 快照是唯一
@@ -637,10 +911,34 @@ function restoreSharedPoolState(options = {}) {
       error.backupDir = dir;
       throw error;
     }
+    // 回滚成功：数据库已恢复原状，标记与 undo 快照都可以安全清除。
+    removeRestoreMarker(appDataDir);
     try { fs.rmSync(undoDir, { recursive: true, force: true }); } catch (_) {}
     error.backupDir = dir;
     throw error;
   }
+  // 覆盖已经完成，但还不能删 undo 快照与标记：先把主库与 sidecar 真正落盘，
+  // 再确认磁盘上的库可用。校验不过时必须保留 undo 与标记，让下次启动的
+  // recoverInterruptedRestore() 能把覆盖前的库写回来。
+  fsyncSessionDbFiles(sessionDbPath, sidecars.filter((suffix) => suffix !== '-journal'));
+  invalidateSessionDbReadCache(sessionDbPath);
+  const verdict = inspectSqliteDb(sessionDbPath);
+  if (!verdict.usable) {
+    throw Object.assign(
+      new Error('恢复后的会话库未通过完整性校验（'
+        + (verdict.locked ? '库仍被占用' : '数据损坏')
+        + '），已保留 undo 快照与恢复标记：' + sessionDbPath),
+      {
+        code: 'ERESTOREINCOMPLETE',
+        sessionDbPath,
+        undoDir,
+        backupDir: dir,
+        // 被占用时关掉客户端重试即可；真损坏则只能人工介入。
+        retryable: verdict.locked === true,
+      }
+    );
+  }
+  removeRestoreMarker(appDataDir);
   try { fs.rmSync(undoDir, { recursive: true, force: true }); } catch (_) {}
   let backupMeta = null;
   try { backupMeta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch (_) {}
@@ -656,6 +954,8 @@ function restoreSharedPoolState(options = {}) {
       ? manifest.files.slice()
       : [dbFileName, ...sidecars.filter((suffix) => suffix !== '-journal').map((suffix) => dbFileName + suffix)],
     dbSnapshot: manifest && typeof manifest.dbSnapshot === 'string' ? manifest.dbSnapshot : '',
+    // 上次中断的恢复是否影响了本次：null 表示没有未完成的恢复。
+    interruptedRestore,
   };
 }
 
@@ -700,6 +1000,8 @@ module.exports = {
   assertBackupDbUsable,
   backupSharedPoolState,
   restoreSharedPoolState,
+  readRestoreMarker,
+  recoverInterruptedRestore,
   mergeRestoredSharedPoolMeta,
   readSharedPoolBackupInfo,
   resolveSharedPoolBackupDir,

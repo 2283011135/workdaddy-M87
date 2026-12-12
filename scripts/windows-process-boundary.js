@@ -4,6 +4,16 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
+// 产品显示名的唯一来源是 profiles.js 的 PROFILES[id].appName。这里只解析名字，
+// 不抄任何品牌字符串：显式 profileId → WBSWITCH_PROFILE → workbuddy-cn。
+// 延迟 require 以保持本模块加载期无额外依赖（daemon 与安装器脚本共用）。
+function currentAppName(profileId) {
+  const id = String(profileId || process.env.WBSWITCH_PROFILE || '').trim();
+  const profiles = require('./profiles.js').PROFILES;
+  const profile = profiles[id] || profiles['workbuddy-cn'];
+  return profile.appName;
+}
+
 const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddy.exe',
   'workbuddyai.exe',
@@ -96,9 +106,9 @@ function detectNativeWindowsPrivilege(appDir, profile, run = spawnSync) {
   return context.privilege;
 }
 
-function assertStandardWindowsPrivilege(run = spawnSync) {
+function assertStandardWindowsPrivilege(run = spawnSync, profileId) {
   const privilege = detectWindowsPrivilege(run);
-  if (privilege !== 'standard') throw new Error('拒绝以管理员或 elevated 权限运行 WorkDaddy');
+  if (privilege !== 'standard') throw new Error('拒绝以管理员或 elevated 权限运行 ' + currentAppName(profileId));
   return privilege;
 }
 
@@ -347,7 +357,11 @@ function buildNativeProcessQuery(helperPath, processSource) {
     throw new Error('Native process query requires a trusted absolute helper and source');
   }
   const quotedHelper = helper.replace(/'/g, "''");
-  return `. '${quotedHelper}'; ${source} | ForEach-Object { ConvertTo-WorkDaddyProcessRecordIfPresent -Process $_ } | Where-Object { $null -ne $_ } | ConvertTo-Json -Compress -Depth 4`;
+  // 输出必须显式转成 UTF-8：Windows PowerShell 默认按控制台代码页（GBK）输出，
+  // 装在中文目录（如 D:\工具\WorkBuddy）的客户端路径会被 Node 侧按 UTF-8 解码成
+  // 替换字符，realpath 随之 ENOENT，整条进程解析链误判为「没有客户端在运行」，
+  // 注入安装根也跟着退回不存在的默认路径。
+  return `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; . '${quotedHelper}'; ${source} | ForEach-Object { ConvertTo-WorkDaddyProcessRecordIfPresent -Process $_ } | Where-Object { $null -ne $_ } | ConvertTo-Json -Compress -Depth 4`;
 }
 
 function sameWindowsFilePath(a, b) {
@@ -598,6 +612,7 @@ module.exports = {
   nativeLauncherFileName,
   resolveNativeLauncher,
   assertStandardWindowsPrivilege,
+  currentAppName,
   assertVerifiedNodeProcess,
   buildNativeProcessQuery,
   enumerationProcessList,
