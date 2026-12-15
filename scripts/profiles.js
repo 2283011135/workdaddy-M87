@@ -196,6 +196,11 @@ const CAPABILITY_MATRIX = {
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
       reason: '两个国际版官方未提供每日成长任务，国内版保留该能力。',
     },
+    officialWebsite: {
+      defaultValue: 'https://www.workbuddy.cn',
+      overrides: { 'workbuddy-ai': 'https://www.workbuddy.ai', 'codebuddy-intl': 'https://www.codebuddy.ai' },
+      reason: '「官网/成长中心」外链必须跟随产品区域；CodeBuddy CN 的成长中心路由只在 WorkBuddy 站点实现，因此国内两条产品线共用默认值。',
+    },
     builtinAutomations: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
@@ -288,7 +293,7 @@ function productFileBaseFor(profileId) {
 // macOS 壳只覆盖运行时文件；Windows 暂存复制同一 scripts 树。
 // 新增运行时模块必须进入此清单，避免某个平台继续携带旧壳代码。
 const BUILD_RUNTIME_FILES = [
-  'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js',
+  'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js', 'avatar-icon.js', 'rcedit-x64.exe',
   'shared-session-pool.js', 'shared-pool-journal.js', 'ownership-migration.js', 'search-request.js',
   'session-search.js', 'account-identity.js', 'session-copy-error.js',
   'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js', 'account-bridge.js',
@@ -298,7 +303,7 @@ const BUILD_RUNTIME_FILES = [
   'automation-model.js', 'automation-packages.js', 'automation-compatibility.js',
   'automation-transfer.js', 'automation-discovery.js', 'automation-likes.js',
   'automation-zip.js', 'automation.js', 'automation-account-sync.js',
-  'official-automation-sync.js', 'automation-picker.js', 'token-refresh.js',
+  'official-automation-sync.js', 'automation-schedule.js', 'automation-picker.js', 'token-refresh.js',
   'session-db.js', 'session-fork.js', 'session-sync.js', 'session-hash-worker.js',
   'session-pin-sync.js', 'session-dirty.js', 'session-quarantine.js',
   'third-party-models.js', 'secure-transfer.js', 'session-transfer.js',
@@ -308,6 +313,7 @@ const BUILD_RUNTIME_FILES = [
   'wallpaper-video.js', 'rotation-plan.js', 'theme-vars.js', 'credit-segments.js',
   'credit-resource-queries.js', 'credit-request-usage.js', 'credit-history-sync.js',
   'credit-usage-store.js', 'credit-rotation.js', 'token-stats.js', 'growth-active.js',
+  'session-owner-ledger.js',
   'growth-daily.js', 'atomic-file-write.js', 'client-launch-settings.js',
   'codebuddy-launch-workspace.js',
   'client-temp.js', 'workbuddy-launch-env.js', 'ui-port.js', 'checkin-result.js',

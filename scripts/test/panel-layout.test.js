@@ -107,6 +107,20 @@ test('账号标题必须「备注优先、没有备注显示手机号」', () =>
     '保存备注后标题要立即跟着变');
 });
 
+// 账号设置弹窗里的标识必须和账号卡片同口径。
+// 历史缺陷：固定顺序列表写的是 nickname || '未命名'，官方脱敏昵称（178****2089）
+// 也照抄；个性化来源下拉更糟——接口只回 uid 与脱敏昵称，accountDisplayName 丢掉
+// 脱敏昵称后回落到 uid，弹窗里直接出现一串 UUID，用户无法与卡片上的手机号对应。
+test('账号设置弹窗不得显示原始 uid 或「未命名」', () => {
+  assert.ok(injectSource.includes('function personaSourceLabel'), '个性化来源标识要有统一函数');
+  assert.match(injectSource, /personaSourceLabel\(source\)/, '来源下拉必须走统一标识函数');
+  assert.doesNotMatch(injectSource, /var name = a\.nickname \|\| '未命名';/, '固定顺序列表不能只认昵称');
+  const start = injectSource.indexOf('function personaSourceLabel');
+  const fn = injectSource.slice(start, start + 900);
+  assert.match(fn, /state\.accounts\[i\]/, '要用本地账号补全手机号与备注');
+  assert.match(fn, /String\(label\) === String\(source\.uid/, '取不到名字时至少要挡住 uid');
+});
+
 test('面板高度可拖动并把结果落盘，重开沿用同一高度', () => {
   assert.match(injectSource, /<div class="wbs-panel">',\s*\n\s*'<div class="wbs-panel-resize" role="separator" aria-orientation="horizontal" aria-label="调整面板高度" tabindex="0"><\/div>',/,
     '抓手必须是面板的第一个子节点，否则会被 header 盖住');
@@ -169,4 +183,20 @@ test('面板打开时顶栏拖动区必须变可点，点面板上方空白也�
   // 关闭逻辑挂在 document 捕获阶段，宿主的 stopPropagation 抢不走这次按下。
   assert.match(injectSource, /listen\(document, 'pointerdown', closePanelOnOutsidePointerDown, true\)/,
     '点面板外关闭要走 document 捕获阶段');
+});
+
+// 悬浮机器人、面板与「停止运行」按钮都必须退出宿主的窗口拖拽区。
+// 历史缺陷（issue #44）：WorkBuddy 新版本把聊天区域整体标成 -webkit-app-region:drag，
+// 处在这片区域里的元素按下会被窗口拖动接管，鼠标事件根本到不了 DOM——机器人图标
+// 看起来还在，但怎么点都没反应。同一次修复已经给输入工具条的「上下文」入口加过
+// no-drag（986bee2），浮层这几个顶层容器同样要显式声明。
+test('悬浮机器人、面板与停止按钮必须退出宿主窗口拖拽区', () => {
+  ['.wbs-root', '.wbs-fab', '.wbs-panel'].forEach((selector) => {
+    const rule = cssRule(selector);
+    assert.match(rule, /-webkit-app-region:no-drag/, `${selector} 必须声明 -webkit-app-region:no-drag，否则点击会被窗口拖动吞掉`);
+    assert.match(rule, /app-region:no-drag/, `${selector} 需要标准属性兜底`);
+  });
+  // 停止按钮有多条同前缀规则（含机器人配色），按「定位 + no-drag」定位到主规则。
+  assert.match(injectSource, /\.wbs-automation-stop\{position:fixed;z-index:2147483647;-webkit-app-region:no-drag;app-region:no-drag;/,
+    '.wbs-automation-stop 必须声明 no-drag，否则停止按钮在拖拽区里点不动');
 });

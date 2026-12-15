@@ -4,9 +4,9 @@ WorkBuddy / CodeBuddy 桌面端增强工具。一套源码构建 WorkDaddy、Wor
 
 基于本机安装版 1.2.23 源码重建，原上游已停止维护。
 
-- 仓库：https://github.com/2283011135/workdaddy-M87
-- 镜像：https://gitee.com/M87monster/workdaddy-M87
-- 当前版本：`5.2.0.10`（`DAEMON_BUILD_ID = release-5.2.0.10-local.2`；版本号跟随上游，本地修订号放在 Release tag）
+- 仓库：<https://github.com/2283011135/workdaddy-M87>
+- 镜像：<https://gitee.com/M87monster/workdaddy-M87>
+- 当前版本：`5.2.0.11`（`DAEMON_BUILD_ID = release-5.2.0.11-local.3`；版本号跟随上游，本地修订号放在 Release tag，更新检查跟随上游仓库）
 - 产品：`workbuddy-cn`（WorkDaddy）、`workbuddy-ai`（WorkDaddy AI）、`codebuddy-cn`（CodeDaddy CN）、`codebuddy-intl`（CodeDaddy）
 - 源码：`scripts/`，纯 Node.js 与浏览器 JavaScript
 - 平台：Windows 10/11、macOS 11+、Linux x64/arm64
@@ -16,22 +16,22 @@ WorkBuddy / CodeBuddy 桌面端增强工具。一套源码构建 WorkDaddy、Wor
 
 ### 界面预览
 
-| 主题样式与上下文面板（深色） | 主题样式与上下文面板（浅色） |
-| --- | --- |
+| 主题样式与上下文面板（深色）                                     | 主题样式与上下文面板（浅色）                                      |
+| -------------------------------------------------- | --------------------------------------------------- |
 | ![主题样式与上下文面板（深色）](docs/screenshots/theme-dark.png) | ![主题样式与上下文面板（浅色）](docs/screenshots/theme-light.png) |
 
-| 会话指标（深色） | 会话指标（浅色） |
-| --- | --- |
+| 会话指标（深色）                                       | 会话指标（浅色）                                        |
+| ---------------------------------------------- | ----------------------------------------------- |
 | ![会话指标（深色）](docs/screenshots/metrics-dark.png) | ![会话指标（浅色）](docs/screenshots/metrics-light.png) |
 
-### 新界面
+### 界面
 
 - 主题样式：Codex 紫、Gemini 蓝紫、Claude 暖橙、DeepSeek 蓝、Kimi 黑五套配色，切换后小窗、滑条、图钉与强调色一起变化
 - 上下文与思考强度：两条滑条，档位常驻，拖动预览，松手提交，支持模块隐藏与位置记忆
 - 会话指标：每条回答显示本轮 Token、积分、速度、耗时；最后一条回答追加会话汇总和模型明细，支持夜间折扣倒计时与深浅色
 - 账号健康：健康、积分不足、模型限流、身份过期四种状态，限流可查看模型与预计解封时间
 
-### 新功能
+### 功能
 
 - 四产品同源：同一份源码构建四个产品，面板能力共用
 - 账号池互通：只读扫描其它产品的已登录账号，可一键导入，不覆盖已有账号
@@ -42,6 +42,8 @@ WorkBuddy / CodeBuddy 桌面端增强工具。一套源码构建 WorkDaddy、Wor
 - 客户端发现：支持非系统盘与新电脑，可恢复丢失的调试端口
 - 自动更新：Windows Setup/Portable、macOS dmg、Linux deb，按安装形态与架构匹配，校验 SHA-256
 - 内置自动化：五个任务默认启用，包括派猫猫旅行、循环账号静默签到、每日领取连续登录奖励、首页弹窗关闭和逐账号手动保活；成长任务按账号每日去重并带失败冷却，保活任务仅手动运行
+- 官方定时任务：官方 App 的定时任务按同步组跨账号对齐，定义改动同步到所有副本，改名与副本重建不丢设置；执行范围可选每账号各跑一次或只跑一次，后者任一账号执行过就全组跳过并在切号前对齐水位，避免重复补跑
+- 会话任务列表：会话页按组查看官方定时任务的下次执行时间与各账号槽位，行内切换执行范围、按组删除；新建任务显示未读红点，打开列表后清除，红点跨刷新保留
 - 实时刷新：消息完成或限流记录变化后，立即更新账号积分与健康状态
 
 ## daddy 小窗
@@ -52,7 +54,7 @@ WorkBuddy / CodeBuddy 桌面端增强工具。一套源码构建 WorkDaddy、Wor
 - 浮层默认停在正文右侧的空白带（宽度按留白收口，留白多宽就停多宽），放不下最小宽度才退回右下角（只占最小宽度），不压住正文也不推动会话滚动；按住标题可拖动，双击回到原位
 - 图钉只控制固定状态；钉住后点外部不收起，未钉住时点图标会钉住
 - 钉住状态、位置与宽度（默认 300，范围 140 至 520）保存在本地，刷新与更新后保持；窄到 160 以下时标题、模型行与滑条逐级收口，140 时让出复制按钮，都不会溢出
-- 「显示内容」里把指标全部隐藏后，小窗自动收起；主动点开图标时给出可操作说明，告诉你回主题页加回来
+- 显示内容里把指标全部隐藏后，小窗自动收起；主动点开图标时给出可操作说明，告诉你回主题页加回来
 - 位置按视口比例记忆，窗口缩放或更换 DPI 后跟到相对位置
 - 模型选择来自宿主模型列表，切换走官方 onChange；支持删除与恢复，记录使用次数和排序
 - 上下文明细读取宿主 contextUsage，与官方上下文用量面板同源，包含系统提示词、工具与子智能体、对话消息、连接器与 MCP、技能五类
@@ -82,7 +84,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-powershell.ps1
 powershell -File scripts/build-windows-native.ps1
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.10
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.11
 
 # 只打一个产品的便携包（不清理 release/）
 WORKDADDY_BUILD_PROFILE=codebuddy-cn bash scripts/build-win-zip.sh
@@ -111,7 +113,7 @@ node scripts/check-test-inventory.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 ```
 
-当前基线：641 项测试、60 个测试文件。只有 `scripts/test/` 顶层的 `*.test.js` 会被收集。
+当前基线：746 项测试、65 个测试文件。只有 `scripts/test/` 顶层的 `*.test.js` 会被收集。
 
 推送前可在本地启用门禁：
 

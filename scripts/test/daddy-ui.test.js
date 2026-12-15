@@ -116,8 +116,23 @@ test('五套主题只有一份配色来源，正式胶囊与预览共享几何�
   assert.match(daddyUiCss, /@keyframes wbs-ui-star-twinkle/, '星尘呼吸动效共用');
   assert.match(daddyUiCss, /\.wbs-session-usage-slider-fill[\s\S]{0,420}animation:\s*wbs-ui-capsule-drift/, '填充自身缓慢漂移');
   assert.doesNotMatch(daddyUiCss, /wbs-session-usage-slider-(?:stars|sparks|ticks)[\s\S]{0,120}display:\s*none !important/, '不再整层隐藏粒子');
-  assert.match(daddyUiCss, /\.wbs-message-usage\.wbs-message-usage\s*\{[\s\S]*?font-size:\s*11px;/, '消息指标卡整体字号收紧');
-  assert.match(daddyUiCss, /\.wbs-message-usage-stat-value\s*\{[\s\S]*?font-size:\s*12px;/, '消息指标数值保持可读');
+  assert.match(daddyUiCss, /\.wbs-message-usage\.wbs-message-usage\s*\{[\s\S]*?font-size:\s*11\.5px;/, '消息指标卡字号随分辨率收放');
+  assert.match(daddyUiCss, /\.wbs-message-usage-stat-value\s*\{[\s\S]*?font-size:\s*13px;/, '消息指标数值保持可读');
+  assert.match(daddyUiCss, /\.wbs-message-usage\.wbs-message-usage\s*\{[\s\S]*?max-width:\s*min\(100%, clamp\(380px, 34vw, 470px\)\);/, '消息卡宽度收窄并随视口自适应');
+  assert.match(daddyUiCss, /\.wbs-message-usage\.wbs-message-usage\s*\{[\s\S]*?padding:\s*9px clamp\(/, '消息卡留白随视口自适应');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-line\s*\{[\s\S]{0,300}display:\s*grid;[\s\S]{0,300}grid-template-columns:\s*repeat\(4, minmax\(0, 1fr\)\);/, '本轮/会话指标共用四列 1fr 网格，列列对齐且撑满卡片');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-pop\s*\{[\s\S]{0,220}right:\s*0;/, '悬浮层左右贴齐卡片，会话列与本轮列对齐');
+  // 数值刷新只上下滚字，不放大：行高与列宽都不动，五列数字始终对齐。
+  assert.match(daddyUiCss, /@keyframes wbs-stat-roll-in\s*\{[\s\S]{0,120}translateY\(100%\)/, '新数从下面滚进');
+  assert.match(daddyUiCss, /@keyframes wbs-stat-roll-out\s*\{[\s\S]{0,140}translateY\(-100%\)/, '旧数往上滚出');
+  assert.doesNotMatch(daddyUiCss, /@keyframes wbs-stat-roll-(in|out)-(up|down)/, '不再按增减分两套方向：统一朝一个方向翻');
+  assert.doesNotMatch(daddyUiCss, /\.wbs-stat-cell\.is-down/, '反向滚动的样式与类一并删除');
+  assert.doesNotMatch(daddyUiCss, /@keyframes wbs-stat-pop/, '放大脉冲已移除');
+  assert.doesNotMatch(daddyUiCss, /\.wbs-stat-pulse/, '放大脉冲的类名与熔断规则一并删除');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-stat-roll\s*\{[\s\S]{0,240}clip-path:\s*inset\(0\)/, '滚字用 clip-path 裁切，基线不动');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-stat-roll\s*\{[\s\S]{0,240}display:\s*inline-block/, '滚字容器留在行内流里，宽度由新数决定');
+  assert.match(daddyUiCss, /\.wbs-stat-roll-from\s*\{[\s\S]{0,160}position:\s*absolute/, '旧数是叠上去的一层，不参与布局');
+  assert.match(daddyUiCss, /\.wbs-message-usage-stat-value\s*\{[\s\S]*?font-variant-numeric:\s*tabular-nums/, '数值等宽，滚字时列不抖');
 });
 
 test('daemon 把 daddy-ui.css 内嵌一次并纳入缓存签名', () => {
@@ -268,4 +283,14 @@ test('小窗能缩到很小，窄窗内容按容器宽度收口', () => {
   // 高度不再保底 240：小视口里把窗口撑出屏幕，就是「盖住会话」的另一种形态。
   assert.doesNotMatch(injectSource, /maxHeight: Math\.max\(240,/, '高度不再保底 240');
   assert.match(injectSource, /maxHeight: Math\.max\(140,/, '高度下限收到 140');
+});
+
+// issue #44 的反馈称「inject.js 漏掉 LOGOUT_SVG，导致注入脚本整体抛错、机器人点不了」。
+// 打包期品牌化只替换文案、不会删常量；这里锁住「先声明后引用」，
+// 避免以后重构账号页时把唯一一处图标定义丢掉，整段注入在 build 阶段直接抛错。
+test('账号页「登录新账号」图标的常量必须先声明再引用', () => {
+  const declaration = injectSource.indexOf('var LOGOUT_SVG =');
+  const usage = injectSource.indexOf("+ LOGOUT_SVG + '<span>登录新账号</span>");
+  assert.ok(declaration > 0, 'LOGOUT_SVG 必须在 inject.js 内声明');
+  assert.ok(usage > declaration, 'LOGOUT_SVG 必须先声明、后引用，不能依赖运行期提升');
 });
