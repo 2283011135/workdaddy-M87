@@ -23,8 +23,8 @@ fi
 APP="WorkDaddy.app"
 SHELL_TEMPLATE="$DIR/scripts/macos-app-shell"
 NODE_VERSION="${WORKDADDY_NODE_VERSION:-22.23.1}"
-WS_VERSION="8.18.3"
-WS_SHA256=424be604c8e7926fc29a1f067bf2dac256af3bcea62fe30395018bbaf8a9be2a
+WS_VERSION="8.21.3"
+WS_SHA256=df3454ef205791ce50b5b9241762dcf9bfe1aa9f7f01d3057229be7dac0c2dc3
 DMG_WINDOW_WIDTH=620
 DMG_WINDOW_HEIGHT=400
 DMG_ICON_SIZE=112
@@ -229,7 +229,6 @@ chmod 644 "$APP/Contents/Resources/scripts/session-db.js" \
   "$APP/Contents/Resources/scripts/credit-history-sync.js" \
   "$APP/Contents/Resources/scripts/credit-usage-store.js" \
   "$APP/Contents/Resources/scripts/session-owner-ledger.js" \
-  "$APP/Contents/Resources/scripts/credit-rotation.js" \
   "$APP/Contents/Resources/scripts/token-stats.js" \
   "$APP/Contents/Resources/scripts/atomic-file-write.js" \
   "$APP/Contents/Resources/scripts/ui-port.js" \
@@ -704,7 +703,8 @@ chflags hidden "$MOUNT_DIR/.background" "$MOUNT_DIR/.fseventsd" 2>/dev/null || t
 hdiutil detach "$DMG_DEVICE" >/dev/null
 DMG_DEVICE=""
 rm -f "$OUT"
-hdiutil convert "$RW_DMG" -ov -format UDZO -imagekey zlib-level=9 -o "$OUT" >/dev/null
+# 不采用最高压缩档：体积收益极小却明显拖慢写入；固定 6 档兼顾体积与耗时。
+hdiutil convert "$RW_DMG" -ov -format UDZO -imagekey zlib-level=6 -o "$OUT" >/dev/null
 
 echo "==> 完成: $(ls -lh "$OUT" | awk '{print $5}')"
 echo "    校验: hdiutil attach -nobrowse -readonly '$OUT' 后检查"

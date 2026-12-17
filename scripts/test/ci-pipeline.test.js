@@ -67,7 +67,8 @@ test('发布流水线同时构建 Linux 与 macOS 安装包', () => {
   assert.match(workflow, /runs-on: ubuntu-latest/);
   assert.match(workflow, /bash scripts\/build-linux-deb\.sh/);
   assert.match(workflow, /build-macos:/);
-  assert.match(workflow, /runs-on: macos-latest/);
+  assert.match(workflow, /runs-on: macos-15-intel/);
+  assert.doesNotMatch(workflow, /runs-on: macos-latest/, 'macOS 作业不能继续使用受限的 arm64 macos-latest 池');
   assert.match(workflow, /bash scripts\/build-mac-dmg\.sh/);
   assert.match(workflow, /WORKDADDY_BUILD_ARCH: \$\{\{ matrix\.arch \}\}/);
   assert.match(workflow, /release\/linux\/\*\.deb/);
@@ -90,7 +91,15 @@ test('发布后核对 Release 资产数量与名单', () => {
 test('冒烟结果写入摘要：跳过记为未验证，且仍然不阻塞发布', () => {
   const smoke = workflow.slice(workflow.indexOf('smoke-portable:'));
   assert.ok(smoke.length > 0, '必须保留便携包冒烟任务');
-  assert.match(smoke, /needs: release/);
+  assert.match(smoke, /needs: \[plan, release\]/);
+  // 同一版本已发布时 release 作业整段跳过、不上传任何产物，冒烟只能拿到空目录并
+  // 退出 1；这种推送必须整段跳过冒烟，而不是刷成失败。
+  assert.match(
+    smoke,
+    /if: needs\.plan\.outputs\.release == 'true'/,
+    '冒烟必须只在本次真的构建并上传了包时运行',
+  );
+  assert.match(smoke, /Check downloaded portable packages/, '下载后要先确认拿到了便携包');
   assert.match(smoke, /continue-on-error: true/, '冒烟是提示性的既定取舍，不能改成阻塞发布');
   assert.match(smoke, /Summarize portable smoke results/);
   assert.match(smoke, /if: always\(\)/, '冒烟步骤失败时也要写摘要');
@@ -131,7 +140,7 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   assert.deepEqual(result.errors, [], '当前仓库不应存在孤岛测试或临时脚本');
   // 基线数量必须写死：只断言 >0 时，删掉一整个测试文件仍然全绿，
   // 覆盖会静默退化。新增/删除测试文件时同步改这个数字。
-  assert.equal(result.count, 72, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
+  assert.equal(result.count, 121, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
 
   // .gitignore 必须保留白名单与临时脚本前缀，否则规则随一次提交失效。
   const ignore = read('.gitignore');
@@ -149,4 +158,25 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   } finally {
     fs.rmSync(stray, { force: true });
   }
+});
+
+test('macOS 单作业固定 Intel runner 并复用运行时缓存，避免 arm64 队列耗尽与最高压缩', () => {
+  const macJob = workflow.slice(workflow.indexOf('build-macos:'), workflow.indexOf('smoke-linux:'));
+  assert.ok(macJob.length > 0, '必须能定位 build-macos 作业');
+  assert.match(macJob, /runs-on: macos-15-intel/, '必须固定 Intel runner 避开容量受限的 arm64 池');
+  assert.doesNotMatch(macJob, /matrix:/, 'macOS 必须保持单作业：4 个并行任务会同时抢 4 台稀缺 runner');
+  assert.match(macJob, /actions\/cache@v4/, 'macOS 必须缓存 Node 运行时归档');
+  assert.match(macJob, /key: macos-runtime-/, 'macOS 缓存键必须与 Windows 缓存隔离');
+  assert.match(macJob, /期望 4 个 macOS 安装包/, '单作业应产出四个产品的 dmg');
+  assert.match(macJob, /name: WorkDaddy-macOS\n/, '单作业上传制品名必须保持 WorkDaddy-macOS');
+  assert.match(workflow, /pattern: WorkDaddy-macOS\n/, '发布作业必须按原名收集 macOS 制品');
+  const mac = read('scripts/build-mac-dmg.sh');
+  const level = mac.match(/hdiutil convert [^\n]*-imagekey zlib-level=(\d+)/);
+  assert.ok(level, 'DMG 压缩级别必须显式固定');
+  assert.ok(Number(level[1]) <= 6, `DMG 压缩级别过高会拖慢构建: zlib-level=${level[1]}`);
+  assert.match(
+    macJob,
+    /stop_smoke\(\) \{[\s\S]*?for _ in \$\(seq 1 20\); do[\s\S]*?kill -9 "\$smoke_pid"/,
+    '冒烟停止必须有限等待并强杀，避免 daemon 不退出时卡住任务',
+  );
 });
