@@ -29,8 +29,12 @@ SRC="$(ls -d "$TMP"/workdaddy-M87-*/ | head -1)"
 
 echo "==> 2/6 覆盖上游文件"
 rsync -a --delete "$SRC/scripts/" scripts/
-cp "$SRC/README.md" README.md
-cp "$SRC/LICENSE" "$SRC/LICENSE.AGPL-3.0.txt" "$SRC/NOTICE" .
+# 根目录普通文件全量同步（上游新增如 Publish-Gitee.cmd），点文件单独处理
+for f in "$SRC"/*; do
+  if [ -f "$f" ]; then
+    cp "$f" "$ROOT/$(basename "$f")"
+  fi
+done
 cp "$SRC/.gitattributes" .gitattributes
 rsync -a --delete "$SRC/.github/" .github/
 rsync -a --delete "$SRC/.githooks/" .githooks/

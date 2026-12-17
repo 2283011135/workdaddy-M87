@@ -6,6 +6,7 @@
 //   3. 单版本资产不能超过 Gitee 社区版 1GB 附件配额。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
@@ -21,6 +22,10 @@ const {
   giteeDownloadRoot,
   expectedAssetUrl,
   redact,
+  describeError,
+  uploadAttachment,
+  checkSyncNeeded,
+  expectedAssetsFromJson,
   selectAssets,
   assertBudget,
   assetNameOf,
@@ -547,53 +552,26 @@ test('匿名校验要求资产公开可读且下载地址逐字一致', async ()
   );
 });
 
-test('工作流把 Gitee 同步接进发布链路并保持非强制推送', () => {
+test('CI 发布链不再同步 Gitee，改由本地脚本上传', () => {
   const workflow = readSource('.github/workflows/release-windows.yml');
-  assert.match(workflow, /gitee-gate:/, '必须先用 gate 判断令牌是否配置');
-  assert.match(workflow, /secrets\.GITEE_TOKEN/, '令牌只能从仓库 Secrets 读取');
-  assert.match(workflow, /mirror-gitee-refs:/);
-  assert.match(workflow, /publish-gitee:/);
-  assert.match(workflow, /scripts\/gitee-release-sync\.js/, '发布作业必须调用同步脚本');
-  assert.match(workflow, /--platforms windows,macos/, 'Gitee 社区版配额只够 Windows 加 macOS');
-  // Linux 8 个 deb 共 282MB，加上现有 741MB 就越过 1GB，不能在流水线里被拉进来。
-  assert.doesNotMatch(workflow, /--pattern '\*_amd64\.deb'/, 'Linux 资产不能进 Gitee 链路');
-  assert.doesNotMatch(workflow, /--pattern '\*_arm64\.deb'/);
-  assert.doesNotMatch(workflow, /--platforms windows,linux/);
-  assert.match(workflow, /--pattern '\*\.dmg'/, 'macOS dmg 必须跟着下载');
-  // 同版本 force_release 重建后，Gitee 上的同名附件是旧的；必须带 --replace-existing
-  // 删了重传，否则站点上留着旧包和旧 SHA256SUMS。
-  assert.match(workflow, /--replace-existing/, '同版本重建必须覆盖 Gitee 附件');
-  assert.match(workflow, /FORCE_RELEASE: \$\{\{ inputs\.force_release/, '覆盖开关必须取自 force_release');
-  assert.match(workflow, /--keep 1/);
-  assert.match(workflow, /gitee_backfill/, '首次补发需要手动入口');
-  assert.match(workflow, /gh release download "\$TAG"/, '资产必须取自已发布的 GitHub Release');
+  for (const job of ['gitee-gate', 'mirror-gitee-refs', 'publish-gitee']) {
+    assert.doesNotMatch(workflow, new RegExp('^ {2}' + job + ':$', 'm'), 'CI 不能继续运行 ' + job);
+  }
+  assert.doesNotMatch(workflow, /secrets\.GITEE_TOKEN/, 'CI 不能再读取 Gitee 令牌');
+  assert.doesNotMatch(workflow, /scripts\/gitee-release-sync\.js/, 'CI 不能再调用 Gitee 上传脚本');
+  assert.doesNotMatch(workflow, /gitee_backfill/, 'Gitee 补发入口已移出 CI');
   // workflow_dispatch 必须挂在 on: 下面。掉到顶层时 GitHub 不报错，
-  // 只是界面里既没有 Run workflow 按钮也没有输入项，补发入口静默消失。
+  // 只是界面里既没有 Run workflow 按钮也没有输入项，手动入口静默消失。
   assert.match(workflow, /^ {2}workflow_dispatch:$/m, 'workflow_dispatch 必须缩进挂在 on 下');
   assert.doesNotMatch(workflow, /^workflow_dispatch:$/m, 'workflow_dispatch 掉到顶层会让手动入口消失');
-  assert.match(workflow, /^ {6}gitee_backfill:$/m, 'gitee_backfill 输入必须位于 workflow_dispatch.inputs 下');
+  assert.match(workflow, /^ {6}force_release:$/m, 'force_release 输入必须位于 workflow_dispatch.inputs 下');
 
-  const mirror = workflow.slice(workflow.indexOf('mirror-gitee-refs:'), workflow.indexOf('publish-gitee:'));
-  // Gitee 的 Basic 认证用户名必须是令牌属主的登录名，写死 x-access-token
-  // 这类 GitHub 占位会被判成 The token username invalid，推送直接 403。
-  // 注释里会提到这个错误写法，所以只在非注释行里查。
-  const workflowCode = workflow.split('\n')
-    .filter((line) => !/^\s*#/.test(line))
-    .join('\n');
-  assert.doesNotMatch(workflowCode, /x-access-token/, '不能写死 GitHub 风格的令牌用户名');
-  assert.match(workflow, /api\/v5\/user\?access_token=/, 'gate 必须校验令牌并取属主');
-  assert.match(workflow, /echo "login=\$login" >> "\$GITHUB_OUTPUT"/, 'gate 必须输出令牌属主');
-  assert.match(workflow, /^ {6}login: \$\{\{ steps\.gate\.outputs\.login \}\}$/m, '属主必须作为 job 输出传递');
-  assert.match(mirror, /GITEE_USER: \$\{\{ needs\.gitee-gate\.outputs\.login \}\}/, '镜像作业必须取 gate 查到的属主');
-  assert.match(mirror, /printf '%s:%s' "\$GITEE_USER" "\$GITEE_TOKEN"/, 'Basic 认证用户名必须是令牌属主');
-  assert.match(mirror, /http\.extraheader=Authorization: Basic \$auth/, '令牌不能写进 .git/config');
-  assert.match(mirror, /push "\$repo_url" "\$\{refspecs\[@\]\}"/);
-  assert.doesNotMatch(mirror, /--force(?!-with-lease)/, '分叉时必须失败，不能强制覆盖');
-  // Gitee 上的 tag 常常是轻量 tag，GitHub 上是附注 tag，同一个提交也会被
-  // already exists 拒绝；必须先 ls-remote 比对解引用后的提交，相同就跳过。
-  assert.match(mirror, /git "\$\{git_auth\[@\]\}" ls-remote --tags/, '必须先读远端 tag 再决定推不推');
-  assert.match(mirror, /rev-parse "\$tag\^\{\}"/, '必须按解引用后的提交比对');
-  assert.match(mirror, /拒绝覆盖/, '不同提交必须直接失败');
+  const local = readSource('scripts/gitee-publish-local.js');
+  assert.match(local, /require\('\.\/gitee-release-sync\.js'\)/, '本地发布脚本必须复用同步脚本');
+  assert.match(local, /DEFAULT_PLATFORMS/, '默认平台必须沿用 Windows 加 macOS 的配额取舍');
+  assert.match(local, /--replace-existing/, '同版本重建必须覆盖 Gitee 附件');
+  assert.match(local, /'gitee-token\.txt'/, '令牌必须支持放在已忽略的 release 缓存目录');
+  assert.match(readSource('Publish-Gitee.cmd'), /scripts\\gitee-publish-local\.js/, '本地发布入口必须调用发布脚本');
 });
 
 test('脚本默认值说明配额取舍', () => {
@@ -601,4 +579,131 @@ test('脚本默认值说明配额取舍', () => {
   assert.match(source, /单仓库附件总量 1GB/, '必须写明 Gitee 配额事实');
   assert.match(source, /1\.02GB/, '必须写明三平台全量超配额');
   assert.match(source, /GITEE_TOKEN/, '令牌来源必须写明');
+});
+
+test('真实上传走流式 multipart，不受内置 fetch 5 分钟超时限制', async (t) => {
+  const dir = temporaryDir(t);
+  const name = 'workdaddy-Portable-5.2.0.10.zip';
+  const filePath = path.join(dir, name);
+  const payload = Buffer.alloc(128 * 1024, 7);
+  fs.writeFileSync(filePath, payload);
+  let received = null;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      received = { headers: req.headers, body: Buffer.concat(chunks) };
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ name, browser_download_url: expectedAssetUrl(DEFAULT_REPO, TAG, name) }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+  const result = await uploadAttachment({
+    api: 'http://127.0.0.1:' + port + '/api/v5',
+    repo: DEFAULT_REPO,
+    releaseId: 100,
+    token: 'test-token',
+    name,
+    filePath,
+  });
+  assert.equal(result.browser_download_url, expectedAssetUrl(DEFAULT_REPO, TAG, name));
+  assert.ok(received, '必须收到 multipart 请求');
+  assert.match(received.headers['content-type'], /^multipart\/form-data; boundary=/);
+  assert.equal(Number(received.headers['content-length']), received.body.length, 'Content-Length 必须与 multipart 实际长度一致');
+  const text = received.body.toString('latin1');
+  assert.match(text, /name="access_token"\r\n\r\ntest-token/);
+  assert.match(text, /name="file"; filename="workdaddy-Portable-5\.2\.0\.10\.zip"/);
+  assert.ok(received.body.includes(payload), '文件内容必须完整流式写入');
+});
+
+test('describeError 展开 fetch failed 的底层原因', () => {
+  const error = new TypeError('fetch failed');
+  error.cause = Object.assign(new Error('Headers Timeout Error'), { code: 'UND_ERR_HEADERS_TIMEOUT' });
+  const text = describeError(error);
+  assert.match(text, /fetch failed/);
+  assert.match(text, /UND_ERR_HEADERS_TIMEOUT/);
+  assert.match(text, /Headers Timeout Error/);
+});
+
+function expectedFile(t, assets) {
+  const dir = temporaryDir(t);
+  const file = path.join(dir, 'github-release.json');
+  fs.writeFileSync(file, JSON.stringify({ assets }));
+  return file;
+}
+
+test('只读判定：GitHub 已发布但 Gitee 缺附件时要求同步', async (t) => {
+  const file = expectedFile(t, [
+    { name: 'workdaddy-Setup-5.2.0.10.exe', size: 100 },
+    { name: 'workdaddy-Portable-5.2.0.10.zip', size: 50 },
+    { name: 'WorkDaddy_5.2.0.10_amd64.deb', size: 999 },
+    { name: CHECKSUM_ASSET, size: 10 },
+  ]);
+  const state = {
+    repo: DEFAULT_REPO,
+    tag: TAG,
+    release: { id: 1, tag_name: TAG, assets: [{ name: CHECKSUM_ASSET, size: 10 }] },
+  };
+  const { fetchImpl } = fakeFetch(state);
+  const result = await checkSyncNeeded({
+    expectedFile: file, repo: DEFAULT_REPO, tag: TAG, version: VERSION,
+    platforms: 'windows', fetchImpl,
+  });
+  assert.equal(result.needed, true);
+  assert.deepEqual(result.missing.sort(), [
+    'workdaddy-Portable-5.2.0.10.zip',
+    'workdaddy-Setup-5.2.0.10.exe',
+  ]);
+  assert.equal(result.expected, 3, 'Linux deb 不能进 Gitee 同步判定');
+});
+
+test('只读判定：资产齐全跳过，Gitee 无发行版或强制模式仍同步', async (t) => {
+  const assets = [
+    { name: 'workdaddy-Setup-5.2.0.10.exe', size: 100 },
+    { name: CHECKSUM_ASSET, size: 10 },
+  ];
+  const file = expectedFile(t, assets);
+  const complete = fakeFetch({
+    repo: DEFAULT_REPO, tag: TAG,
+    release: { id: 2, tag_name: TAG, assets: assets.map((a) => ({ ...a })) },
+  });
+  const ok = await checkSyncNeeded({
+    expectedFile: file, repo: DEFAULT_REPO, tag: TAG, version: VERSION,
+    platforms: 'windows', fetchImpl: complete.fetchImpl,
+  });
+  assert.equal(ok.needed, false);
+  assert.equal(ok.reason, 'complete');
+
+  const missing = fakeFetch({ repo: DEFAULT_REPO, tag: TAG, release: null });
+  const absent = await checkSyncNeeded({
+    expectedFile: file, repo: DEFAULT_REPO, tag: TAG, version: VERSION,
+    platforms: 'windows', fetchImpl: missing.fetchImpl,
+  });
+  assert.equal(absent.needed, true);
+  assert.equal(absent.reason, 'gitee-release-missing');
+
+  const forced = await checkSyncNeeded({
+    expectedFile: file, repo: DEFAULT_REPO, tag: TAG, version: VERSION,
+    platforms: 'windows', replaceExisting: true,
+    fetchImpl: async () => { throw new Error('强制模式不应再请求 Gitee'); },
+  });
+  assert.equal(forced.needed, true);
+  assert.equal(forced.reason, 'force');
+});
+
+test('只读判定：同名资产体积变化视为旧包，必须重传', async (t) => {
+  const file = expectedFile(t, [{ name: 'workdaddy-Setup-5.2.0.10.exe', size: 100 }]);
+  const state = {
+    repo: DEFAULT_REPO, tag: TAG,
+    release: { id: 3, tag_name: TAG, assets: [{ name: 'workdaddy-Setup-5.2.0.10.exe', size: 90 }] },
+  };
+  const { fetchImpl } = fakeFetch(state);
+  const result = await checkSyncNeeded({
+    expectedFile: file, repo: DEFAULT_REPO, tag: TAG, version: VERSION,
+    platforms: 'windows', fetchImpl,
+  });
+  assert.equal(result.needed, true);
+  assert.equal(result.reason, 'assets-missing-or-stale');
 });

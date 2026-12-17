@@ -81,6 +81,20 @@ test('发布流水线同时构建 Linux 与 macOS 安装包', () => {
   assert.match(workflow, /\/api\/\$\{endpoint\}/);
 });
 
+test('macOS DMG 创建对 hdiutil Resource busy 抖动做有限重试', () => {
+  const mac = read('scripts/build-mac-dmg.sh');
+  assert.match(
+    mac,
+    /create_rw_dmg\(\) \{[\s\S]*?hdiutil create[^\n]*-ov -format UDRW "\$RW_DMG"/,
+    '必须封装 hdiutil create 重试函数',
+  );
+  assert.match(mac, /grep -qi 'Resource busy' "\$stderr_file"/, '只对 Resource busy 瞬时抖动重试');
+  assert.match(mac, /rm -f -- "\$RW_DMG"/, '重试前必须清理失败留下的半成品镜像');
+  assert.match(mac, /\[ "\$attempt" -ge 4 \]/, '重试次数必须有上限');
+  assert.match(mac, /\ncreate_rw_dmg\n/, '打包入口必须调用重试函数');
+  assert.doesNotMatch(mac, /^hdiutil create /m, '不能保留无重试的裸 hdiutil create');
+});
+
 test('发布后核对 Release 资产数量与名单', () => {
   assert.match(workflow, /Verify published release assets/);
   assert.match(workflow, /应有 25 个资产（24 包 \+ SHA256SUMS）/);
@@ -140,7 +154,7 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   assert.deepEqual(result.errors, [], '当前仓库不应存在孤岛测试或临时脚本');
   // 基线数量必须写死：只断言 >0 时，删掉一整个测试文件仍然全绿，
   // 覆盖会静默退化。新增/删除测试文件时同步改这个数字。
-  assert.equal(result.count, 121, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
+  assert.equal(result.count, 125, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
 
   // .gitignore 必须保留白名单与临时脚本前缀，否则规则随一次提交失效。
   const ignore = read('.gitignore');
@@ -158,6 +172,18 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   } finally {
     fs.rmSync(stray, { force: true });
   }
+});
+
+test('原生启动入口先拉起后台服务再探测客户端，保证无客户端环境冒烟可验证', () => {
+  const launcher = read('scripts/win-launcher.js');
+  const start = launcher.indexOf('async function nativeStartupMain()');
+  const end = launcher.indexOf('// ---------- legacy script entry ----------');
+  assert.ok(start > 0 && end > start, '必须能定位 nativeStartupMain');
+  const body = launcher.slice(start, end);
+  const daemonAt = body.indexOf('await ensureDaemonNative(nodeBin)');
+  const discoverAt = body.indexOf('findWorkBuddyNative()');
+  assert.ok(daemonAt > 0, '原生入口必须调用 ensureDaemonNative');
+  assert.ok(discoverAt > daemonAt, '必须先启动 daemon 再探测客户端（CI 冒烟环境未安装客户端）');
 });
 
 test('macOS 单作业固定 Intel runner 并复用运行时缓存，避免 arm64 队列耗尽与最高压缩', () => {

@@ -8,7 +8,11 @@
 // `https://gitee.com/<owner>/<repo>/releases/latest` 与
 // `https://gitee.com/<owner>/<repo>/releases/download/<tag>/<file>`。
 // 源上只有代码没有发行版时接口返回 404，daemon 会静默冷却该源，用户在国内
-// 永远拿不到更新提示。所以发布流水线必须自己调用 Gitee API 建发行版并上传附件。
+// 永远拿不到更新提示。
+//
+// CI 不再同步 Gitee：GitHub 托管 runner 跨境直传实测只有约 50KB/s，741MB
+// 资产要一个多小时并会撞上作业超时。版本在 GitHub 发布完成后，由本地脚本
+// `node scripts/gitee-publish-local.js --version <版本>` 调用本文件上传。
 //
 // 配额事实（Gitee 社区版，2026-12 官方帮助中心）：
 //   - 单附件上限 100MB
@@ -18,7 +22,7 @@
 // Linux 的 8 个 deb 只在 GitHub 发布；并默认只保留最新一个发行版，
 // 旧版本整条删除，配额与下载入口都不留垃圾。
 //
-// 用法：
+// 用法（本地发布请用 scripts/gitee-publish-local.js，它会准备资产与令牌）：
 //   GITEE_TOKEN=xxx node scripts/gitee-release-sync.js \
 //     --repo M87monster/workdaddy-M87 --tag v5.2.0.10 --version 5.2.0.10 \
 //     --asset-dir release --platforms windows,macos --keep 1
@@ -27,6 +31,9 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const http = require('node:http');
+const https = require('node:https');
+const crypto = require('node:crypto');
 
 const DEFAULT_API = 'https://gitee.com/api/v5';
 const DEFAULT_REPO = 'M87monster/workdaddy-M87';
@@ -38,7 +45,12 @@ const DEFAULT_MAX_BYTES = 900 * 1024 * 1024;
 const HARD_ATTACH_LIMIT_BYTES = 1024 * 1024 * 1024;
 const SINGLE_ASSET_LIMIT_BYTES = 100 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30000;
-const UPLOAD_TIMEOUT_MS = 600000;
+// 上传走独立的流式 HTTP 请求：Node 内置 fetch（undici）默认 headersTimeout/bodyTimeout
+// 只有 5 分钟，40MB 以上的包上传时会在 300 秒整被掐断，表现为反复的
+// 「fetch failed: 第 1/2 次上传失败」。这里改成直接写 multipart 流，
+// 用「总时长 + 连接无进展」两个超时控制，既不误杀慢速上传，也能在真正卡死时退出。
+const UPLOAD_TIMEOUT_MS = 20 * 60 * 1000;
+const UPLOAD_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 const PAGE_SIZE = 100;
 const CHECKSUM_ASSET = 'SHA256SUMS.txt';
@@ -104,6 +116,24 @@ function redact(text, token) {
   const value = String(text == null ? '' : text);
   if (!token) return value;
   return value.split(token).join('***');
+}
+
+// fetch 的 TypeError 只带一句 "fetch failed"，真正的原因（ECONNRESET、
+// HeadersTimeoutError 等）藏在 error.cause 里；只打 message 会让失败无法定位。
+function describeError(error) {
+  if (!error) return '未知错误';
+  const parts = [];
+  let current = error;
+  let depth = 0;
+  while (current && depth < 4) {
+    const message = current.message ? String(current.message) : String(current);
+    const code = current.code && !message.includes(String(current.code)) ? String(current.code) + ' ' : '';
+    const piece = code + message;
+    if (piece && !parts.includes(piece)) parts.push(piece);
+    current = current.cause;
+    depth++;
+  }
+  return parts.join(' <- ') || String(error);
 }
 
 // 从 `--asset-dir` 里挑出要上传的文件。目录里同时存在构建中间产物，
@@ -260,7 +290,7 @@ async function withRetry(task, context, log) {
       lastError = error;
       const retriable = !error.status || error.status === 429 || error.status >= 500;
       if (!retriable || attempt === MAX_ATTEMPTS) break;
-      log('第 ' + attempt + ' 次' + context + '失败，2 秒后重试: ' + error.message);
+      log('第 ' + attempt + ' 次' + context + '失败，2 秒后重试: ' + describeError(error));
       await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
     }
   }
@@ -356,23 +386,101 @@ async function listReleases(options) {
   return all;
 }
 
-async function uploadAttachment(options) {
-  const fetchImpl = options.fetchImpl || fetch;
-  const api = String(options.api || DEFAULT_API).replace(/\/+$/, '');
-  const url = new URL(api + '/repos/' + options.repo + '/releases/' + options.releaseId + '/attach_files');
-  const data = fs.readFileSync(options.filePath);
-  if (data.length > SINGLE_ASSET_LIMIT_BYTES) {
+// 真机上传走流式 multipart：既避开内置 fetch 的 5 分钟 headersTimeout，
+// 也避免把 100MB 以内的附件整块读进内存。fetchImpl 仅保留给注入式单测。
+function postMultipartFile(options) {
+  const url = options.url instanceof URL ? options.url : new URL(String(options.url));
+  const transport = url.protocol === 'http:' ? http : https;
+  const stat = fs.statSync(options.filePath);
+  if (stat.size > SINGLE_ASSET_LIMIT_BYTES) {
     throw new Error('单个附件超过 Gitee 100MB 上限: ' + options.name);
   }
-  const form = new FormData();
-  form.append('access_token', options.token);
-  form.append('file', new Blob([data], { type: 'application/octet-stream' }), options.name);
-  const response = await fetchImpl(url, {
-    method: 'POST',
-    body: form,
-    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+  const boundary = '----WorkDaddyRelease' + crypto.randomBytes(12).toString('hex');
+  const safeName = String(options.name || 'file').replace(/[\r\n"]/g, '_');
+  const preamble = Buffer.from(
+    '--' + boundary + '\r\n' +
+    'Content-Disposition: form-data; name="access_token"\r\n\r\n' +
+    String(options.token || '') + '\r\n' +
+    '--' + boundary + '\r\n' +
+    'Content-Disposition: form-data; name="file"; filename="' + safeName + '"\r\n' +
+    'Content-Type: application/octet-stream\r\n\r\n',
+    'utf8'
+  );
+  const ending = Buffer.from('\r\n--' + boundary + '--\r\n', 'utf8');
+  const total = preamble.length + stat.size + ending.length;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let totalTimer = null;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (totalTimer) clearTimeout(totalTimer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const req = transport.request(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'multipart/form-data; boundary=' + boundary,
+        'Content-Length': String(total),
+        'User-Agent': 'workdaddy-release-sync',
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => { chunks.push(chunk); });
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = text ? JSON.parse(text) : null; } catch (_) { json = null; }
+        const status = Number(res.statusCode) || 0;
+        if (status >= 200 && status < 300) {
+          finish(null, json);
+          return;
+        }
+        const message = json && (json.message || json.error) ? (json.message || json.error) : text;
+        const error = new Error('上传附件 ' + options.name + ' 失败 ' + status + ': ' + String(message || '').slice(0, 300));
+        error.status = status;
+        finish(error);
+      });
+      res.on('error', (error) => finish(new Error('上传附件 ' + options.name + ' 失败: ' + describeError(error))));
+      res.on('aborted', () => finish(new Error('上传附件 ' + options.name + ' 失败: 响应被中断')));
+    });
+    totalTimer = setTimeout(() => {
+      req.destroy(new Error('超过 ' + Math.round(UPLOAD_TIMEOUT_MS / 60000) + ' 分钟未完成'));
+    }, UPLOAD_TIMEOUT_MS);
+    req.setTimeout(UPLOAD_IDLE_TIMEOUT_MS, () => {
+      req.destroy(new Error('连接 ' + Math.round(UPLOAD_IDLE_TIMEOUT_MS / 1000) + ' 秒无进展'));
+    });
+    req.on('error', (error) => finish(new Error('上传附件 ' + options.name + ' 失败: ' + describeError(error))));
+    req.write(preamble);
+    const stream = fs.createReadStream(options.filePath);
+    stream.on('error', (error) => { req.destroy(new Error('读取本地文件失败: ' + describeError(error))); });
+    stream.on('end', () => { req.end(ending); });
+    stream.pipe(req, { end: false });
   });
-  const json = await readJsonResponse(response, '上传附件 ' + options.name);
+}
+
+async function uploadAttachment(options) {
+  const api = String(options.api || DEFAULT_API).replace(/\/+$/, '');
+  const url = new URL(api + '/repos/' + options.repo + '/releases/' + options.releaseId + '/attach_files');
+  let json = null;
+  if (!options.fetchImpl) {
+    json = await postMultipartFile({ url, token: options.token, name: options.name, filePath: options.filePath });
+  } else {
+    const data = fs.readFileSync(options.filePath);
+    if (data.length > SINGLE_ASSET_LIMIT_BYTES) {
+      throw new Error('单个附件超过 Gitee 100MB 上限: ' + options.name);
+    }
+    const form = new FormData();
+    form.append('access_token', options.token);
+    form.append('file', new Blob([data], { type: 'application/octet-stream' }), options.name);
+    const response = await options.fetchImpl(url, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+    });
+    json = await readJsonResponse(response, '上传附件 ' + options.name);
+  }
   if (!json || !json.browser_download_url) {
     throw new Error('上传附件 ' + options.name + ' 未返回下载地址');
   }
@@ -581,6 +689,67 @@ async function verifyAnonymous(options) {
   return { names, root };
 }
 
+// 发布前判定 Gitee 是否真的需要同步：GitHub Release 已完整、但 Gitee 附件缺失
+// 时也必须补发，否则国内用户没有加速源。这里只读 Gitee API，不依赖令牌。
+function expectedAssetsFromJson(json, version, platforms) {
+  const assets = Array.isArray(json) ? json : (json && Array.isArray(json.assets) ? json.assets : []);
+  const names = selectAssets(assets.map((asset) => ({
+    name: asset && asset.name,
+    size: Number(asset && asset.size) || 0,
+  })), { version, platforms });
+  const sizes = new Map(assets.map((asset) => [asset && asset.name, Number(asset && asset.size) || 0]));
+  return names.uploads.map((name) => ({ name, size: sizes.get(name) || 0 }));
+}
+
+async function checkSyncNeeded(options) {
+  const repo = parseRepo(options.repo || DEFAULT_REPO);
+  const tag = String(options.tag || '').trim();
+  const version = String(options.version || '').trim();
+  if (!tag) throw new Error('缺少 --tag');
+  if (!version) throw new Error('缺少 --version');
+  if (!options.expectedFile) throw new Error('缺少 --expected-file');
+  const json = JSON.parse(fs.readFileSync(options.expectedFile, 'utf8'));
+  const expected = expectedAssetsFromJson(json, version, options.platforms);
+  if (!expected.length) throw new Error('GitHub Release 没有匹配的 windows/macos 资产，拒绝判定 Gitee 已同步');
+  if (options.replaceExisting) {
+    return { needed: true, reason: 'force', expected: expected.length, missing: expected.map((item) => item.name) };
+  }
+
+  let release = null;
+  try {
+    release = await giteeRequest({
+      api: options.api,
+      fetchImpl: options.fetchImpl,
+      path: '/repos/' + repo.fullName + '/releases/tags/' + encodeURIComponent(tag),
+      context: '读取 Gitee 发行版',
+    });
+  } catch (error) {
+    // 404 表示 Gitee 还没有这个发行版；其它错误也宁可走一次同步，让同步脚本
+    // 打明确错误，不能因为 API 抖动就静默跳过导致加速源长期为空。
+    const reason = error && error.status === 404 ? 'gitee-release-missing' : 'gitee-api-unavailable';
+    return { needed: true, reason, expected: expected.length, missing: expected.map((item) => item.name) };
+  }
+
+  const remote = new Map();
+  for (const asset of (release && release.assets) || []) {
+    const name = assetNameOf(asset);
+    if (name) remote.set(name, Number(asset.size) || 0);
+  }
+  const missing = expected.filter((item) => {
+    const size = remote.get(item.name);
+    if (size === undefined) return true;
+    // 与 runSync 的 stale 判定保持一致：两边体积都不知道时按已同步处理，
+    // 体积都明确却不一致时视为旧包，必须删了重传。
+    return size > 0 && item.size > 0 && size !== item.size;
+  }).map((item) => item.name);
+  return {
+    needed: missing.length > 0,
+    reason: missing.length ? 'assets-missing-or-stale' : 'complete',
+    expected: expected.length,
+    missing,
+  };
+}
+
 function parseArgs(argv) {
   const options = {
     repo: process.env.GITEE_REPO || DEFAULT_REPO,
@@ -594,6 +763,8 @@ function parseArgs(argv) {
     name: '',
     target: 'master',
     dryRun: false,
+    check: false,
+    expectedFile: '',
     replaceExisting: false,
     verifyAnonymous: true,
     token: process.env.GITEE_TOKEN || '',
@@ -619,6 +790,8 @@ function parseArgs(argv) {
     else if (flag === '--target') options.target = take();
     else if (flag === '--api') options.api = take();
     else if (flag === '--dry-run') options.dryRun = true;
+    else if (flag === '--check') options.check = true;
+    else if (flag === '--expected-file') options.expectedFile = take();
     else if (flag === '--replace-existing') options.replaceExisting = true;
     else if (flag === '--no-verify') options.verifyAnonymous = false;
     else if (flag === '--help' || flag === '-h') options.help = true;
@@ -642,7 +815,15 @@ function listAssetFiles(assetDir, version, platforms) {
 async function main(argv = process.argv.slice(2)) {
   const options = parseArgs(argv);
   if (options.help) {
-    console.log('用法: GITEE_TOKEN=xxx node scripts/gitee-release-sync.js --tag v1.0.0 --version 1.0.0 --asset-dir <目录> [--platforms windows,macos] [--keep 1] [--dry-run]');
+    console.log('用法: node scripts/gitee-release-sync.js --tag v1.0.0 --version 1.0.0 --asset-dir <目录> [--platforms windows,macos] [--keep 1] [--dry-run]');
+    console.log('判定: node scripts/gitee-release-sync.js --check --expected-file <GitHub Release assets.json> --tag v1.0.0 --version 1.0.0');
+    return 0;
+  }
+  if (options.check) {
+    const result = await checkSyncNeeded(options);
+    console.log(result.needed ? 'true' : 'false');
+    console.error('[gitee] 同步判定: ' + result.reason +
+      '；期望资产 ' + result.expected + ' 个；缺失 ' + (result.missing.join(', ') || '无'));
     return 0;
   }
   if (!options.assetDir) throw new Error('缺少 --asset-dir');
@@ -681,6 +862,7 @@ async function main(argv = process.argv.slice(2)) {
 }
 
 module.exports = {
+  DEFAULT_API,
   DEFAULT_REPO,
   DEFAULT_PLATFORMS,
   DEFAULT_MAX_BYTES,
@@ -695,6 +877,7 @@ module.exports = {
   giteeDownloadRoot,
   expectedAssetUrl,
   redact,
+  describeError,
   selectAssets,
   totalBytes,
   assertBudget,
@@ -702,6 +885,10 @@ module.exports = {
   planPrune,
   appendMirrorNotice,
   giteeRequest,
+  checkSyncNeeded,
+  expectedAssetsFromJson,
+  uploadAttachment,
+  postMultipartFile,
   runSync,
   verifyAnonymous,
   parseArgs,
@@ -711,7 +898,7 @@ module.exports = {
 
 if (require.main === module) {
   main().then((code) => process.exit(code || 0)).catch((error) => {
-    console.error('GITEE_SYNC=failed ' + redact(error && error.message, process.env.GITEE_TOKEN));
+    console.error('GITEE_SYNC=failed ' + redact(describeError(error), process.env.GITEE_TOKEN));
     process.exit(error && error.quota ? 3 : 2);
   });
 }
