@@ -287,6 +287,20 @@ replaceOnce(
     '  fs.utimesSync(metaPath, wholeSecond, wholeSecond);',
   '缓存指纹 mtime 整秒'
 );
+replaceOnce(
+  'scripts/test/session-delete-resilience.test.js',
+  "function tempDir(t, label) {\n  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-delete-' + label + '-'));",
+  "function tempDir(t, label) {\n  // macOS 的 /var 是符号链接：实现里 realpathSync 过路径，mock 比较必须先解析到真实路径\n  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-delete-' + label + '-')));",
+  '隔离搬运 tempDir realpath'
+);
+for (const name of ['findGitBash 优先 GIT_BASH_PATH，其次常见安装目录与 git 推导，并排除 WSL', 'findGitBash 从 PATH 的 git.exe 回推，避免中文路径经 where 输出乱码']) {
+  replaceOnce(
+    'scripts/test/release-local.test.js',
+    "test('" + name + "', () => {",
+    "test('" + name + "', { skip: process.platform !== 'win32' ? '仅 Windows 路径语义适用' : false }, () => {",
+    'Windows 路径语义跳过: ' + name
+  );
+}
 
 for (const line of applied) console.log('  apply  ' + line);
 for (const line of skipped) console.log('  skip   ' + line);
