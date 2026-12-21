@@ -5080,6 +5080,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '检查更新': 'Check for updates',
     '重新检查更新': 'Check again',
     '启动时自动检查更新': 'Check for updates at startup',
+    '本仓库版本': 'Local build',
+    '下载本仓库最新版': 'Download latest local build',
+    '正在查询本仓库最新版': 'Checking latest local build…',
+    '本仓库已是最新': 'Local build is up to date',
+    '打开下载链接失败 请手动到仓库下载': 'Failed to open the download link. Download manually from the repo.',
     '当前区间': 'Current range',
     '近 1 年': 'Past 12 months',
     '活跃周数': 'Active weeks',
@@ -33089,6 +33094,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             '<button type="button" class="wbs-modal-btn" id="wbs-update-check-btn">检查更新</button>' +
           '</div>' +
           '<div class="wbs-pcard-sub" id="wbs-update-check-status">启动时自动检查更新</div>' +
+          '<div class="wbs-settings-row">' +
+            '<span class="wbs-pcard-sub" id="wbs-local-release-status">本仓库版本</span>' +
+            '<button type="button" class="wbs-modal-btn" id="wbs-local-release-btn">下载本仓库最新版</button>' +
+          '</div>' +
         '</div>' +
         '<div class="wbs-pcard wbs-about-update" id="wbs-update-card" style="display:none">' +
           '<div class="wbs-update-head">' +
@@ -33194,6 +33203,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       acRenderMonitorLogModal();
       var updateCheckBtn = aboutPane.querySelector('#wbs-update-check-btn');
       if (updateCheckBtn) updateCheckBtn.addEventListener('click', function () { checkForUpdate(true); });
+      var localReleaseBtn = aboutPane.querySelector('#wbs-local-release-btn');
+      if (localReleaseBtn) localReleaseBtn.addEventListener('click', function () { checkLocalRelease(); });
       // 打开关于页不再强制打上游：daemon 侧有 6 小时缓存，面板反复开关只复用结果。
       // 只有用户主动点「检查更新」才 force=1。
       checkForUpdate(false);
@@ -33802,6 +33813,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (bar) bar.style.display = 'none';
         if (prog) prog.style.display = 'none';
       }).catch(function () {});
+    }
+    // 关于页「下载本仓库最新版」：查询 2283011135 的 local 修订版并打开 dmg 下载链接。
+    function checkLocalRelease() {
+      var btn = aboutPane && aboutPane.querySelector('#wbs-local-release-btn');
+      var status = aboutPane && aboutPane.querySelector('#wbs-local-release-status');
+      var reset = function () { if (btn) { btn.disabled = false; btn.textContent = '下载本仓库最新版'; } };
+      if (btn) { btn.disabled = true; btn.textContent = '查询中'; }
+      if (status) status.textContent = '正在查询本仓库最新版';
+      api('/api/local-release?force=1').then(function (d) {
+        reset();
+        if (!d || !d.ok) { if (status) status.textContent = '检查更新失败'; return; }
+        if (d.isCurrent) { if (status) status.textContent = '本仓库已是最新 ' + (d.tag || ''); return; }
+        var target = d.dmgUrl || d.htmlUrl || '';
+        if (!target) { if (status) status.textContent = '检查更新失败'; return; }
+        if (status) status.textContent = '发现新版本 ' + (d.tag || '');
+        api('/api/open-url', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: target }) }).catch(function () {
+          if (status) status.textContent = '打开下载链接失败 请手动到仓库下载';
+        });
+      }).catch(function () {
+        reset();
+        if (status) status.textContent = '检查更新失败';
+      });
     }
     function checkForUpdate(force) {
       var now = Date.now();

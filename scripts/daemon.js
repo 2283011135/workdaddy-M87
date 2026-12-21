@@ -20898,6 +20898,43 @@ async function deleteSessionCopies(memberIds, matchedRows, options = {}) {
   return { deleted: ids.length, filesRemoved, rulesRemoved };
 }
 
+// 本仓库 Release 查询：列出 2283011135 的 local 修订版，供关于页「下载本仓库最新版」按钮使用。
+let localReleaseCache = { at: 0, data: null };
+async function queryLocalRelease(force) {
+  if (!force && localReleaseCache.data && Date.now() - localReleaseCache.at < 10 * 60 * 1000) return localReleaseCache.data;
+  try {
+    const response = await httpsGet('https://api.github.com/repos/2283011135/workdaddy-M87/releases?per_page=20');
+    if (response.status !== 200) throw new Error('GitHub Releases API ' + response.status);
+    const releases = JSON.parse(response.body);
+    const localReleases = (Array.isArray(releases) ? releases : [])
+      .filter((item) => /^v\d+\.\d+\.\d+(?:\.\d+)?-local\.\d+$/.test(String(item.tag_name || '')))
+      .sort((left, right) => String(right.published_at || '').localeCompare(String(left.published_at || '')));
+    const latest = localReleases[0];
+    if (!latest) throw new Error('本仓库暂无本地修订版本');
+    const tag = String(latest.tag_name || '');
+    const version = tag.slice(1).replace(/-local\.\d+$/, '');
+    const assets = Array.isArray(latest.assets) ? latest.assets : [];
+    const dmg = assets.find((item) => item.name === 'workdaddy-' + version + '.dmg')
+      || assets.find((item) => /^workdaddy-.*\.dmg$/.test(String(item.name || '')));
+    const data = {
+      ok: true,
+      tag,
+      name: latest.name || tag,
+      version,
+      publishedAt: latest.published_at || null,
+      htmlUrl: latest.html_url || '',
+      dmgUrl: dmg ? dmg.browser_download_url : '',
+      dmgSize: dmg ? Number(dmg.size) || 0 : 0,
+      current: DAEMON_BUILD_ID,
+      isCurrent: String(DAEMON_BUILD_ID) === 'release-' + tag.slice(1),
+    };
+    localReleaseCache = { at: Date.now(), data };
+    return data;
+  } catch (error) {
+    return { ok: false, error: String(error && error.message || error) };
+  }
+}
+
 function handleApi(req, res) {
   if (!isAllowedApiHost(req.headers.host)) {
     return json(res, 403, { ok: false, error: 'Host 不被允许' });
@@ -25268,6 +25305,12 @@ function handleApi(req, res) {
       ...platform,
       ...build,
     });
+  }
+
+  // 本仓库最新版：查询 2283011135 的 local 修订 Release，供关于页「下载本仓库最新版」按钮使用。
+  if (req.method === 'GET' && p === '/api/local-release') {
+    const forceLocal = url.searchParams.get('force') === '1';
+    return Promise.resolve(queryLocalRelease(forceLocal)).then((data) => json(res, 200, data));
   }
 
   // 自动更新：检查（GET /api/update-check，force=1 手动刷新，受 60 秒最小间隔约束）→ 下载（POST /api/update-download）→ 状态（GET /api/update-status）→ 安装（POST /api/update-apply）

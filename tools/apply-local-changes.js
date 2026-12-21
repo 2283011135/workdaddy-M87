@@ -302,6 +302,141 @@ for (const name of ['findGitBash 优先 GIT_BASH_PATH，其次常见安装目录
   );
 }
 
+// 9) 本仓库最新版入口：关于页「下载本仓库最新版」查询自有仓库的 local 修订 Release。
+function insertWithGuard(rel, anchor, addition, guard, label, before) {
+  const text = read(rel);
+  if (text.includes(guard)) {
+    skipped.push(rel + ' | ' + label);
+    return true;
+  }
+  if (!text.includes(anchor)) {
+    failures.push(rel + ' | 锚点缺失: ' + label);
+    return false;
+  }
+  write(rel, before ? text.replace(anchor, addition + anchor) : text.replace(anchor, anchor + addition));
+  applied.push(rel + ' | ' + label);
+  return true;
+}
+
+const LOCAL_RELEASE_FN = String.raw`// 本仓库 Release 查询：列出 2283011135 的 local 修订版，供关于页「下载本仓库最新版」按钮使用。
+let localReleaseCache = { at: 0, data: null };
+async function queryLocalRelease(force) {
+  if (!force && localReleaseCache.data && Date.now() - localReleaseCache.at < 10 * 60 * 1000) return localReleaseCache.data;
+  try {
+    const response = await httpsGet('https://api.github.com/repos/2283011135/workdaddy-M87/releases?per_page=20');
+    if (response.status !== 200) throw new Error('GitHub Releases API ' + response.status);
+    const releases = JSON.parse(response.body);
+    const localReleases = (Array.isArray(releases) ? releases : [])
+      .filter((item) => /^v\d+\.\d+\.\d+(?:\.\d+)?-local\.\d+$/.test(String(item.tag_name || '')))
+      .sort((left, right) => String(right.published_at || '').localeCompare(String(left.published_at || '')));
+    const latest = localReleases[0];
+    if (!latest) throw new Error('本仓库暂无本地修订版本');
+    const tag = String(latest.tag_name || '');
+    const version = tag.slice(1).replace(/-local\.\d+$/, '');
+    const assets = Array.isArray(latest.assets) ? latest.assets : [];
+    const dmg = assets.find((item) => item.name === 'workdaddy-' + version + '.dmg')
+      || assets.find((item) => /^workdaddy-.*\.dmg$/.test(String(item.name || '')));
+    const data = {
+      ok: true,
+      tag,
+      name: latest.name || tag,
+      version,
+      publishedAt: latest.published_at || null,
+      htmlUrl: latest.html_url || '',
+      dmgUrl: dmg ? dmg.browser_download_url : '',
+      dmgSize: dmg ? Number(dmg.size) || 0 : 0,
+      current: DAEMON_BUILD_ID,
+      isCurrent: String(DAEMON_BUILD_ID) === 'release-' + tag.slice(1),
+    };
+    localReleaseCache = { at: Date.now(), data };
+    return data;
+  } catch (error) {
+    return { ok: false, error: String(error && error.message || error) };
+  }
+}
+
+`;
+insertWithGuard('scripts/daemon.js', 'function handleApi(req, res) {', LOCAL_RELEASE_FN, 'async function queryLocalRelease(force) {', '本仓库 Release 查询函数', true);
+insertWithGuard(
+  'scripts/daemon.js',
+  '  // 自动更新：检查（GET /api/update-check，force=1 手动刷新，受 60 秒最小间隔约束）→ 下载（POST /api/update-download）→ 状态（GET /api/update-status）→ 安装（POST /api/update-apply）',
+  String.raw`  // 本仓库最新版：查询 2283011135 的 local 修订 Release，供关于页「下载本仓库最新版」按钮使用。
+  if (req.method === 'GET' && p === '/api/local-release') {
+    const forceLocal = url.searchParams.get('force') === '1';
+    return Promise.resolve(queryLocalRelease(forceLocal)).then((data) => json(res, 200, data));
+  }
+
+`,
+  "p === '/api/local-release'",
+  '本仓库最新版路由',
+  true
+);
+insertWithGuard(
+  'scripts/inject.js',
+  '          \'<div class="wbs-pcard-sub" id="wbs-update-check-status">启动时自动检查更新</div>\' +',
+  String.raw`
+          '<div class="wbs-settings-row">' +
+            '<span class="wbs-pcard-sub" id="wbs-local-release-status">本仓库版本</span>' +
+            '<button type="button" class="wbs-modal-btn" id="wbs-local-release-btn">下载本仓库最新版</button>' +
+          '</div>' +`,
+  'id="wbs-local-release-btn"',
+  '关于页本仓库最新版按钮',
+  false
+);
+insertWithGuard(
+  'scripts/inject.js',
+  '      if (updateCheckBtn) updateCheckBtn.addEventListener(\'click\', function () { checkForUpdate(true); });',
+  String.raw`
+      var localReleaseBtn = aboutPane.querySelector('#wbs-local-release-btn');
+      if (localReleaseBtn) localReleaseBtn.addEventListener('click', function () { checkLocalRelease(); });`,
+  'var localReleaseBtn = aboutPane',
+  '关于页本仓库最新版绑定',
+  false
+);
+insertWithGuard(
+  'scripts/inject.js',
+  '    function checkForUpdate(force) {',
+  String.raw`    // 关于页「下载本仓库最新版」：查询 2283011135 的 local 修订版并打开 dmg 下载链接。
+    function checkLocalRelease() {
+      var btn = aboutPane && aboutPane.querySelector('#wbs-local-release-btn');
+      var status = aboutPane && aboutPane.querySelector('#wbs-local-release-status');
+      var reset = function () { if (btn) { btn.disabled = false; btn.textContent = '下载本仓库最新版'; } };
+      if (btn) { btn.disabled = true; btn.textContent = '查询中'; }
+      if (status) status.textContent = '正在查询本仓库最新版';
+      api('/api/local-release?force=1').then(function (d) {
+        reset();
+        if (!d || !d.ok) { if (status) status.textContent = '检查更新失败'; return; }
+        if (d.isCurrent) { if (status) status.textContent = '本仓库已是最新 ' + (d.tag || ''); return; }
+        var target = d.dmgUrl || d.htmlUrl || '';
+        if (!target) { if (status) status.textContent = '检查更新失败'; return; }
+        if (status) status.textContent = '发现新版本 ' + (d.tag || '');
+        api('/api/open-url', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: target }) }).catch(function () {
+          if (status) status.textContent = '打开下载链接失败 请手动到仓库下载';
+        });
+      }).catch(function () {
+        reset();
+        if (status) status.textContent = '检查更新失败';
+      });
+    }
+`,
+  'function checkLocalRelease() {',
+  '关于页本仓库最新版函数',
+  true
+);
+insertWithGuard(
+  'scripts/inject.js',
+  "    '启动时自动检查更新': 'Check for updates at startup',",
+  String.raw`
+    '本仓库版本': 'Local build',
+    '下载本仓库最新版': 'Download latest local build',
+    '正在查询本仓库最新版': 'Checking latest local build…',
+    '本仓库已是最新': 'Local build is up to date',
+    '打开下载链接失败 请手动到仓库下载': 'Failed to open the download link. Download manually from the repo.',`,
+  "'下载本仓库最新版': 'Download latest local build',",
+  '本仓库最新版词条',
+  false
+);
+
 for (const line of applied) console.log('  apply  ' + line);
 for (const line of skipped) console.log('  skip   ' + line);
 if (failures.length) {
