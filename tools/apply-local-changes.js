@@ -87,6 +87,9 @@ const UP_URL = 'https://github.com/M87shaonv/workdaddy-M87';
 replaceAll('scripts/inject.js', UP_URL, OWN_URL, '关于页/示例仓库地址');
 replaceAll('scripts/inject.js', 'M87shaonv/workdaddy-M87', '2283011135/workdaddy-M87', '关于页裸仓库名');
 replaceAll('README.md', UP_URL, OWN_URL, 'README 仓库地址');
+replaceAll('README.md', 'M87shaonv/workdaddy-M87', '2283011135/workdaddy-M87', 'README 裸仓库名');
+replaceAll('scripts/install-codebuddy-cli-plugin.sh', 'M87shaonv/workdaddy-M87', '2283011135/workdaddy-M87', 'CLI 插件安装脚本仓库');
+replaceOnce('scripts/codebuddy-cli-bridge.js', "const DEFAULT_PLUGIN_REPO = 'M87shaonv/workdaddy-M87';", "const DEFAULT_PLUGIN_REPO = '2283011135/workdaddy-M87';", 'CLI 插件默认仓库');
 replaceOnce('scripts/systemd-install-linux.sh', 'Documentation=' + UP_URL, 'Documentation=' + OWN_URL, 'systemd 文档地址');
 replaceOnce('scripts/build-linux-deb.sh', 'M87shaonv@users.noreply.github.com', '2283011135@users.noreply.github.com', 'deb 维护者邮箱');
 replaceAll('scripts/test/update-safety.test.js', UP_URL, OWN_URL, '测试 fixture 地址');
@@ -115,7 +118,7 @@ if (!versionMatch) {
 } else {
   const version = versionMatch[1];
   const versionLine = '- 当前版本：`' + version + '`（`DAEMON_BUILD_ID = ' + BUILD_ID + '`；版本号跟随上游，本地修订号放在 Release tag，更新检查跟随上游仓库）';
-  replacePattern('README.md', /- 当前版本：`[^`]+`（`DAEMON_BUILD_ID = [^`]+`）[^\n]*/, versionLine, 'README 版本行');
+  replacePattern('README.md', /- 当前版本：[^\n]*/, versionLine, 'README 版本行');
 }
 
 // 4) build-mac-dmg.sh：launcher 端口归属强信号判定 + 本地 Node 复用分支。
@@ -302,6 +305,12 @@ for (const name of ['findGitBash 优先 GIT_BASH_PATH，其次常见安装目录
   );
 }
 
+replaceOnce(
+  'scripts/test/codebuddy-cli-plugin.test.js',
+  "test('桥接脚本：解析官方 CLI 登录文件路径并同步离线切号后的会话', (t) => {",
+  "test('桥接脚本：解析官方 CLI 登录文件路径并同步离线切号后的会话', { skip: process.platform !== 'win32' ? '仅 Windows 路径语义适用' : false }, (t) => {",
+  'Windows 路径语义跳过: 桥接脚本 CLI 登录文件路径'
+);
 // 9) 本仓库最新版入口：关于页「下载本仓库最新版」查询自有仓库的 local 修订 Release。
 function insertWithGuard(rel, anchor, addition, guard, label, before) {
   const text = read(rel);
@@ -436,6 +445,16 @@ insertWithGuard(
   '本仓库最新版词条',
   false
 );
+
+// 10) auth-trace 诊断日志：只记录 token 指纹与登录文件状态，不打印原文，用于排查 refresh token 被谁带走。
+const AUTH_TRACE_FN = "// auth-trace：只记录凭据指纹与文件状态（不打印 token 原文），用于排查 refresh token 被谁带走。\nfunction authTokenFingerprint(auth) {\n  try {\n    const fp = (value) => (typeof value === 'string' && value ? crypto.createHash('sha256').update(value).digest('hex').slice(0, 8) : '-');\n    const a = auth || {};\n    return 'at=' + fp(a.accessToken ?? a.access_token) + ' rt=' + fp(a.refreshToken ?? a.refresh_token);\n  } catch (_) {\n    return 'at=? rt=?';\n  }\n}\n\nfunction authFileTrace(tag) {\n  try {\n    if (!AUTH_FILE || !fs.existsSync(AUTH_FILE)) return '';\n    const stat = fs.statSync(AUTH_FILE);\n    const dec = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8'))) || {};\n    const uid = String(accountIdentity(dec.account || {}) || '');\n    const fileFp = authTokenFingerprint(dec.auth || {});\n    let backupFp = '-';\n    if (uid) {\n      try {\n        const bf = accountBackupFile(uid);\n        if (fs.existsSync(bf)) backupFp = authTokenFingerprint((wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(bf, 'utf8'))) || {}).auth || {});\n      } catch (_) {}\n    }\n    log(`[auth-trace] ${tag} uid=${uid || '-'} mtime=${Math.round(stat.mtimeMs)} file[${fileFp}] backup[${backupFp}] ${fileFp === backupFp ? 'same' : 'DIFF'}`);\n    return uid;\n  } catch (error) {\n    log(`[auth-trace] ${tag} 读取失败: ${redactDiagnosticText(error && error.message || error, 120)}`);\n    return '';\n  }\n}\n\n";
+insertWithGuard('scripts/daemon.js', 'async function refreshAccountBackupToken(uid, options = {}) {', AUTH_TRACE_FN, 'function authTokenFingerprint(', 'auth-trace 指纹函数', true);
+replaceOnce('scripts/daemon.js', "    if (cur.mtimeMs !== prev.mtimeMs) scheduleBackup('file-change');", "    if (cur.mtimeMs !== prev.mtimeMs) {\n      authFileTrace('watch');\n      scheduleBackup('file-change');\n    }", 'auth-trace 登录文件监听');
+insertWithGuard('scripts/daemon.js', '      backupCurrent(DATA_DIR, log);', "\n      authFileTrace('after-backup');", "authFileTrace('after-backup')", 'auth-trace 备份后比对', false);
+insertWithGuard('scripts/daemon.js', "  const auth = root && root.auth && typeof root.auth === 'object' ? root.auth : null;\n  if (!auth) return { root, skipped: true, reason: 'no-auth' };", "\n  log(`[auth-trace] refresh-call uid=${uid} force=${options.force === true} daily=${options.dailyKeepalive === true} sig=${sourceSignature} ${authTokenFingerprint(auth)} from=${((new Error().stack || '').split('\\n')[2] || '').trim().replace(/^at\\s+/, '').slice(0, 90)}`);", '[auth-trace] refresh-call', 'auth-trace 刷新调用', false);
+insertWithGuard('scripts/daemon.js', "  const holder = liveAccountHolder(uid);\n  if (holder) {", "\n    log(`[auth-trace] refresh-skip uid=${uid} reason=live-session holder=${holder.profileId || '?'}`);", '[auth-trace] refresh-skip', 'auth-trace 跳过原因', false);
+insertWithGuard('scripts/daemon.js', "    const nextRoot = Object.assign({}, root, { auth: result.auth });", "\n    log(`[auth-trace] refresh-ok uid=${uid} old[${authTokenFingerprint(auth)}] new[${authTokenFingerprint(result.auth)}]`);", '[auth-trace] refresh-ok', 'auth-trace 刷新成功', false);
+insertWithGuard('scripts/daemon.js', "      log(`[token-refresh] 账号 ${uid} 刷新失败: ${redactDiagnosticText(result.error, 300)}`);", "\n      log(`[auth-trace] refresh-fail uid=${uid} ${authTokenFingerprint(auth)}`);", '[auth-trace] refresh-fail', 'auth-trace 刷新失败', false);
 
 for (const line of applied) console.log('  apply  ' + line);
 for (const line of skipped) console.log('  skip   ' + line);
