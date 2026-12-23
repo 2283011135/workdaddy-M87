@@ -79,10 +79,17 @@ fi
 WORKDADDY_LOCAL_NODE="$LOCAL_NODE" WORKDADDY_SKIP_FINDER=1 WORKDADDY_BUILD_PROFILE=workbuddy-cn WORKDADDY_BUILD_VERSION="$VERSION" \
   bash scripts/build-mac-dmg.sh
 rm -f release/macos/workdaddy-*-*.dmg.bak
+# 5.2.0.16 起产物名跟随 packageName（workdaddy-cn-<ver>.dmg），按版本号匹配定位
+DMG="$(ls -1 release/macos/*-"$VERSION".dmg 2>/dev/null | head -1)"
+if [ -z "$DMG" ] || [ ! -f "$DMG" ]; then
+  echo "未找到构建产物: release/macos/*-$VERSION.dmg" >&2
+  exit 1
+fi
+DMG_NAME="$(basename "$DMG")"
 
 if [ "$PUBLISH" != "1" ]; then
   echo "==> 构建完成（未传 --publish，未提交/发布）"
-  echo "    dmg: release/macos/workdaddy-$VERSION.dmg"
+  echo "    dmg: $DMG"
   exit 0
 fi
 
@@ -98,8 +105,7 @@ GIT_TERMINAL_PROMPT=0 git push origin master
 git tag -a "$TAG" -m "WorkDaddy $VERSION local.$SEQ"
 GIT_TERMINAL_PROMPT=0 git push origin "$TAG"
 
-DMG="release/macos/workdaddy-$VERSION.dmg"
-shasum -a 256 "$DMG" | awk -v name="workdaddy-$VERSION.dmg" '{print $1"  "name}' > release/macos/SHA256SUMS.txt
+shasum -a 256 "$DMG" | awk -v name="$DMG_NAME" '{print $1"  "name}' > release/macos/SHA256SUMS.txt
 TOKEN="$(sed -n 's|https://[^:]*:\([^@]*\)@github.com.*|\1|p' "$HOME/.git-credentials" | head -1)"
 if [ -z "$TOKEN" ]; then
   echo "找不到 GitHub 凭据（~/.git-credentials）" >&2
@@ -141,6 +147,6 @@ if [ -z "$RELEASE_ID" ]; then
 fi
 echo "    Release id=$RELEASE_ID"
 curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: text/plain" --data-binary @release/macos/SHA256SUMS.txt --max-time 60 "https://uploads.github.com/repos/2283011135/workdaddy-M87/releases/$RELEASE_ID/assets?name=SHA256SUMS.txt" > /dev/null
-curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/octet-stream" --data-binary @"$DMG" --max-time 2400 "https://uploads.github.com/repos/2283011135/workdaddy-M87/releases/$RELEASE_ID/assets?name=workdaddy-$VERSION.dmg" > /tmp/wd-upload.json
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/octet-stream" --data-binary @"$DMG" --max-time 2400 "https://uploads.github.com/repos/2283011135/workdaddy-M87/releases/$RELEASE_ID/assets?name=$DMG_NAME" > /tmp/wd-upload.json
 python3 -c "import json;d=json.load(open('/tmp/wd-upload.json'));print('    资产:',d.get('name'),d.get('size'),'state=',d.get('state'),'err=',d.get('message',''))"
 echo "==> 完成: https://github.com/2283011135/workdaddy-M87/releases/tag/$TAG"
