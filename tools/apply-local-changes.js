@@ -244,17 +244,6 @@ replaceOnce(
 
 // 8) 平台性测试修复：只有非 Windows 检出才失败的断言。
 replaceOnce(
-  'scripts/test/build-matrix.test.js',
-  "  assert.equal(Buffer.from(embedded[1], 'base64').toString(), iconSource.toString(), '面板内嵌图标必须与图标源一致');",
-  '  // 换行符随检出平台变化：比较图标内容前必须归一化，否则只有 Windows 检出差能通过。\n' +
-    '  assert.equal(\n' +
-    "    Buffer.from(embedded[1], 'base64').toString().replace(/\\r\\n/g, '\\n'),\n" +
-    "    iconSource.toString().replace(/\\r\\n/g, '\\n'),\n" +
-    "    '面板内嵌图标必须与图标源一致'\n" +
-    '  );',
-  '图标换行归一化'
-);
-replaceOnce(
   'scripts/test/injection-target.test.js',
   'const context = { URL, path, process };',
   '// Windows 盘符路径必须按 win32 语义解析：POSIX 的 path.dirname 会把 C:\\... 算成 "."。\n' +
@@ -264,31 +253,23 @@ replaceOnce(
     'const context = { URL, path: pathForVm, process };',
   '注入路径 win32 语义'
 );
-for (const name of ['国际版目录里的同名实体进程按安装归属排除', '便携布局没有启动桩时不能因缺少自身证据被误杀', '两个产品同时在跑时只保留本产品的运行安装']) {
-  replaceOnce(
-    'scripts/test/client-install-selection.test.js',
-    "test('" + name + "', () => {",
-    "test('" + name + "', { skip: process.platform !== 'win32' ? '仅 Windows 安装布局适用' : false }, () => {",
-    'Windows 安装布局跳过: ' + name
-  );
-}
 replaceOnce(
-  'scripts/test/session-ops.test.js',
-  "  const root = tempDir('quarantine-exdev');",
-  '  // macOS 的 /var 是符号链接：实现里 realpathSync 过路径，mock 比较必须先解析到真实路径\n' +
-    "  const root = fs.realpathSync(tempDir('quarantine-exdev'));",
-  '跨分区搬运 root realpath'
+  'scripts/test/client-install-selection.test.js',
+  "test('按安装归属排除国际版同名进程，只保留本产品运行安装', (t) => {",
+  "test('按安装归属排除国际版同名进程，只保留本产品运行安装', { skip: process.platform !== 'win32' ? '仅 Windows 安装布局适用' : false }, (t) => {",
+  'Windows 安装布局跳过: 按安装归属排除国际版同名进程'
 );
 replaceOnce(
   'scripts/test/shared-pool-restore-safety.test.js',
-  '  // utimes 在本机按毫秒落盘，先把 mtime 收敛到整数毫秒再建立缓存指纹。\n' +
-    '  const initialStat = fs.statSync(metaPath);\n' +
-    '  fs.utimesSync(metaPath, initialStat.atime, new Date(Math.trunc(initialStat.mtimeMs)));',
-  '  // APFS 只对整秒精确：先把 mtime 收敛到整秒，否则 utimes 回读会偏 1ms 破坏缓存指纹前提。\n' +
-    '  const initialStat = fs.statSync(metaPath);\n' +
-    '  const wholeSecond = new Date(Math.floor(initialStat.mtimeMs / 1000) * 1000);\n' +
-    '  fs.utimesSync(metaPath, wholeSecond, wholeSecond);',
-  '缓存指纹 mtime 整秒'
+  '  fs.utimesSync(metaPath, initialStat.atime, new Date(Math.trunc(initialStat.mtimeMs)));',
+  '  fs.utimesSync(metaPath, initialStat.atime, new Date(Math.floor(initialStat.mtimeMs / 1000) * 1000));',
+  '缓存指纹 mtime 整秒: initialStat'
+);
+replaceOnce(
+  'scripts/test/shared-pool-restore-safety.test.js',
+  '  fs.utimesSync(metaPath, before.atime, new Date(Math.trunc(before.mtimeMs)));',
+  '  fs.utimesSync(metaPath, before.atime, new Date(Math.floor(before.mtimeMs / 1000) * 1000));',
+  '缓存指纹 mtime 整秒: before'
 );
 replaceOnce(
   'scripts/test/session-delete-resilience.test.js',
@@ -296,19 +277,17 @@ replaceOnce(
   "function tempDir(t, label) {\n  // macOS 的 /var 是符号链接：实现里 realpathSync 过路径，mock 比较必须先解析到真实路径\n  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-delete-' + label + '-')));",
   '隔离搬运 tempDir realpath'
 );
-for (const name of ['findGitBash 优先 GIT_BASH_PATH，其次常见安装目录与 git 推导，并排除 WSL', 'findGitBash 从 PATH 的 git.exe 回推，避免中文路径经 where 输出乱码']) {
-  replaceOnce(
-    'scripts/test/release-local.test.js',
-    "test('" + name + "', () => {",
-    "test('" + name + "', { skip: process.platform !== 'win32' ? '仅 Windows 路径语义适用' : false }, () => {",
-    'Windows 路径语义跳过: ' + name
-  );
-}
+replaceOnce(
+  'scripts/test/release-local.test.js',
+  "test('findGitBash 优先显式路径、安装目录与 git 推导，并排除 WSL', () => {",
+  "test('findGitBash 优先显式路径、安装目录与 git 推导，并排除 WSL', { skip: process.platform !== 'win32' ? '仅 Windows 路径语义适用' : false }, () => {",
+  'Windows 路径语义跳过: findGitBash'
+);
 
 replaceOnce(
   'scripts/test/codebuddy-cli-plugin.test.js',
-  "test('桥接脚本：解析官方 CLI 登录文件路径并同步离线切号后的会话', (t) => {",
-  "test('桥接脚本：解析官方 CLI 登录文件路径并同步离线切号后的会话', { skip: process.platform !== 'win32' ? '仅 Windows 路径语义适用' : false }, (t) => {",
+  "test('桥接：解析并同步官方 CLI 登录文件，切号保留 daemon 对齐格式', async (t) => {",
+  "test('桥接：解析并同步官方 CLI 登录文件，切号保留 daemon 对齐格式', { skip: process.platform !== 'win32' ? '仅 Windows 路径语义适用' : false }, async (t) => {",
   'Windows 路径语义跳过: 桥接脚本 CLI 登录文件路径'
 );
 // 9) 本仓库最新版入口：关于页「下载本仓库最新版」查询自有仓库的 local 修订 Release。
