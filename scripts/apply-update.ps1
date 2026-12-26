@@ -10,6 +10,9 @@ param(
   [string]$AttemptId = 'unknown',
   [string]$DeadlineAt = '',
   [int]$AttemptTimeoutMs = 0,
+  # 轻量运行时更新：只替换 scripts/ 下的应用运行文件，保留 runtime/node、启动器与用户数据。
+  [switch]$RuntimePatch,
+  [string]$ExpectedVersion = '',
   # 占位符：构建时按产品替换成对应 profile（build-win-zip.sh 只替换这一行）；
   # 源码直接运行时由下面的兜底逻辑当成 workbuddy-cn。
   [string]$Profile = '__WBS_DEFAULT_PROFILE__'
@@ -501,15 +504,119 @@ function Rollback-App {
   }
 }
 
+function Rollback-RuntimePatch {
+  param([string]$BackupDir, [string]$TargetDir, [string]$OldVersion, [string]$OldBuildId)
+  Write-ApplyLog "开始回滚轻量更新"
+  try {
+    Stop-WatchdogAndPort
+    $scriptsTarget = Join-Path $TargetDir 'scripts'
+    $backupScripts = Join-Path $BackupDir 'scripts'
+    if (Test-Path -LiteralPath $backupScripts) {
+      # 统一取规范后的根目录：调用方可能传入 8.3 短路径或含 . / .. 的路径，
+      # 子项 FullName 是规范长路径，直接按原字符串长度截断会得到错误的相对路径。
+      $backupScriptsRoot = (Get-Item -LiteralPath $backupScripts -ErrorAction Stop).FullName.TrimEnd('\')
+      $backupPrefix = $backupScriptsRoot + '\'
+      Get-ChildItem -LiteralPath $backupScriptsRoot -Recurse -File | ForEach-Object {
+        $fullPath = $_.FullName
+        if (-not $fullPath.StartsWith($backupPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+          throw "回滚备份路径解析失败: $fullPath"
+        }
+        $rel = $fullPath.Substring($backupPrefix.Length)
+        $dest = Join-Path $scriptsTarget $rel
+        $destDir = Split-Path -Parent $dest
+        if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+        }
+        # 刚替换/回滚时文件句柄释放可能有几秒延迟：每个文件独立重试，避免一个瞬时锁
+        # 让整次回滚半途而废。被清理工具备份进 $oldDir\scripts 的旧残留文件也会在这里一并恢复。
+        $restored = $false
+        for ($restoreTry = 0; $restoreTry -lt 8; $restoreTry++) {
+          try {
+            Copy-Item -LiteralPath $_.FullName -Destination $dest -Force -ErrorAction Stop
+            $restored = $true
+            break
+          } catch {
+            Start-Sleep -Milliseconds (300 * ($restoreTry + 1))
+          }
+        }
+        if (-not $restored) { throw "回滚恢复文件失败: $rel" }
+      }
+    }
+    $createdFile = Join-Path $BackupDir 'created-files.txt'
+    if (Test-Path -LiteralPath $createdFile -PathType Leaf) {
+      foreach ($line in @(Get-Content -LiteralPath $createdFile -Encoding UTF8)) {
+        $rel = ([string]$line).Trim()
+        if ([string]::IsNullOrWhiteSpace($rel) -or $rel -match '(^|[\\/])\.\.([\\/]|$)' -or [IO.Path]::IsPathRooted($rel)) { continue }
+        $dest = Join-Path $scriptsTarget ($rel -replace '/', '\')
+        if (Test-Path -LiteralPath $dest -PathType Leaf) {
+          try { Remove-Item -LiteralPath $dest -Force -ErrorAction Stop } catch { Write-ApplyLog "回滚删除新增文件失败: $rel" }
+        }
+      }
+    }
+    $oldLauncher = Join-Path $TargetDir 'scripts\launcher.cmd'
+    $oldLauncherVbs = Join-Path $TargetDir 'scripts\launcher-hidden.vbs'
+    if (Test-Path -LiteralPath $oldLauncherVbs) {
+      Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $oldLauncherVbs + '"') -WorkingDirectory $env:TEMP -ErrorAction Stop | Out-Null
+    } elseif (Test-Path -LiteralPath $oldLauncher) {
+      Start-Process -FilePath $oldLauncher -WorkingDirectory $env:TEMP -ErrorAction Stop | Out-Null
+    } else {
+      throw '旧版本 launcher 不存在，无法启动回滚服务'
+    }
+    $rollbackDeadline = [DateTimeOffset]::Parse($script:Attempt.stageDeadlineAt)
+    [void](Wait-ApplyDaemonReady -ExpectedVersion $OldVersion -ExpectedBuildId $OldBuildId -Deadline $rollbackDeadline -Label '旧版 daemon')
+    return $true
+  } catch {
+    Write-ApplyLog "轻量更新回滚失败: $($_.Exception.Message)"
+    return $false
+  }
+}
+
+# 清理「不在新包 package-manifest.json 里的旧包文件」（#138）。
+# 逻辑集中在 scripts/package-cleanup.js（先备份再删、只删旧清单与新清单的差集、排除 runtime/ 与根目录
+# 启动/更新脚本）；清理失败只记日志绝不 throw，避免一个残留文件把整次更新拖进回滚。
+function Invoke-PackageScriptCleanup {
+  param(
+    [Parameter(Mandatory = $true)][string]$Mode,
+    [string]$PreviousManifestPath = '',
+    [string]$BackupScriptsDir = '',
+    [switch]$NoBackup
+  )
+  try {
+    $nodeExe = Join-Path $AppDir 'scripts\runtime\node\node.exe'
+    $cleanupJs = Join-Path $AppDir 'scripts\package-cleanup.js'
+    if (-not (Test-Path -LiteralPath $nodeExe -PathType Leaf) -or -not (Test-Path -LiteralPath $cleanupJs -PathType Leaf)) {
+      Write-ApplyLog '旧脚本清理跳过：内置 node 或 package-cleanup.js 不存在'
+      return
+    }
+    $cleanupArgs = @($cleanupJs, '--app-dir', $AppDir, '--data-dir', $DataDir, '--mode', $Mode)
+    if ($PreviousManifestPath -and (Test-Path -LiteralPath $PreviousManifestPath -PathType Leaf)) {
+      $cleanupArgs += @('--previous-manifest', $PreviousManifestPath)
+    }
+    if ($BackupScriptsDir) { $cleanupArgs += @('--backup-scripts-dir', $BackupScriptsDir) }
+    if ($NoBackup) { $cleanupArgs += '--no-backup' }
+    $output = & $nodeExe $cleanupJs @cleanupArgs
+    $exitCode = $LASTEXITCODE
+    foreach ($line in @($output)) { if ($line) { Write-ApplyLog ([string]$line) } }
+    if ($exitCode -ne 0) { Write-ApplyLog "旧脚本清理返回非零退出码 code=$exitCode（已忽略，不影响更新）" }
+  } catch {
+    Write-ApplyLog "旧脚本清理异常已忽略（不影响更新）: $($_.Exception.Message)"
+  }
+}
+
 $oldDir = "$AppDir.old"
 $tmpDir = Join-Path $env:TEMP ("workdaddy-update-" + [guid]::NewGuid().ToString('N'))
 $backupMade = $false
 $lifecycleValidated = $false
 $isSetupPackage = $false
+$isRuntimePatch = [bool]$RuntimePatch
+# 轻量更新的备份只包含被替换的 scripts 文件，必须与完整安装目录备份分开存放，
+# 否则失败重试或成功后的改名清理会把上一次完整更新的唯一回退副本挤掉。
+if ($isRuntimePatch) { $oldDir = "$AppDir.old-runtime" }
 try {
   Write-ApplyLog "start attempt=$AttemptId src=$SrcPackage dst=$AppDir port=$Port pid=$PID"
   if (-not (Test-Path -LiteralPath $SrcPackage -PathType Leaf)) { throw "更新包不存在: $SrcPackage" }
   $isSetupPackage = ([IO.Path]::GetExtension($SrcPackage) -ieq '.exe')
+  if ($isRuntimePatch -and $isSetupPackage) { throw '轻量更新模式只支持 zip 运行时包，不能用于 Setup.exe' }
   $previousDaemonVersion = ''
   $previousBuildId = ''
   $previousDaemonPath = Join-Path $AppDir 'scripts\daemon.js'
@@ -524,7 +631,8 @@ try {
   }
   Set-ApplyStage 'stop'
   Stop-WatchdogAndPort
-  Stop-WorkBuddyForUpdate
+  # 轻量更新只重启 WorkDaddy 自身服务，不打断正在使用的 WorkBuddy 客户端。
+  if (-not $isRuntimePatch) { Stop-WorkBuddyForUpdate }
   $lifecycleValidated = $true
 
   foreach ($launcherPath in @((Join-Path $AppDir 'scripts\launcher.cmd'), (Join-Path $oldDir 'scripts\launcher.cmd'))) {
@@ -550,9 +658,138 @@ try {
     }
     Set-ApplyStage 'install'
     Invoke-ApplySetupInstaller -Package $SrcPackage -TargetDir $AppDir -LogDir $LogDir
+    # Setup.exe 只覆盖同名文件，不删旧脚本；$oldDir 已在安装前完整备份整个 AppDir，
+    # 回滚时 Rollback-App 会把被清理的旧文件连同其它文件一起恢复。
+    Invoke-PackageScriptCleanup -Mode 'full' -PreviousManifestPath (Join-Path $oldDir 'scripts\package-manifest.json') -NoBackup
     Set-ApplyStage 'copy'
     $sourceDaemonVersion = $packageVersion
     $sourceBuildId = ''
+  } elseif ($isRuntimePatch) {
+    Set-ApplyStage 'precheck'
+    if ([string]::IsNullOrWhiteSpace($ExpectedVersion)) { throw '轻量更新缺少预期版本号' }
+    if (-not (Test-Path -LiteralPath (Join-Path $AppDir 'scripts\daemon.js') -PathType Leaf)) {
+      throw "安装目录缺少 scripts\daemon.js 无法应用轻量更新: $AppDir"
+    }
+    $targetScripts = Join-Path $AppDir 'scripts'
+    $targetScriptsFull = [IO.Path]::GetFullPath($targetScripts).TrimEnd('\') + '\'
+    if (Test-Path -LiteralPath $oldDir) { Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+    Set-ApplyStage 'extract'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+    $zip = [IO.Compression.ZipFile]::OpenRead($SrcPackage)
+    try {
+      $runtimeEntries = @()
+      foreach ($entry in $zip.Entries) {
+        $entryName = ([string]$entry.FullName) -replace '\\', '/'
+        if ([string]::IsNullOrWhiteSpace($entryName) -or $entryName.EndsWith('/')) { continue }
+        if ($entryName -match '[^ -~]' -or $entryName -match ':' -or $entryName -notmatch '^scripts/') {
+          throw "轻量更新包包含非法路径条目: $entryName"
+        }
+        # Windows 会吃掉路径分段末尾的点和空格（runtime. 等于 runtime），
+        # 必须在按分段校验前逐段拒绝，否则可以伪装成 runtime./apply-update.ps1 绕过保留名单。
+        $segments = @($entryName.Split('/'))
+        foreach ($segment in $segments) {
+          if ([string]::IsNullOrEmpty($segment) -or $segment -eq '.' -or $segment -eq '..') {
+            throw "轻量更新包包含非法路径条目: $entryName"
+          }
+          if ($segment.EndsWith('.') -or $segment.EndsWith(' ')) {
+            throw "轻量更新包包含非法路径条目: $entryName"
+          }
+          if ($segment -match '(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$') {
+            throw "轻量更新包包含非法路径条目: $entryName"
+          }
+        }
+        if ($entryName -match '(?i)^scripts/runtime(/|$)') { throw "轻量更新包不能覆盖内置运行时: $entryName" }
+        if ($entryName -match '(?i)^scripts/[^/]+\.(exe|ps1|cmd|vbs|ico)$') {
+          throw "轻量更新包包含保留文件: $entryName"
+        }
+        $runtimeEntries += $entryName
+      }
+      if ($runtimeEntries -notcontains 'scripts/daemon.js' -or $runtimeEntries -notcontains 'scripts/inject.js') {
+        throw '轻量更新包缺少 daemon.js 或 inject.js'
+      }
+    } finally {
+      $zip.Dispose()
+    }
+    Expand-Archive -LiteralPath $SrcPackage -DestinationPath $tmpDir -Force
+    $srcRoot = $tmpDir
+    $sourceDaemonText = Get-Content -LiteralPath (Join-Path $srcRoot 'scripts\daemon.js') -Raw
+    $sourceDaemonMatch = [regex]::Match($sourceDaemonText, "const DAEMON_VERSION = '([^']+)'")
+    $sourceDaemonVersion = if ($sourceDaemonMatch.Success) { $sourceDaemonMatch.Groups[1].Value } else { '' }
+    $sourceBuildMatch = [regex]::Match($sourceDaemonText, "const DAEMON_BUILD_ID = '([^']+)'")
+    $sourceBuildId = if ($sourceBuildMatch.Success) { $sourceBuildMatch.Groups[1].Value } else { '' }
+    $sourceProfilePath = Join-Path $srcRoot 'scripts\profile-id.txt'
+    $sourceProfile = if (Test-Path -LiteralPath $sourceProfilePath -PathType Leaf) { (Get-Content -LiteralPath $sourceProfilePath -Raw -Encoding UTF8).Trim() } else { '' }
+    Write-ApplyLog "artifact inspect runtime package=$packageName packageVersion=$packageVersion daemonVersion=$sourceDaemonVersion expected=$ExpectedVersion"
+    if ([string]::IsNullOrWhiteSpace($sourceDaemonVersion)) { throw '轻量更新包 daemon.js 缺少 DAEMON_VERSION' }
+    if ([string]::IsNullOrWhiteSpace($sourceBuildId)) { throw '轻量更新包 daemon.js 缺少 DAEMON_BUILD_ID' }
+    if ($sourceProfile -ne $Profile) {
+      throw "轻量更新包 profile-id $sourceProfile 与目标 $Profile 不一致"
+    }
+    if ($sourceDaemonVersion -ne $ExpectedVersion) {
+      throw "轻量更新包内部 daemon 版本 $sourceDaemonVersion 与预期版本 $ExpectedVersion 不一致"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($packageVersion) -and $sourceDaemonVersion -ne $packageVersion) {
+      throw "轻量更新包内部 daemon 版本 $sourceDaemonVersion 与文件目标版本 $packageVersion 不一致"
+    }
+    Set-ApplyStage 'backup'
+    New-Item -ItemType Directory -Force -Path $oldDir | Out-Null
+    # 旧 package-manifest.json 会在替换时被新包覆盖；先另存到 $oldDir 根下（不在 scripts/ 下，
+    # 因此回滚恢复时不会被拷回 AppDir），供清理器准确知道上一个版本管理过哪些文件。
+    $previousManifestTarget = Join-Path $targetScripts 'package-manifest.json'
+    $savedPreviousManifest = Join-Path $oldDir 'previous-package-manifest.json'
+    if (Test-Path -LiteralPath $previousManifestTarget -PathType Leaf) {
+      Copy-Item -LiteralPath $previousManifestTarget -Destination $savedPreviousManifest -Force -ErrorAction SilentlyContinue
+    }
+    $createdFiles = New-Object System.Collections.Generic.List[string]
+    $copyFiles = @()
+    foreach ($relWithPrefix in $runtimeEntries) {
+      $rel = $relWithPrefix.Substring('scripts/'.Length)
+      $srcFile = Join-Path (Join-Path $srcRoot 'scripts') ($rel -replace '/', '\')
+      if (-not (Test-Path -LiteralPath $srcFile -PathType Leaf)) { continue }
+      $targetFile = Join-Path $targetScripts ($rel -replace '/', '\')
+      $resolvedTarget = [IO.Path]::GetFullPath($targetFile)
+      if (-not $resolvedTarget.StartsWith($targetScriptsFull, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "轻量更新包目标路径越界: $relWithPrefix"
+      }
+      if (Test-Path -LiteralPath $targetFile -PathType Leaf) {
+        $backupFile = Join-Path (Join-Path $oldDir 'scripts') ($rel -replace '/', '\')
+        $backupParent = Split-Path -Parent $backupFile
+        if ($backupParent -and -not (Test-Path -LiteralPath $backupParent)) {
+          New-Item -ItemType Directory -Force -Path $backupParent | Out-Null
+        }
+        Copy-Item -LiteralPath $targetFile -Destination $backupFile -Force -ErrorAction Stop
+      } elseif (-not (Test-Path -LiteralPath $targetFile)) {
+        $createdFiles.Add($rel)
+      }
+      $copyFiles += [pscustomobject]@{ Source = $srcFile; Target = $targetFile }
+    }
+    $createdList = Join-Path $oldDir 'created-files.txt'
+    [IO.File]::WriteAllLines($createdList, [string[]]$createdFiles, (New-Object System.Text.UTF8Encoding($false)))
+    $backupMade = $true
+    Write-ApplyLog "轻量更新已备份被替换文件 files=$($copyFiles.Count) created=$($createdFiles.Count) backup=$oldDir"
+    Set-ApplyStage 'copy'
+    foreach ($item in $copyFiles) {
+      $targetParent = Split-Path -Parent $item.Target
+      if ($targetParent -and -not (Test-Path -LiteralPath $targetParent)) {
+        New-Item -ItemType Directory -Force -Path $targetParent | Out-Null
+      }
+      $copied = $false
+      for ($i = 0; $i -lt 10; $i++) {
+        try {
+          Copy-Item -LiteralPath $item.Source -Destination $item.Target -Force -ErrorAction Stop
+          $copied = $true
+          break
+        } catch {
+          Start-Sleep -Milliseconds 300
+        }
+      }
+      if (-not $copied) { throw "轻量更新写入文件失败: $($item.Target)" }
+    }
+    Write-ApplyLog "轻量更新已替换 scripts 文件数=$($copyFiles.Count)"
+    # 删除前被清文件会备份到 $oldDir\scripts\<相对路径>；若后续重启/版本验证失败，
+    # Rollback-RuntimePatch 会把 $oldDir\scripts 下所有文件拷回安装目录，自动把旧脚本恢复。
+    Invoke-PackageScriptCleanup -Mode 'runtime' -PreviousManifestPath $savedPreviousManifest -BackupScriptsDir (Join-Path $oldDir 'scripts')
   } else {
     Set-ApplyStage 'backup'
   # 上一次留下的 .old 可能才是唯一完整的一份（上次在 Move 之后崩溃），
@@ -653,14 +890,23 @@ try {
     throw "新版 daemon 实际版本 $runningVersion 与包内 daemon 版本 $sourceDaemonVersion 不一致"
   }
 
-  # 成功后不删备份：这是用户回退到上一版本的唯一副本。改成带时间戳的名字，
-  # 只保留最近一份，避免占空间。
-  if (Test-Path -LiteralPath $oldDir) {
+  # 轻量更新的备份只是被替换的 scripts 文件副本，验证通过后即完成使命，直接清理；
+  # 完整更新才保留旧安装目录作为用户回退到上一版本的唯一完整副本，改成带时间戳的
+  # 名字并只保留最近一份。清理只认完整备份命名，不能误删历史完整备份。
+  if ($isRuntimePatch) {
+    if (Test-Path -LiteralPath $oldDir) {
+      try { Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction Stop } catch {
+        Write-ApplyLog "清理轻量更新备份失败（保留 $oldDir）: $($_.Exception.Message)"
+      }
+    }
+  } elseif (Test-Path -LiteralPath $oldDir) {
     $bakDir = "$AppDir.old-" + (Get-Date -Format 'yyyyMMddHHmmss')
     try {
       Move-Item -LiteralPath $oldDir -Destination $bakDir -Force -ErrorAction Stop
       Write-ApplyLog "已保留上一版本备份 $bakDir"
+      $fullBackupPattern = '^' + [regex]::Escape((Split-Path $AppDir -Leaf)) + '\.old-\d{14}$'
       Get-ChildItem -LiteralPath (Split-Path $AppDir -Parent) -Directory -Filter ((Split-Path $AppDir -Leaf) + '.old-*') -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $fullBackupPattern } |
         Sort-Object LastWriteTime -Descending | Select-Object -Skip 1 | ForEach-Object {
           try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue } catch {}
         }
@@ -676,7 +922,10 @@ try {
   $failureMessage = $_.Exception.Message
   $errorCode = Get-ApplyErrorCode -Message $failureMessage
   $recoverySucceeded = $false
-  if ($backupMade) {
+  if ($backupMade -and $isRuntimePatch) {
+    Set-ApplyStage 'rollback'
+    $recoverySucceeded = Rollback-RuntimePatch -BackupDir $oldDir -TargetDir $AppDir -OldVersion $previousDaemonVersion -OldBuildId $previousBuildId
+  } elseif ($backupMade) {
     Set-ApplyStage 'rollback'
     $recoverySucceeded = Rollback-App -OldDir $oldDir -TargetDir $AppDir
   } elseif (-not $lifecycleValidated) {

@@ -254,6 +254,12 @@ replaceOnce(
   '注入路径 win32 语义'
 );
 replaceOnce(
+  'scripts/test/workbuddy-target-heal.test.js',
+  "test('安装目标自愈优先运行中的版本，并跳过其它产品的安装根', (t) => {",
+  "test('安装目标自愈优先运行中的版本，并跳过其它产品的安装根', { skip: process.platform !== 'win32' ? '仅 Windows 安装根归属判定适用' : false }, (t) => {",
+  'Windows 安装根归属跳过: 目标自愈'
+);
+replaceOnce(
   'scripts/test/client-install-selection.test.js',
   "test('按安装归属排除国际版同名进程，只保留本产品运行安装', (t) => {",
   "test('按安装归属排除国际版同名进程，只保留本产品运行安装', { skip: process.platform !== 'win32' ? '仅 Windows 安装布局适用' : false }, (t) => {",

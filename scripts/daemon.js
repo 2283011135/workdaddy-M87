@@ -84,6 +84,10 @@ const {
   getUpdateAttemptTiming,
   isUpdateAttemptActive,
   parseUpdateAttemptReceipts,
+  buildPowerShellDownloadScript,
+  interpretPowerShellDownloadResult,
+  buildPowerShellGetScript,
+  parsePowerShellGetOutput,
 } = require('./update-service.js');
 const { createSessionSearch } = require('./session-search.js');
 const { normalizeSearchRequest } = require('./search-request.js');
@@ -229,6 +233,7 @@ const {
   checkinDisplayValue,
   getAccountOrder,
   setAccountOrder,
+  applyImportedAccountOrder,
   setAccountNote,
   normalizeSyncPreferences,
   applyAccountNotes,
@@ -322,6 +327,7 @@ const {
   createScheduleTicker,
   taskNeedsPanelClosed,
   stepsContainCheckin,
+  setCheckinAutomationEnabled,
   taskIsPassiveCleanup,
   isSupportedTaskSchema,
   isTaskCompatible,
@@ -356,7 +362,7 @@ const acquireAutomationInput = createRendererGate();
 let automationInputActive = false;
 
 const { previewPackage, PACKAGE_FORMAT_VERSION } = require('./automation-packages.js');
-const { exportTasks, importTasks, readTransferBody } = require('./automation-transfer.js');
+const { exportTasks, importTasks, exportDefinitions, importDefinitions, readTransferBody } = require('./automation-transfer.js');
 const { createAutomationDiscovery } = require('./automation-discovery.js');
 const { createAutomationLikesClient } = require('./automation-likes.js');
 const { createOfficialAutomationSync } = require('./official-automation-sync.js');
@@ -979,8 +985,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
 // 模型页额度：宿主不下发 freeQuota 时按官方 rate-limit progress 代查。
-const DAEMON_VERSION = '5.2.0.18';
-const DAEMON_BUILD_ID = 'release-5.2.0.18-local.1';
+const DAEMON_VERSION = '5.2.0.21';
+const DAEMON_BUILD_ID = 'release-5.2.0.21-local.1';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -1242,6 +1248,9 @@ const UPDATE_DIR = path.join(DATA_DIR, 'update'); // 下载/解包目录
 const UPDATE_CHECK_CACHE = path.join(DATA_DIR, 'update-check.json');
 const UPDATE_ATTEMPT_FILE = path.join(UPDATE_DIR, 'last-attempt.json');
 const UPDATE_DEBUG_LOG = path.join(UPDATE_DIR, 'update-debug.log');
+// 轻量更新尝试标记：真正开始应用前写入；成功后新版 daemon 会清理，失败回滚后
+// 旧 daemon 看到同版本标记就改用完整安装包，避免反复撞同一个失败的轻量更新。
+const RUNTIME_FALLBACK_FILE = path.join(UPDATE_DIR, 'runtime-fallback.json');
 // 更新状态机（面板轮询用）：idle | checking | downloading | verifying | installing | done | error
 const updateState = {
   status: 'idle',
@@ -1274,17 +1283,23 @@ const updateState = {
   // 统一更新尝试契约：阶段截止时间、是否可重试/需手动处理，供面板恢复展示。
   attempt: null,
   source: null, // 本次/上次检查成功的更新源（github | gitee），用于粘性优先与面板展示
+  releaseUrl: null, // 对应 Release 页面地址：下载/校验/安装失败时供面板给出系统浏览器手动下载入口
   // 同一版本、同一安装包在各个源上的下载地址。下载失败时按这个列表换源，
   // 而不是在同一个被墙/404 的 URL 上重试到放弃。
   mirrors: [],
+  // Windows 更新模式：runtime = 只下载轻量运行时包并替换 scripts/；full = 完整安装包。
+  updateMode: 'full',
+  // 选择轻量更新时保留完整安装包信息：下载失败或轻量应用回滚后自动回退完整包。
+  fullUpdate: null,
 };
 let updateTimer = null;
 let updateDownloadPromise = null;
 // 检查更新的单飞 Promise：并发请求（启动检查 + 面板打开 + 手动点击）复用同一次网络请求，
 // 避免多个源被打两遍、也避免后返回的旧结果覆盖新状态。
 let updateCheckPromise = null;
-// Node 自带 CA 无法验证代理/杀毒软件证书链时，整个更新链路改用系统证书链。
-let updateUsesPowerShellTransport = false;
+// Node 自带 CA 无法验证代理/杀毒软件证书链时，只把「该主机」记入系统证书链通道。
+// 不做全局布尔锁存：GitHub API 证书失败不能把本身直连正常的 Gitee 下载也拖进 PowerShell。
+const updatePowerShellHosts = new Set();
 let updateApplyPromise = null;
 // 返回 404 的更新源冷却表：sourceId -> 冷却截止时间（毫秒）。
 // Gitee 仓库当前没有发布 Release，必须记住这个结论而不是每 6 小时再打一次。
@@ -1298,6 +1313,110 @@ function mergeUpdateSourceCooldowns(raw) {
     if (!UPDATE_SOURCES.some((source) => source.id === id)) continue;
     if (Number.isFinite(value) && value > now) updateSourceCooldowns[id] = value;
   }
+}
+
+function readRuntimeFallbackMarker() {
+  try {
+    const marker = JSON.parse(fs.readFileSync(RUNTIME_FALLBACK_FILE, 'utf8'));
+    const version = String((marker && marker.version) || '').replace(/^v/i, '').trim();
+    if (!version) return null;
+    if (semverCompare(version, DAEMON_VERSION) <= 0) {
+      try { fs.rmSync(RUNTIME_FALLBACK_FILE, { force: true }); } catch (_) {}
+      return null;
+    }
+    return { version, at: Number(marker.at) || 0 };
+  } catch (_) {
+    return null;
+  }
+}
+
+function runtimeFallbackBlocked(version) {
+  const latest = String(version || '').replace(/^v/i, '').trim();
+  const marker = readRuntimeFallbackMarker();
+  return !!(latest && marker && semverCompare(marker.version, latest) === 0);
+}
+
+function writeRuntimeFallbackMarker(version) {
+  try {
+    fs.mkdirSync(UPDATE_DIR, { recursive: true });
+    fs.writeFileSync(RUNTIME_FALLBACK_FILE, JSON.stringify({
+      version: String(version || '').replace(/^v/i, '').trim(),
+      at: Date.now(),
+    }), { mode: 0o600 });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function fullUpdateFieldsFrom(full) {
+  if (!full || !full.assetName || !full.dmgUrl) return null;
+  const sha = normalizeAssetSha256(full.assetSha256) || normalizeAssetSha256(full.dmgSha256);
+  return {
+    assetName: full.assetName,
+    dmgUrl: full.dmgUrl,
+    dmgSize: Number(full.dmgSize) || 0,
+    assetSha256: sha,
+    dmgSha256: sha,
+    assetFromManifest: full.assetFromManifest === true,
+    assetProfileId: full.assetProfileId || PROFILE.id,
+    checksumsUrl: full.checksumsUrl || null,
+    mirrors: Array.isArray(full.mirrors) ? full.mirrors : [],
+  };
+}
+
+function applyFullUpdateToState(full) {
+  const fields = fullUpdateFieldsFrom(full);
+  if (!fields) return false;
+  Object.assign(updateState, fields, {
+    updateMode: 'full',
+    fullUpdate: null,
+    downloaded: false,
+    verified: false,
+    packagePath: null,
+    error: null,
+  });
+  return true;
+}
+
+function normalizeCachedUpdateMode(cache) {
+  if (!cache || cache.updateMode !== 'runtime') return cache;
+  const latest = String(cache.latest || '').replace(/^v/i, '').trim();
+  if (!latest || !runtimeFallbackBlocked(latest)) return cache;
+  const full = fullUpdateFieldsFrom(cache.fullUpdate);
+  if (!full) return cache;
+  return { ...cache, ...full, updateMode: 'full', fullUpdate: null };
+}
+
+function switchUpdateStateToFull() {
+  const full = updateState.fullUpdate;
+  if (!applyFullUpdateToState(full)) return false;
+  try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify(updateCachePayload())); } catch (_) {}
+  return true;
+}
+
+// 安装目录里的更新脚本必须真的认识 -RuntimePatch 与 -ExpectedVersion：旧版脚本
+// 收到未知参数会在参数绑定阶段直接退出且写不出回执，面板只能干等到启动宽限超时。
+function windowsRuntimePatchSupported() {
+  try {
+    const script = fs.readFileSync(path.join(WORKDADDY_DIR_WIN, 'scripts', 'apply-update.ps1'), 'utf8');
+    return /\[switch\]\$RuntimePatch/i.test(script) && /\[string\]\$ExpectedVersion/i.test(script);
+  } catch (_) {
+    return false;
+  }
+}
+
+// 轻量更新只有在本地脚本支持、且同一版本还没有失败回滚标记时才可用；
+// 任一条件不满足就切回同一版本的完整安装包，避免重试链路反复下载并应用同一个失败包。
+function switchUnavailableRuntimeToFull(reason) {
+  if (updateState.updateMode !== 'runtime' || !updateState.fullUpdate) return false;
+  const blocked = runtimeFallbackBlocked(updateState.latest);
+  const unsupported = !windowsRuntimePatchSupported();
+  if (!blocked && !unsupported) return false;
+  if (!switchUpdateStateToFull()) return false;
+  log('[update] 轻量更新' + (blocked ? '失败标记生效' : '不受本地更新脚本支持') + ' 改用完整安装包'
+    + (reason ? ' (' + reason + ')' : ''));
+  return true;
 }
 
 // 启动时读取上次成功的更新源（粘性源）与检查缓存/冷却状态：
@@ -1357,6 +1476,30 @@ function buildUpdateMirrors(candidates, selectedCandidate, selectedAsset) {
       checksumsUrl: candidateChecksumsUrl(candidate),
       size: Number(candidate.dmgSize) || 0,
       sha256: candidate.dmgSha256 || null,
+    });
+  };
+  push(selectedCandidate);
+  for (const candidate of candidates) push(candidate);
+  return mirrors;
+}
+
+function buildRuntimeMirrors(candidates, selectedCandidate) {
+  const runtime = selectedCandidate && selectedCandidate.runtime;
+  if (!runtime || !runtime.asset || !runtime.asset.name) return [];
+  const assetName = runtime.asset.name;
+  const mirrors = [];
+  const push = (candidate) => {
+    const entry = candidate && candidate.runtime;
+    if (!entry || !entry.asset || entry.asset.name !== assetName) return;
+    if (!entry.url || !validateAssetUrl(entry.url)) return;
+    if (mirrors.some((item) => item.url === entry.url)) return;
+    mirrors.push({
+      source: candidate.source.id,
+      assetName,
+      url: entry.url,
+      checksumsUrl: candidateChecksumsUrl(candidate),
+      size: Number(entry.size) || 0,
+      sha256: entry.sha256 || null,
     });
   };
   push(selectedCandidate);
@@ -1494,27 +1637,54 @@ function isCertificateError(error) {
   return /UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|CERT_|unable to verify the first certificate|unable to get (local )?issuer|certificate/i.test(text);
 }
 
-function powerShellQuote(value) {
-  return "'" + String(value == null ? '' : value).replace(/'/g, "''") + "'";
+function hostnameOfUrl(value) {
+  try { return new URL(String(value || '')).hostname.toLowerCase(); } catch (_) { return ''; }
+}
+
+function rememberPowerShellHost(urlOrHost) {
+  const raw = String(urlOrHost || '').trim().toLowerCase();
+  const host = raw.includes('://') ? hostnameOfUrl(raw) : raw;
+  if (!host || updatePowerShellHosts.has(host)) return false;
+  updatePowerShellHosts.add(host);
+  return true;
+}
+
+// Release 页面地址只接受 https 的 github.com / gitee.com 官方主机与发布页路径，供系统浏览器手动下载兜底。
+// 未指定源时默认给 Gitee 发布页：国内用户手动下载兜底不依赖 GitHub 可达性。
+function releasePageUrlOf(rawUrl, sourceId) {
+  const value = String(rawUrl || '').trim();
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'https:' && !parsed.username && !parsed.password &&
+        (!parsed.port || parsed.port === '443') &&
+        (parsed.hostname === 'github.com' || parsed.hostname === 'gitee.com') &&
+        parsed.pathname.includes('/releases')) {
+      return parsed.toString();
+    }
+  } catch (_) {}
+  return sourceId === 'github'
+    ? `https://github.com/${UPDATE_REPO}/releases`
+    : `https://gitee.com/${UPDATE_GITEE_REPO}/releases`;
 }
 
 // Node 使用自带 CA，无法验证公司代理/杀毒软件注入的证书链时，
-// 退回 Windows 系统证书链（PowerShell Invoke-WebRequest）读取 JSON。
+// 退回 Windows 系统证书链（HttpWebRequest）读取响应，返回契约与 httpsGet 完全一致。
 function httpsGetPowerShell(url, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const seconds = Math.max(5, Math.ceil((Number(timeoutMs) || UPDATE_REQ_TIMEOUT) / 1000));
-    const script = [
-      '$ErrorActionPreference="Stop";',
-      '$ProgressPreference="SilentlyContinue";',
-      '[Console]::OutputEncoding=[Text.Encoding]::UTF8;',
-      // 不跟随重定向：URL 已按白名单校验，跨主机跳转一律视为失败，避免
-      // 系统证书链通道把请求带到未校验的主机。
-      `$r=Invoke-WebRequest -UseBasicParsing -Uri ${powerShellQuote(url)} -Headers @{'User-Agent'='WorkDaddy/${DAEMON_VERSION}';'Accept'='application/vnd.github+json'} -TimeoutSec ${seconds} -MaximumRedirection 0 -ErrorAction Stop;`,
-      'Write-Output ("__STATUS__" + [int]$r.StatusCode);',
-      'Write-Output $r.Content',
-    ].join(' ');
+    const ms = Math.max(5000, Number(timeoutMs) || UPDATE_REQ_TIMEOUT);
+    const script = buildPowerShellGetScript({
+      url,
+      timeoutMs: ms,
+      userAgent: 'WorkDaddy/' + DAEMON_VERSION,
+    });
     let settled = false;
-    const finish = (fn, value) => { if (settled) return; settled = true; fn(value); };
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(value);
+    };
     let child;
     try {
       child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true });
@@ -1527,11 +1697,15 @@ function httpsGetPowerShell(url, timeoutMs) {
     child.stderr.on('data', (chunk) => { stderr += String(chunk); });
     child.on('error', (error) => finish(reject, error));
     child.on('close', (code) => {
-      if (code !== 0) return finish(reject, new Error('系统证书链请求失败: ' + stderr.trim().slice(0, 200)));
-      const match = stdout.match(/__STATUS__(\d+)\r?\n([\s\S]*)$/);
-      if (!match) return finish(reject, new Error('系统证书链响应格式无效'));
-      finish(resolve, { status: Number(match[1]), body: match[2] });
+      const parsed = parsePowerShellGetOutput(code, stdout, stderr);
+      if (parsed.error) return finish(reject, parsed.error);
+      finish(resolve, { status: parsed.status, body: parsed.body, headers: parsed.headers });
     });
+    timer = setTimeout(() => {
+      try { child.kill(); } catch (_) {}
+      finish(reject, new Error('系统证书链请求超时'));
+    }, ms + 10000);
+    if (typeof timer.unref === 'function') timer.unref();
   });
 }
 
@@ -1553,6 +1727,22 @@ function httpsGet(url, timeoutMs) {
     req.on('error', (error) => finish(reject, error));
     req.setTimeout(timeoutMs || UPDATE_REQ_TIMEOUT, () => { req.destroy(new Error('request timeout')); });
   });
+}
+
+// 元数据请求（Releases API 与 update-manifest.json）：优先 Node 直连；Node 证书链失败时
+// 只把该主机记入系统证书链通道并本次回退，不影响其它证书正常的源。
+async function httpsGetWithFallback(url, timeoutMs) {
+  const host = hostnameOfUrl(url);
+  if (!(IS_WIN && host && updatePowerShellHosts.has(host))) {
+    try {
+      return await httpsGet(url, timeoutMs);
+    } catch (error) {
+      if (!IS_WIN || !isCertificateError(error)) throw error;
+      rememberPowerShellHost(host || url);
+      log('[update] Node TLS 证书链不可用 改用系统证书链请求 ' + (host || url) + ': ' + (error.message || error));
+    }
+  }
+  return httpsGetPowerShell(url, timeoutMs);
 }
 
 // 从 Release body 解析 SHA-256（发布时把 `SHA256: <hex>` 写进 Release notes）
@@ -1593,6 +1783,7 @@ function updateCachePayload() {
   return {
     latest: updateState.latest,
     source: updateState.source,
+    releaseUrl: updateState.releaseUrl || null,
     dmgUrl: updateState.dmgUrl,
     dmgSize: updateState.dmgSize,
     assetName: updateState.assetName,
@@ -1602,6 +1793,8 @@ function updateCachePayload() {
     dmgSha256: updateState.dmgSha256,
     checksumsUrl: updateState.checksumsUrl,
     mirrors: Array.isArray(updateState.mirrors) ? updateState.mirrors : [],
+    updateMode: updateState.updateMode === 'runtime' ? 'runtime' : 'full',
+    fullUpdate: updateState.fullUpdate || null,
     notes: updateState.notes,
     publishedAt: updateState.publishedAt,
     checkedAt: updateState.checkedAt,
@@ -1611,7 +1804,8 @@ function updateCachePayload() {
   };
 }
 
-function applyCachedUpdateCheck(cache) {
+function applyCachedUpdateCheck(rawCache) {
+  const cache = normalizeCachedUpdateMode(rawCache);
   const cachedLatest = String((cache && cache.latest) || '').replace(/^v/i, '');
   if (!cachedLatest) return false;
   updateState.latest = cachedLatest;
@@ -1626,9 +1820,12 @@ function applyCachedUpdateCheck(cache) {
   updateState.checksumsUrl = cache.checksumsUrl || null;
   // 缓存里不带镜像列表也要能工作：退化成只用当前地址重试。
   updateState.mirrors = Array.isArray(cache.mirrors) ? cache.mirrors : [];
+  updateState.updateMode = cache.updateMode === 'runtime' ? 'runtime' : 'full';
+  updateState.fullUpdate = updateState.updateMode === 'runtime' ? (cache.fullUpdate || null) : null;
   updateState.notes = cache.notes || '';
   updateState.publishedAt = cache.publishedAt || null;
   updateState.checkedAt = cache.checkedAt || Date.now();
+  updateState.releaseUrl = releasePageUrlOf(cache.releaseUrl, cache.source || updateState.source);
   updateState.message = updateState.hasUpdate ? '发现新版本 v' + cachedLatest : '已是最新版本';
   return true;
 }
@@ -1641,6 +1838,7 @@ function restoreDownloadedUpdateState() {
   let cache = null;
   try { cache = JSON.parse(fs.readFileSync(UPDATE_CHECK_CACHE, 'utf8')); } catch (_) { return false; }
   if (!cache) return false;
+  cache = normalizeCachedUpdateMode(cache);
   const assetName = path.basename(String(cache.assetName || ''));
   if (!assetName || !/\.(exe|zip|dmg|deb)$/i.test(assetName)) return false;
   // 只恢复「本产品资产名 + 确实高于当前版本」的包。共享 WBSWITCH_DATA_DIR、
@@ -1716,6 +1914,9 @@ function checkUpdateWindows(force) {
     return Promise.resolve(updateState);
   }
   if (updateCheckPromise) return updateCheckPromise;
+  // 同一版本刚回滚过轻量更新时，即使还在 60 秒检查冷却里也先把状态切到完整包，
+  // 面板拿到的 assetName / updateMode 立刻就是完整安装包。
+  switchUnavailableRuntimeToFull('check');
   const sinceLastCheck = Date.now() - (updateState.lastCheckAttemptAt || updateState.checkedAt || 0);
   // 非强制请求复用 6 小时缓存；即使 force=1（手动点检查）也至少间隔 60 秒，
   // 避免用户反复开关「关于」面板时每次都打 GitHub API 触发未认证限流。
@@ -1734,15 +1935,9 @@ function checkUpdateWindows(force) {
     sources: order.map((source) => source.id),
     portable: IS_PORTABLE_WIN,
   });
-  updateUsesPowerShellTransport = false;
   let emptySources = 0;
   const attempts = order.map((source, orderIndex) => {
-    const fetchRelease = () => httpsGet(source.api).catch((error) => {
-      if (!isCertificateError(error)) throw error;
-      updateUsesPowerShellTransport = true;
-      log(`[update] Node TLS 证书链不可用 改用系统证书链请求 ${source.id} Releases: ` + (error.message || error));
-      return httpsGetPowerShell(source.api, UPDATE_REQ_TIMEOUT);
-    });
+    const fetchRelease = () => httpsGetFollow(source.api, UPDATE_REQ_TIMEOUT);
     return fetchRelease()
       .then(({ status, body }) => {
         if (status !== 200) {
@@ -1804,18 +1999,39 @@ function checkUpdateWindows(force) {
       ));
       const selectedCandidate = packageCandidate || latestCandidate;
       const selectedAsset = selectedCandidate.asset || null;
+      const latest = latestCandidate.latest;
       const checksumsAsset = (selectedCandidate.rel.assets || []).find((item) =>
         item && item.name === 'SHA256SUMS.txt' &&
         typeof item.browser_download_url === 'string' &&
         item.browser_download_url.startsWith(selectedCandidate.source.downloadRoot + '/') &&
         validateAssetUrl(item.browser_download_url)
       ) || null;
-      const latest = latestCandidate.latest;
+      const runtime = IS_WIN && !IS_PORTABLE_WIN && selectedAsset &&
+        windowsRuntimePatchSupported() &&
+        selectedCandidate.runtime && selectedCandidate.runtime.asset ? selectedCandidate.runtime : null;
+      const runtimeBlocked = !!(runtime && runtimeFallbackBlocked(latest));
+      const useRuntime = !!(runtime && !runtimeBlocked);
+      const primaryAssetName = useRuntime
+        ? runtime.asset.name
+        : (selectedAsset ? selectedAsset.name : null);
       const previousLatest = updateState.latest;
       const previousAssetName = updateState.assetName;
       const sameDownloadedPackage = updateState.downloaded && updateState.verified &&
         updateState.packagePath && fs.existsSync(updateState.packagePath) &&
-        previousLatest === latest && previousAssetName === (selectedAsset ? selectedAsset.name : null);
+        previousLatest === latest && previousAssetName === primaryAssetName;
+      const fullMirrors = buildUpdateMirrors(candidates, selectedCandidate, selectedAsset);
+      const checksumsUrl = checksumsAsset ? checksumsAsset.browser_download_url : null;
+      const fullUpdate = selectedAsset ? {
+        assetName: selectedAsset.name,
+        dmgUrl: selectedCandidate.dmgUrl,
+        dmgSize: Number(selectedCandidate.dmgSize) || 0,
+        assetSha256: selectedCandidate.dmgSha256 || null,
+        dmgSha256: selectedCandidate.dmgSha256 || null,
+        assetFromManifest: selectedCandidate.assetFromManifest === true,
+        assetProfileId: PROFILE.id,
+        checksumsUrl,
+        mirrors: fullMirrors,
+      } : null;
       updateState.latest = latest;
       updateState.hasUpdate = semverCompare(latest, DAEMON_VERSION) > 0;
       updateState.source = selectedCandidate.source.id;
@@ -1823,22 +2039,21 @@ function checkUpdateWindows(force) {
       for (const candidate of candidates) {
         if (candidate && candidate.source) delete updateSourceCooldowns[candidate.source.id];
       }
-      updateState.releaseUrl = selectedCandidate.rel.html_url ||
-        (selectedCandidate.source.id === 'gitee'
-          ? `https://gitee.com/${UPDATE_GITEE_REPO}/releases`
-          : `https://github.com/${UPDATE_REPO}/releases`);
+      updateState.releaseUrl = releasePageUrlOf(selectedCandidate.rel.html_url, selectedCandidate.source.id);
       updateState.notes = String(latestCandidate.rel.body || '').slice(0, 4000);
       updateState.publishedAt = selectedCandidate.rel.published_at || selectedCandidate.rel.created_at || null;
-      updateState.assetName = selectedAsset ? selectedAsset.name : null;
-      updateState.assetFromManifest = !!(selectedAsset && selectedCandidate.assetFromManifest);
+      updateState.assetName = primaryAssetName;
+      updateState.assetFromManifest = !!(selectedAsset && (useRuntime || selectedCandidate.assetFromManifest));
       updateState.assetProfileId = selectedAsset ? PROFILE.id : null;
-      updateState.dmgUrl = selectedCandidate.dmgUrl;
-      updateState.dmgSize = Number(selectedCandidate.dmgSize) || 0;
-      updateState.checksumsUrl = checksumsAsset ? checksumsAsset.browser_download_url : null;
-      updateState.mirrors = buildUpdateMirrors(candidates, selectedCandidate, selectedAsset);
-      updateState.assetSha256 = selectedCandidate.dmgSha256 ||
+      updateState.dmgUrl = useRuntime ? runtime.url : selectedCandidate.dmgUrl;
+      updateState.dmgSize = useRuntime ? (Number(runtime.size) || 0) : (Number(selectedCandidate.dmgSize) || 0);
+      updateState.checksumsUrl = useRuntime ? null : checksumsUrl;
+      updateState.mirrors = useRuntime ? buildRuntimeMirrors(candidates, selectedCandidate) : fullMirrors;
+      updateState.assetSha256 = (useRuntime ? runtime.sha256 : selectedCandidate.dmgSha256) ||
         (sameDownloadedPackage ? updateState.assetSha256 : null);
       updateState.dmgSha256 = updateState.assetSha256;
+      updateState.updateMode = useRuntime ? 'runtime' : 'full';
+      updateState.fullUpdate = useRuntime ? fullUpdate : null;
       if (!sameDownloadedPackage) {
         updateState.downloaded = false;
         updateState.verified = false;
@@ -1854,7 +2069,7 @@ function checkUpdateWindows(force) {
         updateState.message = '发现新版本 v' + latest;
       }
       try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify(updateCachePayload())); } catch (_) {}
-      log(`[update] 检查完成: source=${updateState.source} latest=${latest} hasUpdate=${updateState.hasUpdate} asset=${updateState.assetName || 'none'} (current=${DAEMON_VERSION})`);
+      log(`[update] 检查完成: source=${updateState.source} latest=${latest} hasUpdate=${updateState.hasUpdate} asset=${updateState.assetName || 'none'} mode=${updateState.updateMode} (current=${DAEMON_VERSION})`);
       updateDebug('check-result', {
         source: updateState.source,
         current: DAEMON_VERSION,
@@ -1864,6 +2079,8 @@ function checkUpdateWindows(force) {
         assetSize: updateState.dmgSize,
         hasChecksums: !!updateState.checksumsUrl,
         publishedAt: updateState.publishedAt,
+        updateMode: updateState.updateMode,
+        runtimeBlocked,
       });
       return updateState;
     })
@@ -1888,11 +2105,10 @@ function checkUpdateWindows(force) {
   return updateCheckPromise;
 }
 
-// 仅从白名单域下载，自动跟随 GitHub 302，硬限制单个文件大小。
-// 系统证书链下载：PowerShell 使用 Windows 证书存储，能通过公司代理/杀毒软件注入的根证书。
-// 这里用 HttpWebRequest + Range + 追加写，而不是 Invoke-WebRequest -OutFile：
-// 后者不支持续传、且 -TimeoutSec 是整包总时长，40MB 慢速链路上必然被掐断，
-// 每次重试又从 0 开始 —— 表现就是「一直在下载」永远下不完。
+// 仅从白名单域下载，自动跟随 GitHub / Gitee 302，硬限制单个文件大小。
+// 系统证书链下载：PowerShell HttpWebRequest 用 Windows 证书存储过公司代理/杀软根证书，
+// 脚本逻辑由 update-service.buildPowerShellDownloadScript 统一生成（支持续传、逐跳白名单、
+// 206/Content-Length 对齐与状态码校验），这里负责落盘字节计数与按退出码清理残卷。
 function downloadUrlToFilePowerShell(url, dest, options) {
   const opts = options || {};
   if (!validateAssetUrl(url)) return Promise.reject(new Error('下载地址不在允许的白名单: ' + url));
@@ -1912,127 +2128,97 @@ function downloadUrlToFilePowerShell(url, dest, options) {
   }
   return new Promise((resolve, reject) => {
     let settled = false;
-    const finish = (fn, value) => { if (settled) return; settled = true; fn(value); };
-    const fail = (error) => {
-      // 保留已下载字节（不删 dest），交给上层重试续传；只有纯错误才丢弃。
-      finish(reject, error);
+    let stallTimer = null;
+    const stallMs = Math.max(500, Number(opts.stallTimeoutMs) ||
+      (typeof UPDATE_STALL_TIMEOUT === 'number' ? UPDATE_STALL_TIMEOUT : 90000));
+    const stallTick = Math.min(1000, Math.max(100, Math.floor(stallMs / 3)));
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (stallTimer) clearTimeout(stallTimer);
+      fn(value);
     };
-    const script = [
-      '$ErrorActionPreference="Stop";',
-      '$ProgressPreference="SilentlyContinue";',
-      '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;',
-      `$dest = ${powerShellQuote(dest)};`,
-      `$existing = ${existing};`,
-      `$maxBytes = ${Math.floor(maxBytes)};`,
-      `$url = ${powerShellQuote(url)};`,
-      '$maxHops = 6;',
-      '$hops = 0;',
-      // 手工跟随 3xx：自动重定向会把请求带到任意主机，必须在每一跳都校验协议、
-      // 端口与主机白名单（与 validateAssetUrl 同一套规则），超出跳数直接失败。
-      'while ($true) {',
-      '  $resp = $null;',
-      '  $req = [Net.HttpWebRequest]::Create($url);',
-      `  $req.UserAgent = ${powerShellQuote('WorkDaddy/' + DAEMON_VERSION)};`,
-      '  $req.Timeout = 30000;', // 建连/等响应头
-      '  $req.ReadWriteTimeout = 90000;', // 单次读超时：只要还在出数据就不会断
-      '  $req.AllowAutoRedirect = $false;',
-      '  $req.MaximumAutomaticRedirections = 1;',
-      '  if ($existing -gt 0) { $req.AddRange($existing) }',
-      '  $redirect = $null;',
-      '  try { $resp = $req.GetResponse() } catch {',
-      '    $r = $_.Exception.Response;',
-      '    if (-not $r) { [Console]::Error.WriteLine($_.Exception.Message); exit 4 }',
-      '    $code = [int]$r.StatusCode;',
-      '    if ($code -ge 300 -and $code -lt 400) {',
-      '      $redirect = [string]$r.Headers["Location"];',
-      '      $r.Close();',
-      '      if ([string]::IsNullOrWhiteSpace($redirect)) { [Console]::Error.WriteLine("重定向响应缺少 Location"); exit 5 }',
-      '    } elseif ($code -eq 416) { exit 3 }',
-      '    else { [Console]::Error.WriteLine($_.Exception.Message); exit 4 }',
-      '  }',
-      '  if (-not $redirect) { break }',
-      '  $hops = $hops + 1;',
-      '  if ($hops -gt $maxHops) { [Console]::Error.WriteLine("重定向次数超过上限"); exit 5 }',
-      '  if ([Uri]::IsWellFormedUriString($redirect, [UriKind]::Absolute)) { $next = [Uri]$redirect } else { $next = [Uri]::new([Uri]$url, $redirect) }',
-      '  if ($next.Scheme -ne "https") { [Console]::Error.WriteLine("重定向协议被拒绝"); exit 5 }',
-      '  if (-not [string]::IsNullOrEmpty($next.UserInfo)) { [Console]::Error.WriteLine("重定向地址包含凭据"); exit 5 }',
-      '  if ($next.Port -ne 443) { [Console]::Error.WriteLine("重定向端口被拒绝"); exit 5 }',
-      '  $nextHost = $next.Host.ToLowerInvariant();',
-      '  $hostAllowed = ($nextHost -eq "github.com" -or $nextHost -eq "api.github.com" -or $nextHost -eq "gitee.com" -or $nextHost.EndsWith(".githubusercontent.com") -or $nextHost.EndsWith(".gitee.com"));',
-      '  if (-not $hostAllowed) { [Console]::Error.WriteLine("重定向目标不在白名单: " + $nextHost); exit 5 }',
-      '  $url = $next.AbsoluteUri;',
-      '}',
-      '$status = [int]$resp.StatusCode;',
-      'if ($existing -gt 0 -and $status -eq 206) { $mode = [IO.FileMode]::Append } else { $mode = [IO.FileMode]::Create }',
-      '$fs = [IO.File]::Open($dest, $mode, [IO.FileAccess]::Write);',
-      '$src = $resp.GetResponseStream();',
-      '$buf = New-Object byte[] 262144;',
-      '$written = if ($mode -eq [IO.FileMode]::Append) { $existing } else { 0 };',
-      'while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {',
-      '  if ($written + $n -gt $maxBytes) { [Console]::Error.WriteLine("更新包超过大小限制"); exit 6 }',
-      '  $fs.Write($buf, 0, $n); $written += $n; $fs.Flush() }',
-      '$fs.Close(); $src.Close(); $resp.Close();',
-      // 最终地址回传给 JS，由 validateAssetUrl 再复核一次。
-      '[Console]::Out.WriteLine("__FINALURL__" + $url);',
-      'exit 0;',
-    ].join(' ');
+    const removePartial = () => {
+      try { fs.rmSync(dest, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
+    };
+    const script = buildPowerShellDownloadScript({
+      dest,
+      existing,
+      maxBytes,
+      url,
+      userAgent: 'WorkDaddy/' + DAEMON_VERSION,
+    });
     let child;
     try {
       child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true });
     } catch (error) {
-      return fail(error);
+      return finish(reject, error);
     }
+    // JS 侧无数据看门狗：与 Node 下载一致按「磁盘字节数是否变化」判定停滞。
+    // 慢速滴流或 PowerShell 子进程自身挂起时不触发 ReadWriteTimeout，靠这里掐断并保留 .part 续传。
+    let lastSize = existing;
+    let lastChangeAt = Date.now();
+    const checkStall = () => {
+      if (settled) return;
+      let size = lastSize;
+      try {
+        const st = fs.statSync(dest);
+        if (st.isFile()) size = st.size;
+      } catch (_) {}
+      if (size !== lastSize) {
+        lastSize = size;
+        lastChangeAt = Date.now();
+        if (typeof opts.onProgress === 'function') {
+          try { opts.onProgress(size, 0); } catch (_) {}
+        }
+      } else if (Date.now() - lastChangeAt >= stallMs) {
+        try { child.kill(); } catch (_) {}
+        return finish(reject, new Error('系统证书链下载停滞超过 ' + Math.round(stallMs / 1000) + ' 秒'));
+      }
+      stallTimer = setTimeout(checkStall, stallTick);
+    };
+    // 不 unref：进行中的下载计时器应保持事件循环存活，所有收尾路径都会在 finish 里 clearTimeout。
+    stallTimer = setTimeout(checkStall, stallTick);
     let stderr = '';
     let stdout = '';
     child.stderr.on('data', (chunk) => { stderr += String(chunk); });
     child.stdout.on('data', (chunk) => { stdout += String(chunk); });
-    child.on('error', fail);
+    child.on('error', (error) => finish(reject, error));
     child.on('close', (code) => {
       let stat = null;
       try { stat = fs.statSync(dest); } catch (_) {}
       const size = stat && stat.isFile() ? stat.size : 0;
-      // 脚本只做主机白名单校验，最终地址还要用 JS 的 validateAssetUrl 复核：
-      // 脚本内规则被绕过（或脚本被替换）时仍不会把非白名单内容当成更新包。
-      const finalUrl = (/__FINALURL__(\S+)/.exec(stdout) || [])[1] || '';
-      if (finalUrl && !validateAssetUrl(finalUrl)) {
-        try { fs.rmSync(dest, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
-        return fail(new Error('下载重定向的最终地址不在允许的白名单: ' + finalUrl));
-      }
-      // 6 = 超过 maxBytes：超限的半成品没有续传价值，必须删掉，否则每次重试都会再超限。
-      if (code === 6) {
-        try { fs.rmSync(dest, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
-        return fail(new Error('更新包超过大小限制 500MB'));
-      }
-      // 3 = 服务端 416：本地字节数已不小于远端文件，按下载完成处理，交给哈希校验裁决。
-      const complete = code === 0 || code === 3 || (code === 4 && size > existing && size > 0);
-      if (!complete) {
-        return fail(new Error('系统证书链下载失败(code=' + code + '): ' + stderr.trim().slice(0, 200)));
-      }
-      if (size <= 0) return fail(new Error('下载文件为空'));
-      if (size > maxBytes) {
-        try { fs.rmSync(dest, { force: true }); } catch (_) {}
-        return fail(new Error('更新包超过大小限制 500MB'));
-      }
-      // 请求被中途打断但已有增量：当作可续传的错误，让上层重试。
-      if (code === 4 && size <= existing) {
-        return fail(new Error('系统证书链下载中断 已保留 ' + existing + ' 字节供续传'));
+      // 脚本已做逐跳白名单，最终地址仍由 JS validateAssetUrl 复核（双保险）。
+      // 只有完整下载才 resolve；传输中断即使已写部分字节也 reject 交给上层续传重试。
+      const result = interpretPowerShellDownloadResult({ code, stdout, stderr, size, maxBytes });
+      if (!result.ok) {
+        if (result.deleteFile) removePartial();
+        const error = new Error(result.error);
+        if (result.fatal) error.fatal = true;
+        return finish(reject, error);
       }
       if (typeof opts.onProgress === 'function') {
-        try { opts.onProgress(size, size); } catch (_) {}
+        try { opts.onProgress(result.size, result.totalBytes); } catch (_) {}
       }
-      finish(resolve, { size, totalBytes: size, resumed: existing > 0 });
+      finish(resolve, { size: result.size, totalBytes: result.totalBytes, resumed: result.resumed });
     });
   });
 }
 
 async function downloadAssetWithFallback(url, dest, options) {
-  if (updateUsesPowerShellTransport) return downloadUrlToFilePowerShell(url, dest, options);
+  const host = hostnameOfUrl(url);
+  if (IS_WIN && host && updatePowerShellHosts.has(host)) {
+    return downloadUrlToFilePowerShell(url, dest, options);
+  }
   try {
     return await downloadUrlToFile(url, dest, options);
   } catch (error) {
-    if (!isCertificateError(error)) throw error;
-    updateUsesPowerShellTransport = true;
-    log('[update] Node TLS 证书链不可用 改用系统证书链下载: ' + (error.message || error));
+    if (!IS_WIN || !isCertificateError(error)) throw error;
+    const failingHost = (error && error.updateHost) || host || url;
+    rememberPowerShellHost(failingHost);
+    // 初始主机与跳转后 CDN 主机一起记忆：避免下次同一镜像下载先撞一次注定失败的 Node TLS。
+    if (host) rememberPowerShellHost(host);
+    log('[update] Node TLS 证书链不可用 改用系统证书链下载 ' + String(failingHost) + ': ' + (error.message || error));
     return downloadUrlToFilePowerShell(url, dest, options);
   }
 }
@@ -2096,10 +2282,11 @@ function removeStaleUpdatePartials(dir, keepNames) {
   }
   const now = Date.now();
   for (const name of entries) {
-    const isPart = /\.part$/i.test(name);
+    const isPart = /\.part$/i.test(name) || /\.part\.json$/i.test(name);
     const isTempDir = /^download-/i.test(name);
     if (!isPart && !isTempDir) continue;
     if (isPart && keep.has(name)) continue;
+    if (/\.part\.json$/i.test(name) && keep.has(name.replace(/\.json$/i, ''))) continue;
     const full = path.join(dir, name);
     try {
       const st = fs.statSync(full);
@@ -2252,7 +2439,12 @@ function downloadUrlToFile(url, dest, options) {
       } catch (error) {
         return fail(error, true);
       }
-      req.on('error', (error) => fail(error, true));
+      req.on('error', (error) => {
+        if (error && typeof error === 'object' && isCertificateError(error)) {
+          try { error.updateHost = new URL(current).hostname.toLowerCase(); } catch (_) {}
+        }
+        fail(error, true);
+      });
       // 用「无数据容忍时长」而不是元数据超时：慢速链路只要还在出数据就不该被掐断。
       req.setTimeout(UPDATE_STALL_TIMEOUT, () => {
         try { req.destroy(); } catch (_) {}
@@ -2265,8 +2457,24 @@ function downloadUrlToFile(url, dest, options) {
 
 function downloadUpdateWindows() {
   if (updateDownloadPromise) return updateDownloadPromise;
+  // 上次轻量更新失败回滚后（或本地脚本不支持轻量模式）直接改成下载完整安装包，
+  // 不能复用残留的 Runtime zip 再次撞同一个失败版本。
+  switchUnavailableRuntimeToFull('download');
   updateDownloadPromise = Promise.resolve()
     .then(() => downloadUpdateWindowsInternal())
+    .catch((error) => {
+      // 轻量包下载失败（网络中断/镜像缺文件/哈希不符）不把用户卡死：
+      // 自动切回同一版本的完整安装包重新下载，复用现有完整更新链路。
+      if (updateState.updateMode === 'runtime' && updateState.fullUpdate) {
+        log('[update] 轻量更新包下载失败 自动回退完整安装包: ' + (error && error.message ? error.message : error));
+        updateDebug('runtime-download-fallback', {
+          latest: updateState.latest,
+          error: error && error.message ? error.message : String(error),
+        });
+        if (switchUpdateStateToFull()) return downloadUpdateWindowsInternal();
+      }
+      throw error;
+    })
     .finally(() => { updateDownloadPromise = null; });
   return updateDownloadPromise;
 }
@@ -2363,7 +2571,54 @@ async function downloadUpdateWindowsInternal() {
     }
     updateState.assetSha256 = expectedSha;
 
-    if (fs.existsSync(finalPath) && verifySha256(finalPath, expectedSha)) {
+    // 各更新源是分别构建再上传时，同名安装包的字节与哈希可能不同（例如 Gitee 镜像由本机重新构建）。
+    // 因此每个镜像只认「自己来源」公布的 SHA-256：换源后不得再拿另一个源的哈希校验，
+    // 也不得把一个源下载了一半的残卷接到另一个源的字节后面续传。
+    const shaOf = (value) => /\b[a-f0-9]{64}\b/i.test(String(value || ''))
+      ? String(value).trim().toLowerCase()
+      : null;
+    // 没有清单哈希的镜像：按顺序补取它自己来源的 SHA256SUMS.txt，取不到再退回主校验值。
+    for (const mirror of mirrors) {
+      if (shaOf(mirror.sha256) || !mirror.checksumsUrl || mirror.checksumsUrl === checksumsUrls[0]) continue;
+      if (checksumsUrls.includes(mirror.checksumsUrl)) {
+        try {
+          const own = await downloadChecksumsMap(checksumsTemp, [mirror.checksumsUrl], assetName);
+          mirror.sha256 = shaOf(own.map[assetName]);
+        } catch (_) {}
+      }
+    }
+    for (const mirror of mirrors) {
+      if (mirror.checksumsUrl && mirror.checksumsUrl === checksumsUrls[0] && !shaOf(mirror.sha256)) {
+        mirror.sha256 = expectedSha;
+      }
+    }
+    const mirrorShaOf = (mirror) => shaOf(mirror && mirror.sha256) || expectedSha;
+    const knownShas = Array.from(new Set([expectedSha, ...mirrors.map(mirrorShaOf)].filter(Boolean)));
+    if (knownShas.length > 1) {
+      log('[update] 各更新源公布的安装包哈希不一致 将按各源自己的校验值分别校验 ' + knownShas.length + ' 组');
+      updateDebug('mirror-hash-divergence', { assetName, hashes: knownShas.length });
+    }
+    const shaOfFile = (file) => {
+      for (const sha of knownShas) {
+        if (verifySha256(file, sha)) return sha;
+      }
+      return null;
+    };
+    // 残卷来源记录：<asset>.part.json 保存当前 .part 属于哪一组哈希，跨源换组时直接丢弃残卷。
+    const partOriginPath = partPath + '.json';
+    const readPartOrigin = () => {
+      try { return shaOf(JSON.parse(fs.readFileSync(partOriginPath, 'utf8')).sha256); } catch (_) { return null; }
+    };
+    const dropPartial = () => {
+      for (const file of [partPath, partOriginPath]) {
+        try { fs.rmSync(file, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
+      }
+    };
+    if (partialBytes() <= 0) dropPartial();
+
+    if (fs.existsSync(finalPath) && shaOfFile(finalPath)) {
+      expectedSha = shaOfFile(finalPath);
+      updateState.assetSha256 = expectedSha;
       const size = fs.statSync(finalPath).size;
       updateState.downloaded = true;
       updateState.verified = true;
@@ -2381,9 +2636,10 @@ async function downloadUpdateWindowsInternal() {
     if (fs.existsSync(finalPath)) {
       try { fs.rmSync(finalPath, { force: true }); } catch (_) {}
     }
-    // 残留的 .part 若已经超过声明大小（换过源的旧包），先丢掉再下。
-    if (expectedTotal && partialBytes() > expectedTotal) {
-      try { fs.rmSync(partPath, { force: true }); } catch (_) {}
+    // 残留的 .part 若已经超过所有源声明的包大小（换过版本的旧包），先丢掉再下。
+    const declaredMaxSize = Math.max(expectedTotal, ...mirrors.map((item) => Number(item.size) || 0));
+    if (declaredMaxSize && partialBytes() > declaredMaxSize) {
+      dropPartial();
     }
 
     const resumedFrom = partialBytes();
@@ -2409,17 +2665,29 @@ async function downloadUpdateWindowsInternal() {
     });
     try {
       let lastError = null;
-      for (let attempt = 1; attempt <= UPDATE_DOWNLOAD_ATTEMPTS; attempt += 1) {
-        // 失败按镜像列表轮转：第 1 次用当前源，之后依次换到另一个源的同一资产。
-        // 同一 release 的资产字节一致，换源仍能从 .part 续传，最终由 SHA-256 兜底。
+      // SHA-256 校验放进重试环内：某源返回 HTML 跳转页/错误页或截断内容导致哈希不符时，
+      // 删掉毒化的 .part 并轮换到下一个源重下，而不是跳出循环直接终结更新。
+      const maxAttempts = Math.max(UPDATE_DOWNLOAD_ATTEMPTS, mirrors.length * 2);
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         const mirror = mirrors[(attempt - 1) % mirrors.length];
+        const mirrorSha = mirrorShaOf(mirror);
+        if (Number(mirror.size) > 0) expectedTotal = Number(mirror.size);
+        // 残卷不属于当前镜像这一组哈希时不能续传，否则两份不同字节拼在一起永远校验失败。
+        const partOrigin = readPartOrigin();
+        if (partialBytes() > 0 && partOrigin && partOrigin !== mirrorSha) {
+          log('[update] 残卷与源 ' + mirror.source + ' 的安装包不是同一份 已丢弃 ' + formatMegabytes(partialBytes()) + ' 重新下载');
+          updateDebug('download-part-discarded', { source: mirror.source, bytes: partialBytes() });
+          dropPartial();
+        }
+        try { fs.writeFileSync(partOriginPath, JSON.stringify({ sha256: mirrorSha })); } catch (_) {}
         if (attempt > 1) {
           const at = partialBytes();
-          updateState.message = '下载中断 正在重试 ' + attempt + '/' + UPDATE_DOWNLOAD_ATTEMPTS
+          updateState.status = 'downloading';
+          updateState.message = '下载中断 正在重试 ' + attempt + '/' + maxAttempts
             + ' 源 ' + mirror.source
             + (at > 0 ? ' 从 ' + formatMegabytes(at) + ' 处续传' : '');
           updateDebug('download-retry', { attempt, source: mirror.source, resumeFrom: at, error: lastError && lastError.message });
-          await new Promise((r) => setTimeout(r, 1500 * attempt));
+          await new Promise((r) => setTimeout(r, Math.min(5000, 1500 * (attempt - 1))));
         }
         try {
           await downloadAssetWithFallback(mirror.url, partPath, {
@@ -2427,14 +2695,33 @@ async function downloadUpdateWindowsInternal() {
             resume: true,
             onResumeReset: (bytes) => log('[update] 服务端未返回 206 丢弃已下载 ' + bytes + ' 字节重下'),
           });
+          updateState.status = 'verifying';
+          const downloadedStat = fs.statSync(partPath);
+          if (!downloadedStat.isFile() || downloadedStat.size <= 0) {
+            throw new Error('下载的安装包为空');
+          }
+          const matchedSha = shaOfFile(partPath);
+          if (!matchedSha) {
+            dropPartial();
+            throw new Error('SHA-256 校验失败 已删除损坏的安装包');
+          }
+          expectedSha = matchedSha;
+          updateState.assetSha256 = expectedSha;
           lastError = null;
           if (attempt > 1) log('[update] 换源下载成功: ' + mirror.source);
           break;
         } catch (error) {
           lastError = error;
-          log('[update] 下载失败 第 ' + attempt + '/' + UPDATE_DOWNLOAD_ATTEMPTS + ' 次 源 ' + mirror.source + ' '
+          if (error && error.fatal) throw error;
+          log('[update] 下载失败 第 ' + attempt + '/' + maxAttempts + ' 次 源 ' + mirror.source + ' '
             + (error && error.message ? error.message : error));
-          if (attempt >= UPDATE_DOWNLOAD_ATTEMPTS) throw error;
+          updateDebug('download-attempt-failed', {
+            attempt,
+            source: mirror.source,
+            error: error && error.message ? error.message : String(error),
+            keptBytes: partialBytes(),
+          });
+          if (attempt >= maxAttempts) throw error;
           if (mirrors.length > 1) {
             const next = mirrors[attempt % mirrors.length];
             if (next.source !== mirror.source) {
@@ -2455,12 +2742,13 @@ async function downloadUpdateWindowsInternal() {
     if (!stat.isFile() || stat.size <= 0) {
       throw new Error('下载的安装包为空');
     }
-    if (!verifySha256(partPath, expectedSha)) {
-      try { fs.rmSync(partPath, { force: true }); } catch (_) {}
+    if (!shaOfFile(partPath)) {
+      dropPartial();
       throw new Error('SHA-256 校验失败 已删除损坏的安装包');
     }
     try { fs.rmSync(finalPath, { force: true }); } catch (_) {}
     fs.renameSync(partPath, finalPath);
+    try { fs.rmSync(partOriginPath, { force: true }); } catch (_) {}
 
     updateState.downloaded = true;
     updateState.verified = true;
@@ -2499,6 +2787,22 @@ function applyUpdateWindows() {
   if (updateApplyPromise) return updateApplyPromise;
   updateApplyPromise = Promise.resolve()
     .then(() => applyUpdateWindowsInternal())
+    .catch((error) => {
+      // applyUpdateWindowsInternal 在 spawn 安装脚本前抛错（包格式无效、SHA-256 复核失败、
+      // 进程枚举失败等）时脚本从未启动，安装目录未被改动。此时若仍处于轻量模式，
+      // 记录该版本轻量包失败标记并切到完整安装包，避免用户点「重试」反复撞同一个坏轻量包。
+      if (updateState.updateMode === 'runtime' && updateState.fullUpdate) {
+        writeRuntimeFallbackMarker(updateState.latest);
+        if (switchUpdateStateToFull()) {
+          log('[update] 轻量更新安装前置校验失败 已切回完整安装包重试');
+          updateDebug('runtime-apply-fallback', {
+            latest: updateState.latest,
+            error: error && error.message ? error.message : String(error),
+          });
+        }
+      }
+      throw error;
+    })
     .finally(() => { updateApplyPromise = null; });
   return updateApplyPromise;
 }
@@ -2815,6 +3119,8 @@ async function applyUpdateWindowsInternal() {
     updateDebug('apply-script-liveness-cleared', { attemptId: stillRunning.attemptId });
     updateState.scriptStillRunning = null;
   }
+  // 回滚标记存在时不得再次应用同一个轻量包：切到完整包后需要重新下载校验。
+  switchUnavailableRuntimeToFull('apply');
   if (!updateState.downloaded || !updateState.verified || !updateState.packagePath) {
     // daemon 可能刚重启过：updateState 是内存态，但安装包与哈希信息都在磁盘上。
     // 先尝试恢复，恢复失败才让用户重新下载。
@@ -2851,6 +3157,13 @@ async function applyUpdateWindowsInternal() {
     updateState.message = '更新包校验失败';
     throw new Error(updateState.error);
   }
+  const runtimeMode = updateState.updateMode === 'runtime';
+  if (runtimeMode && !/\.zip$/i.test(packagePath)) {
+    updateState.status = 'error';
+    updateState.error = '轻量更新包格式无效 已停止安装';
+    updateState.message = '更新包格式无效';
+    throw new Error(updateState.error);
+  }
   // 复用安装目录内已有的 apply-update.ps1：停止 watchdog/客户端、替换文件、
   // 启动新版并验证，失败时回滚。daemon 不直接剪切安装目录。
   const scriptPath = path.join(WORKDADDY_DIR_WIN, 'scripts', 'apply-update.ps1');
@@ -2871,6 +3184,7 @@ async function applyUpdateWindowsInternal() {
     dataDir: DATA_DIR,
     packagePath,
     assetName: updateState.assetName,
+    mode: runtimeMode ? 'runtime' : 'full',
     debugLog: UPDATE_DEBUG_LOG,
   };
   updateState.attemptId = attempt.id;
@@ -2893,6 +3207,7 @@ async function applyUpdateWindowsInternal() {
     packagePath,
     appDir: WORKDADDY_DIR_WIN,
     portable: IS_PORTABLE_WIN,
+    updateMode: runtimeMode ? 'runtime' : 'full',
   });
 
   // 替换程序文件前必须确认客户端进程枚举完整；不可读进程可能仍在运行并锁住文件。
@@ -2934,6 +3249,12 @@ async function applyUpdateWindowsInternal() {
     // watchApplyOutcome 永远读不到 FAILED 回执，面板只能等到超时。
     '-LogPath', path.join(UPDATE_DIR, 'apply.log'),
   ];
+  if (runtimeMode) {
+    if (!writeRuntimeFallbackMarker(updateState.latest)) {
+      log('[update] 轻量更新回退标记写入失败 仍继续应用轻量更新');
+    }
+    args.push('-RuntimePatch', '-ExpectedVersion', String(updateState.latest));
+  }
   await new Promise((resolve, reject) => {
     let settled = false;
     // 显式切到临时目录：daemon 的 cwd 可能是安装目录下的 scripts，
@@ -3036,6 +3357,7 @@ function makeUpdateCandidate(source, rel, order) {
     dmgSize: asset ? (Number(asset.size) || 0) : 0,
     dmgSha256: asset ? (normalizeAssetSha256(asset.digest) || parseSha256Map(notes)[asset.name] || parseSha256(notes)) : null,
     assetFromManifest: false,
+    runtime: null,
   };
 }
 
@@ -3054,7 +3376,7 @@ function httpsGetFollow(url, timeoutMs, maxHops = 5) {
         return;
       }
       visited.push(current);
-      httpsGet(current, timeoutMs).then(({ status, body, headers }) => {
+      httpsGetWithFallback(current, timeoutMs).then(({ status, body, headers }) => {
         if (status >= 300 && status < 400 && headers && headers.location) {
           if (left <= 0) {
             reject(new Error('更新清单重定向次数超过上限'));
@@ -3126,7 +3448,7 @@ async function applyManifestCandidate(source, rel, candidate) {
     arch: process.arch,
     manifest,
   });
-  const empty = { ...candidate, asset: null, dmgUrl: null, dmgSize: 0, dmgSha256: null, assetFromManifest: false };
+  const empty = { ...candidate, asset: null, dmgUrl: null, dmgSize: 0, dmgSha256: null, assetFromManifest: false, runtime: null };
   if (!resolved) {
     // 清单存在且版本匹配时以清单为准：没有本产品/平台条目说明该源没提供对应
     // 安装包（例如 Gitee 镜像不含 Linux deb），不再按旧正则猜测。
@@ -3135,6 +3457,32 @@ async function applyManifestCandidate(source, rel, candidate) {
   const url = `${source.downloadRoot}/${rel.tag_name}/${resolved.asset.name}`;
   if (!url.startsWith(source.downloadRoot + '/') || !validateAssetUrl(url)) return empty;
   const notes = candidate.notes || '';
+  let runtime = null;
+  if (IS_WIN && !IS_PORTABLE_WIN) {
+    const runtimeResolved = resolveReleaseAsset(rel, {
+      profileId: PROFILE.id,
+      runtime: true,
+      arch: process.arch,
+      manifest,
+    });
+    if (runtimeResolved && runtimeResolved.fromManifest && runtimeResolved.asset) {
+      const runtimeUrl = `${source.downloadRoot}/${rel.tag_name}/${runtimeResolved.asset.name}`;
+      if (runtimeUrl.startsWith(source.downloadRoot + '/') && validateAssetUrl(runtimeUrl)) {
+        const runtimeSha = runtimeResolved.sha256 ||
+          normalizeAssetSha256(runtimeResolved.asset.digest) ||
+          parseSha256Map(notes)[runtimeResolved.asset.name] ||
+          parseSha256(notes);
+        if (runtimeSha) {
+          runtime = {
+            asset: runtimeResolved.asset,
+            url: runtimeUrl,
+            size: Number(runtimeResolved.size) || Number(runtimeResolved.asset.size) || 0,
+            sha256: runtimeSha,
+          };
+        }
+      }
+    }
+  }
   return {
     ...candidate,
     asset: resolved.asset,
@@ -3145,6 +3493,7 @@ async function applyManifestCandidate(source, rel, candidate) {
       parseSha256Map(notes)[resolved.asset.name] ||
       parseSha256(notes),
     assetFromManifest: resolved.fromManifest === true,
+    runtime,
   };
 }
 
@@ -3196,6 +3545,8 @@ function checkUpdate(force) {
           updateState.assetFromManifest = false;
           updateState.assetProfileId = null;
           updateState.dmgSha256 = null;
+          updateState.updateMode = 'full';
+          updateState.fullUpdate = null;
           updateState.notes = '';
           updateState.checkedAt = Date.now();
           updateState.status = 'idle';
@@ -3219,7 +3570,7 @@ function checkUpdate(force) {
       for (const candidate of candidates) {
         if (candidate && candidate.source) delete updateSourceCooldowns[candidate.source.id];
       }
-      updateState.releaseUrl = selectedCandidate.rel.html_url || (selectedCandidate.source.id === 'gitee' ? `https://gitee.com/${UPDATE_GITEE_REPO}/releases` : null);
+      updateState.releaseUrl = releasePageUrlOf(selectedCandidate.rel.html_url, selectedCandidate.source.id);
       updateState.notes = latestCandidate.notes;
       updateState.dmgUrl = packageCandidate ? packageCandidate.dmgUrl : null;
       updateState.dmgSize = packageCandidate ? packageCandidate.dmgSize : 0;
@@ -3257,6 +3608,7 @@ function checkUpdate(force) {
         updateState.notes = c.notes;
         updateState.checkedAt = c.checkedAt || Date.now();
         if (UPDATE_SOURCES.some((s) => s.id === c.source)) updateState.source = c.source;
+        updateState.releaseUrl = releasePageUrlOf(c.releaseUrl, updateState.source);
         updateState.message = updateState.hasUpdate ? '发现新版本 v' + cachedLatest : '已是最新版本';
       } catch (_) {}
       // 失败时也持久化冷却信息，避免 daemon 重启后重打已知无效的源。
@@ -5375,6 +5727,16 @@ async function alignCodeBuddyCliForSameAccount(uid) {
   }
 }
 
+/** 同账号无操作切号时顺带把共享个性化归属对齐到当前账号，避免外部登录导致 activeUid 漂移后阻断下次切号。 */
+function alignSharedPersonaForSameAccount(uid) {
+  if (PROFILE.kind !== 'workbuddy') return;
+  try {
+    syncSharedPersonaForSwitch({ dataRoot: PROFILE.dataRoot, backupRoot: DATA_DIR, accounts: listAccounts(DATA_DIR), sourceUid: String(uid), targetUid: String(uid) });
+  } catch (error) {
+    log(`[switch] 对齐共享个性化归属失败: ${error.message}`);
+  }
+}
+
 async function switchAccountForProfile(uid, options = {}) {
   const switchStartedAt = Date.now();
   lastAccountSwitchAt = switchStartedAt;
@@ -5493,8 +5855,16 @@ async function switchAccountForProfile(uid, options = {}) {
     if (switchingFromUid && switchingFromUid !== String(uid)) {
       try { if (typeof backupCurrent === 'function') backupCurrent(DATA_DIR, log); } catch (_) {}
     }
-    const sharing = PROFILE.kind === 'workbuddy' ? syncSharedPersonaForSwitch({ dataRoot: PROFILE.dataRoot,
-      backupRoot: DATA_DIR, accounts: listAccounts(DATA_DIR), sourceUid: String((currentAccount() || {}).uid || ''), targetUid: String(uid) }) : null;
+    let sharing = null;
+    if (PROFILE.kind === 'workbuddy') {
+      try {
+        sharing = syncSharedPersonaForSwitch({ dataRoot: PROFILE.dataRoot, backupRoot: DATA_DIR,
+          accounts: listAccounts(DATA_DIR), sourceUid: String((currentAccount() || {}).uid || ''), targetUid: String(uid) });
+      } catch (error) {
+        // 个性化同步失败不能阻断账号切换：applySharedPersona 失败时已自行回滚，这里只记录并继续切号。
+        log(`[switch] 同步个性化设置失败 已继续切换: ${error.message}`);
+      }
+    }
     // 同账号的官方 CLI / 扩展共享登录文件里若凭据比备份新（CLI 自己刷新过），先采用回备份
     // 再写入登录位：拿被轮换掉的旧 refresh token 切号，宿主一刷新就触发整链吊销。
     try { if (typeof adoptNewerPeerSessionIntoBackup === 'function') adoptNewerPeerSessionIntoBackup(uid); } catch (_) {}
@@ -9750,11 +10120,14 @@ function markAccountAuthRejected(uid, signature, reason, credentialKey) {
   const accounts = loadTokenRefreshState().accounts;
   const previous = accounts[String(uid)] || {};
   if (previous.authRejected === true && previous.signature === signature) return;
+  const rejectedAt = Date.now();
   accounts[String(uid)] = {
     signature,
     credentialsPersisted: false,
     authRejected: true,
-    rejectedAt: Date.now(),
+    rejectedAt,
+    lastAttemptAt: rejectedAt,
+    lastAttemptOk: false,
     rejectedReason: redactDiagnosticText(String(reason || ''), 120),
     ...(key ? { credentialKey: key } : {}),
   };
@@ -10852,18 +11225,60 @@ function releaseAccountChainLock(file) {
 }
 /* [account-live-chain] end */
 
-function rememberTokenRefreshSuccess(uid, file, auth) {
+function rememberTokenRefreshSuccess(uid, file, auth, meta) {
   const signature = accountBackupSignature(file);
   if (!signature) return;
   const lastRefreshTime = normalizeTokenTimestamp(auth && auth.lastRefreshTime) || Date.now();
-  loadTokenRefreshState().accounts[String(uid)] = {
+  const record = {
     signature,
     credentialsPersisted: true,
     lastRefreshTime,
     expiresAt: normalizeTokenTimestamp(auth && auth.expiresAt),
     refreshExpiresAt: normalizeTokenTimestamp(auth && auth.refreshExpiresAt),
   };
+  // 只有真正发起换发并成功的路径才写「上次检查」；无感登录、接回宿主登录态与宿主换发合并
+  // 只更新凭据并清掉旧失败记录，避免把登录时间当成续期检查结果。
+  if (meta && meta.refreshAttempt === true) {
+    record.lastAttemptAt = Date.now();
+    record.lastAttemptOk = true;
+  }
+  loadTokenRefreshState().accounts[String(uid)] = record;
   saveTokenRefreshState();
+}
+
+/** 记录一次失败的续期检查（非服务端吊销）。只存结论与脱敏后的短错误，不含任何令牌内容。
+ *  同一签名保留原有凭据字段；签名变化说明凭据已被替换，重置为最小记录，避免把旧凭据的
+ *  expiresAt / lastRefreshTime 当作新凭据的有效期展示。 */
+function recordAccountTokenRefreshFailure(uid, signature, error) {
+  if (!signature) return;
+  const key = String(uid || '');
+  if (!key) return;
+  const accounts = loadTokenRefreshState().accounts;
+  const previous = accounts[key];
+  const same = !!(previous && previous.signature === signature);
+  const base = same ? previous : {};
+  accounts[key] = Object.assign({}, base, {
+    signature,
+    credentialsPersisted: same && previous.credentialsPersisted === true,
+    lastAttemptAt: Date.now(),
+    lastAttemptOk: false,
+    lastAttemptError: redactDiagnosticText(String(error || ''), 120),
+  });
+  saveTokenRefreshState();
+  // 失败结果要立刻反映到账号卡片；这里只触发面板重读快照，不会再次发起续期。
+  try { if (typeof notifyAccountsUpdated === 'function') notifyAccountsUpdated(); } catch (_) {}
+}
+
+/** 最近一次真实续期检查的结果；服务端吊销以 authRejectedAt 为准，跳过类路径不记录。 */
+function tokenRefreshAttemptFor(uid, signature, rejected) {
+  if (rejected && rejected.rejectedAt) return { at: rejected.rejectedAt, ok: false };
+  try {
+    const record = loadTokenRefreshState().accounts[String(uid || '')];
+    if (!record || record.signature !== signature) return null;
+    const at = normalizeTokenTimestamp(record.lastAttemptAt);
+    if (!at) return null;
+    return { at, ok: record.lastAttemptOk === true };
+  } catch (_) { return null; }
 }
 
 /**
@@ -10912,12 +11327,14 @@ function listAccountsWithRuntimeTokenCache() {
     const auth = cached && cached.signature === signature && cached.root && cached.root.auth
       ? cached.root.auth
       : persisted;
-    if (!auth) return rejectedFields ? Object.assign({}, account, rejectedFields) : account;
+    const attempt = tokenRefreshAttemptFor(account.uid, signature, rejected);
+    const attemptFields = attempt ? { tokenRefreshAttempt: attempt } : null;
+    if (!auth) return Object.assign({}, account, rejectedFields, attemptFields);
     return Object.assign({}, account, {
       tokenExpiresAt: auth.expiresAt || null,
       refreshExpiresAt: auth.refreshExpiresAt || null,
       lastRefreshTime: auth.lastRefreshTime || null,
-    }, rejectedFields);
+    }, rejectedFields, attemptFields);
   });
 }
 
@@ -11018,7 +11435,7 @@ function persistRefreshedAccount(uid, file, root, stored, sourceSignature, sourc
     return { root: targetRoot, refreshed: true, persisted: false, error: 'write-account-failed' };
   }
   backupAuthRuntimeCache.delete(uid);
-  rememberTokenRefreshSuccess(uid, file, (targetRoot && targetRoot.auth) || root.auth);
+  rememberTokenRefreshSuccess(uid, file, (targetRoot && targetRoot.auth) || root.auth, { refreshAttempt: true });
   if (raced) log(`[token-refresh] 账号 ${uid} 备份在换发期间被改写 已把新凭据合并写回`);
   return { root: targetRoot, refreshed: true, persisted: true };
 }
@@ -11214,6 +11631,8 @@ async function performAccountTokenRefresh(uid, options) {
       log(`[auth-trace] refresh-fail uid=${uid} ${authTokenFingerprint(auth)}`);
       if (isAuthRejectedError(result.error)) {
         markAccountAuthRejected(uid, sourceSignature, result.error, typeof accountCredentialKeyFromAuth === 'function' ? accountCredentialKeyFromAuth(auth) : '');
+      } else {
+        recordAccountTokenRefreshFailure(uid, sourceSignature, result.error);
       }
       return { root, refreshed: false, error: result.error };
     }
@@ -11285,6 +11704,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
   const task = (async () => {
     const accounts = listAccounts(DATA_DIR);
     const results = new Array(accounts.length);
+    const failedErrors = [];
     let next = 0;
     const worker = async () => {
       while (next < accounts.length) {
@@ -11293,13 +11713,21 @@ async function refreshAllAccountTokensOnPanelOpen() {
         try {
           const result = await refreshAccountBackupToken(uid, { dailyKeepalive: true });
           const rejected = result.rejected === true;
+          const errorText = typeof result.error === 'string' ? result.error.trim() : '';
+          if (errorText && !rejected && failedErrors.length < 3 && !failedErrors.includes(errorText)) {
+            failedErrors.push(typeof redactDiagnosticText === 'function' ? redactDiagnosticText(errorText, 120) : errorText.slice(0, 120));
+          }
           results[index] = {
             refreshed: result.refreshed === true,
             skipped: result.skipped === true || rejected,
             rejected,
             failed: !!result.error && !rejected,
           };
-        } catch (_) {
+        } catch (error) {
+          const errorText = String(error && error.message || error || '').trim();
+          if (errorText && failedErrors.length < 3 && !failedErrors.includes(errorText)) {
+            failedErrors.push(typeof redactDiagnosticText === 'function' ? redactDiagnosticText(errorText, 120) : errorText.slice(0, 120));
+          }
           results[index] = { refreshed: false, skipped: false, rejected: false, failed: true };
         }
       }
@@ -11312,6 +11740,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
       skipped: results.filter((item) => item && item.skipped).length,
       rejected: results.filter((item) => item && item.rejected).length,
       failed: results.filter((item) => item && item.failed).length,
+      errors: failedErrors,
     };
   })();
   const wrapped = task.finally(() => {
@@ -11327,6 +11756,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
  * 失败按 30 分钟→6 小时退避重试；已被服务端吊销（rejected）的账号只计入 skipped，
  * 绝不再重试——重放死 refresh token 会触发账号级复用检测，连坐吊销其它产品正在用的会话。
  */
+const ACCOUNT_TOKEN_KEEPALIVE_INTERVAL_MS = 6 * 3600 * 1000;
 let accountTokenKeepaliveState = { lastRunAt: 0, lastResult: null, failures: 0, nextRunAt: 0 };
 let accountTokenKeepaliveRetryTimer = null;
 function scheduleAccountTokenKeepaliveRetry(failures) {
@@ -11348,7 +11778,8 @@ async function runAccountTokenKeepalive(reason) {
       lastRunAt: Date.now(),
       lastResult: { ...result, reason },
       failures: failures > 0 ? accountTokenKeepaliveState.failures + 1 : 0,
-      nextRunAt: 0,
+      // 成功后展示下一次例行检查时间；有失败时下面会被退避重试时间覆盖。
+      nextRunAt: Date.now() + ACCOUNT_TOKEN_KEEPALIVE_INTERVAL_MS,
     };
     log(`[token-refresh] 每日保活(${reason}): total=${result.total} refreshed=${result.refreshed} skipped=${result.skipped} rejected=${Number(result.rejected) || 0} failed=${result.failed}`);
     if (failures > 0) scheduleAccountTokenKeepaliveRetry(accountTokenKeepaliveState.failures);
@@ -18637,6 +19068,28 @@ function scheduleOfficialAlignmentAfterStartup() {
   if (timer.unref) timer.unref();
 }
 
+// #138 启动后兜底清理：daemon 复用安装目录内的旧 apply-update.ps1 跑轻量更新时，
+// 旧脚本本身没有清理逻辑；新 daemon 启动并对外服务后再做同一份幂等清理。
+// 延迟 20 秒避开安装脚本 verify 窗口，绝不阻塞 /api/status 就绪验证；失败只记日志。
+function schedulePackageCleanupAfterStartup() {
+  if (!IS_WIN) return;
+  const timer = setTimeout(() => {
+    Promise.resolve().then(async () => {
+      const { cleanupStalePackageFiles } = require('./package-cleanup.js');
+      return cleanupStalePackageFiles({
+        appDir: WORKDADDY_DIR_WIN,
+        dataDir: DATA_DIR,
+        mode: 'startup',
+        currentVersion: DAEMON_VERSION,
+        logger: (line) => log(line),
+      });
+    }).catch((error) => {
+      try { log('[cleanup] 启动后旧脚本清理异常已忽略: ' + String(error && error.message || error)); } catch (_) {}
+    });
+  }, 20000);
+  if (timer.unref) timer.unref();
+}
+
 function accountBackupFile(uid) {
   const value = String(uid || '').trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(value)) {
@@ -22264,13 +22717,16 @@ function normalizeModelQuotaRecord(record) {
   const remainPercent = 100 - usedPercent;
   const rawReset = record.reset_at === undefined ? record.resetAt : record.reset_at;
   const resetSeconds = Number(rawReset);
+  const rawStatus = String(record.status || '').trim();
   const shared = Array.isArray(record.shared_models) ? record.shared_models
     : Array.isArray(record.sharedModels) ? record.sharedModels : [];
   return {
     models: [model, ...shared.map((value) => String(value || '').trim()).filter(Boolean)],
     remainPercent,
     resetAt: Number.isFinite(resetSeconds) && resetSeconds > 0 ? Math.round(resetSeconds * 1000) : 0,
-    status: usedPercent >= 100 ? 'exhausted' : (remainPercent <= MODEL_QUOTA_LOW_PERCENT ? 'low' : 'normal'),
+    status: rawStatus === 'creditUsing'
+      ? 'creditUsing'
+      : (usedPercent >= 100 ? 'exhausted' : (remainPercent <= MODEL_QUOTA_LOW_PERCENT ? 'low' : 'normal')),
   };
 }
 
@@ -22289,21 +22745,39 @@ async function fetchModelQuotaCatalog(token) {
   const apiHost = (typeof apiHostForToken === 'function'
     ? apiHostForToken(token, PROFILE.apiHost)
     : (PROFILE.apiHost || 'https://www.workbuddy.cn')) || 'https://www.workbuddy.cn';
-  const res = await fetch(`${apiHost}/v2/enterprises/personal/models`, {
-    headers: modelQuotaHeaders(token, false, apiHost),
-    signal: AbortSignal.timeout(MODEL_QUOTA_TIMEOUT_MS),
-  });
-  if (!res.ok) {
-    const error = new Error(`模型目录接口 HTTP ${res.status}`);
-    if (res.status === 401 || res.status === 403) error.expired = true;
-    throw error;
+  // 国际版（workbuddy.ai）只认官方客户端使用的 /console/enterprises/.../models，
+  // 旧的 /v2/enterprises/.../models 会返回 404，目录为空会让免费额度行全部消失。
+  // 国内版两条都可用，优先走官方客户端路径，失败再回退旧路径。
+  let lastError = null;
+  for (const catalogPath of ['/console/enterprises/personal/models', '/v2/enterprises/personal/models']) {
+    const res = await fetch(`${apiHost}${catalogPath}`, {
+      headers: modelQuotaHeaders(token, false, apiHost),
+      signal: AbortSignal.timeout(MODEL_QUOTA_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      const error = new Error(`模型目录接口 HTTP ${res.status}`);
+      if (res.status === 401 || res.status === 403) {
+        error.expired = true;
+        throw error;
+      }
+      lastError = error;
+      continue;
+    }
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch (_) {
+      lastError = new Error('模型目录接口返回异常');
+      continue;
+    }
+    if (!payload || (payload.code !== undefined && payload.code !== 0)) {
+      lastError = new Error((payload && payload.msg) || '模型目录接口返回异常');
+      continue;
+    }
+    const data = payload.data || payload;
+    return { lines: normalizeModelQuotaLines(data), models: normalizeModelQuotaModels(data) };
   }
-  const payload = await res.json();
-  if (!payload || (payload.code !== undefined && payload.code !== 0)) {
-    throw new Error((payload && payload.msg) || '模型目录接口返回异常');
-  }
-  const data = payload.data || payload;
-  return { lines: normalizeModelQuotaLines(data), models: normalizeModelQuotaModels(data) };
+  throw lastError || new Error('模型目录接口返回异常');
 }
 
 async function loadModelQuotaCatalog(uid, token) {
@@ -22775,9 +23249,14 @@ async function resolveModelQuotaForCurrentAccount() {
   const models = [];
   for (const model of catalog.models) {
     const key = modelQuotaMatchKey(model.id);
-    // 账单可能按目录别名记账（hy4flash-dev），别名同样算到这个模型头上。
-    const keys = [key].concat((model.aliases || []).map(modelQuotaMatchKey).filter(Boolean));
     const line = catalog.lines.find((item) => modelQuotaMatchKey(item.freeId) === key) || null;
+    // 账单与 token 记录可能按目录别名记账（hy4flash-dev），国内免费模型还会记成
+    // `<freeId>-free`（hy4.1-flash 记成 hy4.1-flash-free），这些别名同样算到这个模型头上。
+    const keys = [key].concat((model.aliases || []).map(modelQuotaMatchKey).filter(Boolean));
+    if (line) {
+      const freeAlias = modelQuotaMatchKey(line.freeId + '-free');
+      if (freeAlias && keys.indexOf(freeAlias) === -1) keys.push(freeAlias);
+    }
     const record = line ? pickModelQuotaRecord(records, line.freeId) : null;
     let limit = null;
     for (const item of limits) {
@@ -22859,11 +23338,43 @@ async function resolveModelQuotaForCurrentAccount() {
     if (estimate) estimate = await backfillModelQuotaTokens(estimate, keys, now, tokenTotalsForUid);
     // 0/0 估值不进入本轮有效估值：没有积分也没有 token 额度时对展示没有意义。
     if (estimate && !(Number(estimate.quotaCredit) > 0 || Number(estimate.quotaTokens) > 0)) estimate = null;
+    // 免费行没有 6004 估值时，用官方剩余百分比 + 本周期已用 token/积分反推总额度，
+    // 让悬浮也能看到估算 token 与积分；官方剩余 0% 时按 0 展示剩余。
+    let derivedEstimate = null;
+    if (!estimate && line && record && record.remainPercent !== null && record.remainPercent < 100) {
+      const usedPercent = 100 - Number(record.remainPercent);
+      if (usedPercent > 0) {
+        const resetAt = Number(record.resetAt) > now ? Number(record.resetAt) : 0;
+        const windowStart = resetAt > 0 ? resetAt - MODEL_QUOTA_PERIOD_MS : now - MODEL_QUOTA_PERIOD_MS;
+        if (now > windowStart) {
+          const window = { start: windowStart, end: now };
+          const [creditTotals, tokenTotals] = await Promise.all([totalsFor(window), tokenTotalsForUid(uid, window)]);
+          const usedCredits = modelQuotaSumKeys(creditTotals, keys);
+          const usedTokens = modelQuotaSumKeys(tokenTotals, keys);
+          if (usedCredits > 0 || usedTokens > 0) {
+            derivedEstimate = {
+              quotaCredit: usedCredits > 0 ? usedCredits * 100 / usedPercent : 0,
+              quotaTokens: usedTokens > 0 ? Math.round(usedTokens * 100 / usedPercent) : 0,
+              tokensMetric: MODEL_QUOTA_TOKEN_METRIC,
+              derivedUsed: usedCredits,
+              derivedUsedTokens: usedTokens,
+              derivedResetAt: resetAt,
+            };
+            estimate = derivedEstimate;
+          }
+        }
+      }
+    }
     let estimatePercent = null;
     let estimateUsed = 0;
     let estimateUsedTokens = null;
     let estimateResetAt = 0;
-    if (estimate) {
+    if (derivedEstimate) {
+      estimatePercent = record ? record.remainPercent : null;
+      estimateUsed = derivedEstimate.derivedUsed;
+      estimateUsedTokens = derivedEstimate.derivedUsedTokens;
+      estimateResetAt = derivedEstimate.derivedResetAt;
+    } else if (estimate) {
       let anchor = 0;
       if (ownEstimate) {
         anchor = Number(ownEstimate.resetAt) > 0
@@ -22917,6 +23428,8 @@ async function resolveModelQuotaForCurrentAccount() {
         estimateResetAt = anchor + MODEL_QUOTA_PERIOD_MS;
       }
     }
+    let dayTokens = 0;
+    for (const name of keys) dayTokens += Number(dayTokensByKey.get(name) || 0);
     models.push({
       id: model.id,
       name: model.name,
@@ -22933,7 +23446,7 @@ async function resolveModelQuotaForCurrentAccount() {
       todayCredits: used ? Math.round(used.used * 100) / 100 : 0,
       todayCalls: used ? used.count : 0,
       // 账号当日该模型 token 累加：保留给旧口径与调试，悬浮换算已改用估算 token 额度。
-      dayTokens: Math.round(dayTokensByKey.get(key) || 0),
+      dayTokens: Math.round(dayTokens),
       limitResetAt: limit && Number(limit.resetAt) > 0 ? Number(limit.resetAt) : 0,
       limitReason: limit && Number(limit.reasonCode) ? Number(limit.reasonCode) : 0,
       // 官方行也透传估算绝对值：官方只给百分比，悬浮条的 token 与积分换算要用
@@ -22944,8 +23457,61 @@ async function resolveModelQuotaForCurrentAccount() {
       estimateUsedTokens: estimate && estimateUsedTokens !== null ? estimateUsedTokens : null,
       estimatePercent: estimate ? estimatePercent : null,
       estimateResetAt: estimate ? estimateResetAt : 0,
-      estimateShared: !!(estimate && !ownEstimate),
+      estimateShared: !!(estimate && !ownEstimate && !derivedEstimate),
     });
+  }
+  // 免费额度与积分额度是两份独立额度：免费额度用完后用户会切到同一模型的付费行继续花积分，
+  // 付费行需要带上免费行的重置时间与独立的积分额度估算。免费行也挂同一份积分额度，
+  // 便于宿主把状态标成 creditUsing 时直接切到积分口径展示。
+  const rowsById = new Map();
+  for (const row of models) rowsById.set(modelQuotaMatchKey(row.id), row);
+  for (const row of models) {
+    if (!row.freeId) continue;
+    row.freeResetAt = Number(row.resetAt) > 0 ? Number(row.resetAt) : 0;
+    row.freeRemainPercent = row.remainPercent === null ? null : row.remainPercent;
+    row.freeStatus = row.status || '';
+    const paidKey = modelQuotaMatchKey(row.paidId);
+    const paidRow = paidKey ? rowsById.get(paidKey) : null;
+    let creditSpent = 0;
+    if (paidRow) {
+      const paidKeys = modelQuotaKeysFor(catalog.models, paidRow.id);
+      if (paidKeys.indexOf(modelQuotaMatchKey(paidRow.id)) === -1) paidKeys.push(modelQuotaMatchKey(paidRow.id));
+      const cycleStart = Number(row.resetAt) > now
+        ? Number(row.resetAt) - MODEL_QUOTA_PERIOD_MS
+        : now - MODEL_QUOTA_PERIOD_MS;
+      if (now > cycleStart) {
+        creditSpent = modelQuotaSumKeys(await totalsForUid(uid, { start: cycleStart, end: now }), paidKeys);
+      }
+      if (!(creditSpent > 0)) creditSpent = Number(paidRow.todayCredits) || 0;
+    }
+    const freeExhausted = row.status === 'exhausted'
+      || (row.remainPercent !== null && row.remainPercent <= 0)
+      || (row.limitReason === MODEL_QUOTA_EXHAUST_REASON && Number(row.limitResetAt) > now);
+    // 免费额度耗尽后只要本周期已经花过积分，就切到积分额度口径；
+    // 免费额度还没用完时不因为别的时段花过积分提前切走。
+    row.creditUsing = row.status === 'creditUsing' || (freeExhausted && creditSpent > 0);
+    row.creditSpent = creditSpent;
+    const paidLimited = !!(paidRow && paidRow.limitReason === MODEL_QUOTA_EXHAUST_REASON && Number(paidRow.limitResetAt) > now);
+    const creditPercent = paidLimited
+      ? 0
+      : (paidRow && paidRow.estimatePercent !== null ? paidRow.estimatePercent : null);
+    const credit = {
+      creditPercent,
+      creditQuota: paidRow ? paidRow.estimateQuota : null,
+      creditQuotaTokens: paidRow ? paidRow.estimateQuotaTokens : null,
+      creditUsed: paidRow ? paidRow.estimateUsed : null,
+      creditUsedTokens: paidRow ? paidRow.estimateUsedTokens : null,
+      creditResetAt: paidRow ? paidRow.estimateResetAt : 0,
+      creditShared: !!(paidRow && paidRow.estimateShared),
+    };
+    Object.assign(row, credit);
+    if (!paidRow) continue;
+    paidRow.freePairId = row.freeId;
+    paidRow.freeResetAt = row.freeResetAt;
+    paidRow.freeRemainPercent = row.freeRemainPercent;
+    paidRow.freeStatus = row.freeStatus;
+    paidRow.creditSpent = creditSpent;
+    Object.assign(paidRow, credit);
   }
   // 先能用的，再限流中的，再估得出剩余的，最后按倍率从低到高：关键行不滚动就能看到。
   const rank = (row) => (row.freeId ? 0 : (row.limitResetAt ? 1 : (row.estimatePercent !== null ? 2 : 3)));
@@ -25398,6 +25964,7 @@ function handleApi(req, res) {
 
   if (req.method === 'GET' && p === '/api/accounts') {
     const accounts = listAccountsWithRuntimeTokenCache();
+    const tokenRefresh = readTokenRefreshSettings(sharedDataDir());
     const checkinAutomationEnabled = readCurrentAutomations().some(task => task.enabled && stepsContainCheckin(task.steps));
     const sharedPoolEnabled = !!(PROFILE.capabilities && PROFILE.capabilities.sharedPool) && readSharedSessionPool(DATA_DIR).enabled;
     const cache = loadCheckinCache();
@@ -25441,11 +26008,11 @@ function handleApi(req, res) {
             const withUsage = withLimits.map((account) => summaries[account.uid]
               ? Object.assign({}, account, { todayUsage: summaries[account.uid] })
               : account);
-            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withUsage, tokenKeepalive: accountTokenKeepaliveState });
+            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withUsage, tokenRefresh, tokenKeepalive: accountTokenKeepaliveState });
           })
           .catch((error) => {
             log('[credits-usage] 读取本地今日用量失败: ' + error.message);
-            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withLimits, tokenKeepalive: accountTokenKeepaliveState });
+            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withLimits, tokenRefresh, tokenKeepalive: accountTokenKeepaliveState });
           });
         });
       });
@@ -25783,21 +26350,79 @@ function handleApi(req, res) {
           };
           let tokenRefreshAdvanceDays = 7;
           try { tokenRefreshAdvanceDays = readTokenRefreshSettings(sharedDataDir()).advanceDays; } catch (_) {}
+          const accountOrder = {
+            mode: getAccountOrder(DATA_DIR).mode,
+            uids: accounts.slice().sort((left, right) => {
+              const a = Number(left.sort) > 0 ? Number(left.sort) : Number.MAX_SAFE_INTEGER;
+              const b = Number(right.sort) > 0 ? Number(right.sort) : Number.MAX_SAFE_INTEGER;
+              return a === b ? 0 : a - b;
+            }).map((account) => String(account.uid)),
+          };
+          let primaryUid = '';
+          try { if (typeof primaryAccountStore !== 'undefined' && primaryAccountStore) primaryUid = primaryAccountStore.get(); } catch (_) {}
+          let checkinAutomationEnabled = false;
+          try {
+            if (typeof readCurrentAutomations === 'function' && typeof stepsContainCheckin === 'function') {
+              // 与导入对称：只认程序安装的内置签到任务，用户自建签到任务不算进这个开关。
+              const markers = typeof readBuiltinAutomationMarkers === 'function' ? readBuiltinAutomationMarkers() : {};
+              const managed = new Set(Object.keys(markers || {}).filter((id) => {
+                const marker = markers[id];
+                return marker === true || !!(marker && marker.managed === true);
+              }));
+              checkinAutomationEnabled = readCurrentAutomations().some((task) => task && task.enabled && managed.has(String(task.id || '')) && stepsContainCheckin(task.steps));
+            }
+          } catch (_) {}
+          let sharedPoolEnabled = false;
+          try {
+            if (PROFILE.capabilities && PROFILE.capabilities.sharedPool && typeof readSharedSessionPool === 'function') {
+              sharedPoolEnabled = readSharedSessionPool(DATA_DIR).enabled === true;
+            }
+          } catch (_) {}
+          let themeId = '';
+          try {
+            const themeFile = path.join(DATA_DIR, 'current-theme.json');
+            if (fs.existsSync(themeFile)) {
+              const saved = JSON.parse(fs.readFileSync(themeFile, 'utf8')).id;
+              if (typeof saved === 'string' && (saved === 'default' || saved === 'system' || (typeof getTheme === 'function' && getTheme(saved)))) themeId = saved;
+            }
+          } catch (_) {}
+          const settings = {
+            tokenRefreshAdvanceDays,
+            backgroundMaskOpacity: readNumberSetting('mask.json', 'opacity', 0.1),
+            backgroundBlur: readNumberSetting('background-blur.json', 'blur', 0),
+            accountOrder,
+            checkinAutomationEnabled,
+            sharedPoolEnabled,
+          };
+          if (primaryUid) settings.primaryUid = primaryUid;
+          if (themeId) settings.themeId = themeId;
+          // 导出设置可选附带自建自动化任务：沿用任务定义格式，去掉运行时字段与内置任务，不含账号凭据。
+          const includeAutomations = !!(body && body.includeAutomations === true);
+          let automationDefinitions = [];
+          if (includeAutomations && typeof exportDefinitions === 'function') {
+            try {
+              const allTasks = typeof readAutomations === 'function' ? readAutomations(DATA_DIR)
+                : (typeof readCurrentAutomations === 'function' ? readCurrentAutomations() : []);
+              const markers = typeof readBuiltinAutomationMarkers === 'function' ? readBuiltinAutomationMarkers() : {};
+              const builtinIds = new Set(Object.keys(markers || {}).filter((id) => {
+                const marker = markers[id];
+                return marker === true || !!(marker && marker.managed === true);
+              }));
+              automationDefinitions = exportDefinitions(allTasks, { excludeIds: builtinIds }).tasks;
+            } catch (_) { automationDefinitions = []; }
+          }
           const payload = {
             exportType: 'WorkDaddy-account-settings',
             version: 1,
             notes,
             preferences: normalizeSyncPreferences(body && body.preferences),
-            settings: {
-              tokenRefreshAdvanceDays,
-              backgroundMaskOpacity: readNumberSetting('mask.json', 'opacity', 0.1),
-              backgroundBlur: readNumberSetting('background-blur.json', 'blur', 0),
-            },
+            settings,
           };
+          if (includeAutomations) payload.automations = automationDefinitions;
           const envelope = createEncryptedExport('account-settings', payload, password);
           const filename = 'WorkDaddy-账号设置-' + new Date().toISOString().slice(0, 10) + '.json';
-          log(`[export] 导出 ${notes.length} 个账号设置 -> ${filename}`);
-          return json(res, 200, { ok: true, filename, content: envelope, count: notes.length, mode: 'settings' });
+          log(`[export] 导出 ${notes.length} 个账号设置${includeAutomations ? ` 含 ${automationDefinitions.length} 个自动化任务` : ''} -> ${filename}`);
+          return json(res, 200, { ok: true, filename, content: envelope, count: notes.length, mode: 'settings', automations: automationDefinitions.length });
         }
         const items = [];
         for (const a of accounts) {
@@ -25826,9 +26451,14 @@ function handleApi(req, res) {
   if (req.method === 'POST' && p === '/api/accounts/import') {
     return readBody(req).then(async (body) => {
       let releaseAccountSwitch = null;
+      const ensureAccountSwitchLock = async () => {
+        if (!releaseAccountSwitch && typeof assertAccountSwitchIdle === 'function') releaseAccountSwitch = await assertAccountSwitchIdle();
+      };
       try {
-        // 导入会改账号备份凭据：与切号互斥，并等待每条账号在途刷新落盘，避免并发写回旧链。
-        if (typeof assertAccountSwitchIdle === 'function') releaseAccountSwitch = await assertAccountSwitchIdle();
+        // 只有「设置导出」的预览是只读不落盘的；正式导入与其它类型文件（迁移导出、明文 JSON）
+        // 会改账号备份凭据，必须与切号互斥并等待在途刷新落盘，不能靠 preview 标志绕过。
+        const previewOnly = !!(body && typeof body === 'object' && body.preview === true);
+        if (!previewOnly) await ensureAccountSwitchLock();
         let text = '';
         if (typeof body === 'string') text = body;
         else if (body && typeof body.content === 'string') text = body.content;
@@ -25887,6 +26517,7 @@ function handleApi(req, res) {
           return '';
         };
         if (plainJson) {
+          if (previewOnly) await ensureAccountSwitchLock();
           const candidates = Array.isArray(envelope) ? envelope : (Array.isArray(envelope.accounts) ? envelope.accounts : [envelope]);
           if (!candidates.length) throw new Error('JSON 中没有账号数据');
           ensureDirs(DATA_DIR);
@@ -25963,55 +26594,246 @@ function handleApi(req, res) {
         if (payload && payload.exportType === 'WorkDaddy-account-settings') {
           const notes = Array.isArray(payload.notes) ? payload.notes : [];
           if (!notes.length) throw new Error('导入文件中没有账号与设置');
-          const result = applyAccountNotes(DATA_DIR, notes);
-          if (!result.applied.length && !result.skipped) throw new Error('导入文件中没有有效的账号与设置');
           const incoming = payload.settings && typeof payload.settings === 'object' ? payload.settings : {};
-          let settingsApplied = 0;
+          const incomingAutomations = Array.isArray(payload.automations) ? payload.automations : [];
+          const clampUnit = (value) => Math.min(1, Math.max(0, value));
           const advanceDays = Number(incoming.tokenRefreshAdvanceDays);
-          if ([3, 7, 14].includes(advanceDays)) {
-            try { setTokenRefreshSettings(sharedDataDir(), { advanceDays }); settingsApplied += 1; } catch (_) {}
-          }
-          const maskRaw = incoming.backgroundMaskOpacity;
-          if (maskRaw !== null && maskRaw !== undefined && maskRaw !== '') {
-            const maskOpacity = Number(maskRaw);
-            if (Number.isFinite(maskOpacity)) {
-              try {
-                replaceFileWithRetry(path.join(DATA_DIR, 'mask.json'), JSON.stringify({ opacity: Math.min(1, Math.max(0, maskOpacity)) }, null, 2), 0o600);
-                settingsApplied += 1;
-              } catch (_) {}
+          const advanceDaysValid = [3, 7, 14].includes(advanceDays);
+          const maskOpacity = Number(incoming.backgroundMaskOpacity);
+          const maskValid = incoming.backgroundMaskOpacity !== null && incoming.backgroundMaskOpacity !== undefined
+            && incoming.backgroundMaskOpacity !== '' && Number.isFinite(maskOpacity);
+          const blurStrength = Number(incoming.backgroundBlur);
+          const blurValid = incoming.backgroundBlur !== null && incoming.backgroundBlur !== undefined
+            && incoming.backgroundBlur !== '' && Number.isFinite(blurStrength);
+          const orderInput = incoming.accountOrder;
+          const orderValid = !!(orderInput && typeof orderInput === 'object'
+            && ['expiry', 'fixed'].includes(orderInput.mode) && Array.isArray(orderInput.uids));
+          const incomingPrimary = typeof incoming.primaryUid === 'string' ? incoming.primaryUid.trim() : '';
+          const primaryValid = !!incomingPrimary && /^[A-Za-z0-9_-]{1,128}$/.test(incomingPrimary)
+            && typeof primaryAccountStore !== 'undefined' && primaryAccountStore && typeof primaryAccountStore.set === 'function';
+          const checkinValid = typeof incoming.checkinAutomationEnabled === 'boolean' && typeof setCheckinAutomationEnabled === 'function';
+          const sharedPoolValid = typeof incoming.sharedPoolEnabled === 'boolean'
+            && PROFILE.capabilities && PROFILE.capabilities.sharedPool
+            && typeof readSharedSessionPool === 'function' && typeof writeSharedSessionPool === 'function';
+          const incomingTheme = typeof incoming.themeId === 'string' ? incoming.themeId.trim() : '';
+          const themeValid = !!incomingTheme && /^[A-Za-z0-9_-]{1,64}$/.test(incomingTheme)
+            && (incomingTheme === 'default' || incomingTheme === 'system' || (typeof getTheme === 'function' && !!getTheme(incomingTheme)));
+          // 预览：只解密并计算差异，不写备注、设置或任务；确认后前端再发正式导入。
+          if (body && typeof body === 'object' && body.preview === true) {
+            const preview = applyAccountNotes(DATA_DIR, notes, { dryRun: true });
+            if (!preview.applied.length && !preview.skipped) throw new Error('导入文件中没有有效的账号与设置');
+            const countAction = (action) => preview.details.filter((item) => item.action === action).length;
+            const settingsPlan = [];
+            if (advanceDaysValid) settingsPlan.push({ key: 'tokenRefreshAdvanceDays', value: advanceDays });
+            if (maskValid) settingsPlan.push({ key: 'backgroundMaskOpacity', value: clampUnit(maskOpacity) });
+            if (blurValid) settingsPlan.push({ key: 'backgroundBlur', value: clampUnit(blurStrength) });
+            if (orderValid) settingsPlan.push({ key: 'accountOrder', value: { mode: orderInput.mode, count: orderInput.uids.length } });
+            if (primaryValid) settingsPlan.push({ key: 'primaryUid', value: incomingPrimary, pending: !fs.existsSync(backupPath(DATA_DIR, incomingPrimary)) });
+            if (checkinValid) settingsPlan.push({ key: 'checkinAutomationEnabled', value: incoming.checkinAutomationEnabled });
+            if (sharedPoolValid) {
+              let poolEnabled = false;
+              try { poolEnabled = readSharedSessionPool(DATA_DIR).enabled === true; } catch (_) {}
+              settingsPlan.push({ key: 'sharedPoolEnabled', value: incoming.sharedPoolEnabled, manual: incoming.sharedPoolEnabled === true && !poolEnabled });
             }
+            if (themeValid) settingsPlan.push({ key: 'themeId', value: incomingTheme });
+            if (incomingAutomations.length) settingsPlan.push({ key: 'automations', value: { count: Math.min(incomingAutomations.length, 200) } });
+            return json(res, 200, {
+              ok: true,
+              mode: 'settings',
+              preview: true,
+              notes: {
+                total: notes.length,
+                applied: preview.applied.length,
+                create: countAction('create'),
+                overwrite: countAction('overwrite'),
+                unchanged: countAction('unchanged'),
+                pending: preview.pending,
+                skipped: preview.skipped,
+                conflicts: countAction('overwrite'),
+                details: preview.details,
+              },
+              settingsPlan,
+              preferences: normalizeSyncPreferences(payload.preferences),
+            });
           }
-          const blurRaw = incoming.backgroundBlur;
-          if (blurRaw !== null && blurRaw !== undefined && blurRaw !== '') {
-            const blurStrength = Number(blurRaw);
-            if (Number.isFinite(blurStrength)) {
-              try {
-                replaceFileWithRetry(path.join(DATA_DIR, 'background-blur.json'), JSON.stringify({ blur: Math.min(1, Math.max(0, blurStrength)) }, null, 2), 0o600);
+          const keepLocal = !!(body && typeof body === 'object' && body.notePolicy === 'keep-local');
+          const result = applyAccountNotes(DATA_DIR, notes, { keepLocal });
+          if (!result.applied.length && !result.skipped && !result.kept.length) throw new Error('导入文件中没有有效的账号与设置');
+          let settingsApplied = 0;
+          const settingResults = [];
+          const recordSetting = (key, ok, error, extra) => {
+            if (ok) { settingResults.push(Object.assign({ key, ok: true }, extra || {})); return; }
+            const message = String(error && error.message || error || '未知原因').slice(0, 160);
+            settingResults.push({ key, ok: false, error: message });
+            log(`[import] 设置写入失败 ${key}: ${message}`);
+          };
+          if (advanceDaysValid) {
+            try { setTokenRefreshSettings(sharedDataDir(), { advanceDays }); settingsApplied += 1; recordSetting('tokenRefreshAdvanceDays', true); }
+            catch (error) { recordSetting('tokenRefreshAdvanceDays', false, error); }
+          }
+          if (maskValid) {
+            try {
+              replaceFileWithRetry(path.join(DATA_DIR, 'mask.json'), JSON.stringify({ opacity: clampUnit(maskOpacity) }, null, 2), 0o600);
+              settingsApplied += 1;
+              recordSetting('backgroundMaskOpacity', true);
+            } catch (error) { recordSetting('backgroundMaskOpacity', false, error); }
+          }
+          if (blurValid) {
+            try {
+              replaceFileWithRetry(path.join(DATA_DIR, 'background-blur.json'), JSON.stringify({ blur: clampUnit(blurStrength) }, null, 2), 0o600);
+              settingsApplied += 1;
+              recordSetting('backgroundBlur', true);
+            } catch (error) { recordSetting('backgroundBlur', false, error); }
+          }
+          let accountOrderApplied = false;
+          let accountOrderPending = 0;
+          if (orderValid && typeof applyImportedAccountOrder === 'function') {
+            try {
+              const orderResult = applyImportedAccountOrder(DATA_DIR, orderInput);
+              if (orderResult && orderResult.applied) {
+                accountOrderApplied = true;
+                accountOrderPending = Number(orderResult.pending) || 0;
                 settingsApplied += 1;
-              } catch (_) {}
-            }
+                recordSetting('accountOrder', true);
+              } else {
+                recordSetting('accountOrder', false, '账号排序格式无效');
+              }
+            } catch (error) { recordSetting('accountOrder', false, error); }
+          }
+          let primaryApplied = false;
+          let primaryPending = false;
+          if (primaryValid) {
+            try {
+              if (fs.existsSync(backupPath(DATA_DIR, incomingPrimary))) {
+                primaryAccountStore.set(incomingPrimary);
+                primaryApplied = true;
+              } else {
+                primaryAccountStore.set(incomingPrimary, { allowPending: true });
+                primaryPending = true;
+              }
+              settingsApplied += 1;
+              recordSetting('primaryUid', true);
+            } catch (error) { recordSetting('primaryUid', false, error); }
+          }
+          let checkinApplied = false;
+          if (checkinValid) {
+            try {
+              const checkinResult = setCheckinAutomationEnabled(DATA_DIR, incoming.checkinAutomationEnabled);
+              if (checkinResult && checkinResult.applied) {
+                checkinApplied = true;
+                settingsApplied += 1;
+                recordSetting('checkinAutomationEnabled', true);
+                if (typeof invalidateAutomationsCache === 'function') invalidateAutomationsCache();
+                if (typeof wakeAutomationScheduler === 'function') wakeAutomationScheduler();
+              } else if (checkinResult && checkinResult.skipped) {
+                // 本机没有内置签到任务（不支持签到的产品 / 未安装内置任务）：按已跳过处理，不算失败。
+                recordSetting('checkinAutomationEnabled', true, null, { skipped: true });
+              } else {
+                recordSetting('checkinAutomationEnabled', false, (checkinResult && checkinResult.reason) || '没有可切换的签到任务');
+              }
+            } catch (error) { recordSetting('checkinAutomationEnabled', false, error); }
+          }
+          let sharedPoolDisabled = false;
+          let sharedPoolNeedsManual = false;
+          if (sharedPoolValid) {
+            try {
+              const pool = readSharedSessionPool(DATA_DIR);
+              if (incoming.sharedPoolEnabled === false && pool.enabled) {
+                // 关闭只改开关不动会话数据；与正常关闭接口共用同一把并发锁，避免与在途开启/去重/恢复抢写。
+                const releasePoolOperation = typeof acquireSharedPoolOperation === 'function' ? acquireSharedPoolOperation('disable') : null;
+                try {
+                  writeSharedSessionPool(DATA_DIR, { enabled: false, disabledAt: Date.now() });
+                } finally {
+                  if (releasePoolOperation) releasePoolOperation();
+                }
+                sharedPoolDisabled = true;
+                settingsApplied += 1;
+                recordSetting('sharedPoolEnabled', true);
+                log('[shared-pool] 设置导入已关闭共享会话池 会话数据未改动');
+              } else if (incoming.sharedPoolEnabled === true && !pool.enabled) {
+                sharedPoolNeedsManual = true;
+              } else {
+                recordSetting('sharedPoolEnabled', true);
+              }
+            } catch (error) { recordSetting('sharedPoolEnabled', false, error); }
+          }
+          let themeApplied = false;
+          if (themeValid) {
+            try {
+              replaceFileWithRetry(path.join(DATA_DIR, 'current-theme.json'), JSON.stringify({ id: incomingTheme, at: new Date().toISOString() }, null, 2), 0o600);
+              themeApplied = true;
+              settingsApplied += 1;
+              recordSetting('themeId', true);
+              if (typeof applyThemeByCdp === 'function') Promise.resolve(applyThemeByCdp(incomingTheme)).catch(() => {});
+            } catch (error) { recordSetting('themeId', false, error); }
+          }
+          let automationsImported = 0;
+          let automationsSkipped = 0;
+          let automationsInvalid = 0;
+          let automationsLimit = 0;
+          if (incomingAutomations.length && typeof importDefinitions === 'function') {
+            try {
+              const markers = typeof readBuiltinAutomationMarkers === 'function' ? readBuiltinAutomationMarkers() : {};
+              const builtinIds = new Set(Object.keys(markers || {}).filter((id) => {
+                const marker = markers[id];
+                return marker === true || !!(marker && marker.managed === true);
+              }));
+              const merged = importDefinitions(DATA_DIR, incomingAutomations, { profileId: PROFILE.id, excludeIds: builtinIds });
+              automationsImported = merged.imported;
+              automationsSkipped = merged.skippedExisting;
+              automationsInvalid = merged.skippedInvalid;
+              automationsLimit = merged.skippedLimit;
+              recordSetting('automations', true);
+              if (automationsImported > 0) {
+                if (typeof invalidateAutomationsCache === 'function') invalidateAutomationsCache();
+                if (typeof wakeAutomationScheduler === 'function') wakeAutomationScheduler();
+              }
+            } catch (error) { recordSetting('automations', false, error); }
           }
           // 让蒙版与毛玻璃在当前主题下尽快生效；主题重应用失败不阻塞导入结果。
-          try {
-            const themeFile = path.join(DATA_DIR, 'current-theme.json');
-            const cur = fs.existsSync(themeFile) ? JSON.parse(fs.readFileSync(themeFile, 'utf8')).id : '';
-            if (cur && cur !== 'default' && typeof applyThemeByCdp === 'function') {
-              Promise.resolve(applyThemeByCdp(cur)).catch(() => {});
-            }
-          } catch (_) {}
+          if (!themeApplied) {
+            try {
+              const themeFile = path.join(DATA_DIR, 'current-theme.json');
+              const cur = fs.existsSync(themeFile) ? JSON.parse(fs.readFileSync(themeFile, 'utf8')).id : '';
+              if (cur && cur !== 'default' && typeof applyThemeByCdp === 'function') {
+                Promise.resolve(applyThemeByCdp(cur)).catch(() => {});
+              }
+            } catch (_) {}
+          }
           invalidateCurrentAccountCache();
           try { if (typeof notifyAccountsUpdated === 'function') notifyAccountsUpdated(); } catch (_) {}
-          log(`[import] 应用 ${result.applied.length} 个账号备注与 ${settingsApplied} 项设置 跳过 ${result.skipped} 个本机没有的账号`);
+          const pendingNotes = Number(result.pending) || 0;
+          const keptNotes = Array.isArray(result.kept) ? result.kept.length : 0;
+          const settingFailures = settingResults.filter((item) => item.ok === false);
+          log(`[import] 应用 ${result.applied.length} 个账号备注 保留本机 ${keptNotes} 个 与 ${settingsApplied} 项设置 失败 ${settingFailures.length} 项 跳过 ${result.skipped} 个本机没有的账号 待匹配 ${pendingNotes} 个 导入任务 ${automationsImported} 个`);
           return json(res, 200, {
             ok: true,
             mode: 'settings',
             imported: result.applied,
             count: result.applied.length,
             skipped: result.skipped,
+            pending: pendingNotes,
+            kept: keptNotes,
             settingsApplied,
+            settingResults,
+            settingFailures,
+            accountOrderApplied,
+            accountOrderPending,
+            primaryApplied,
+            primaryPending,
+            checkinApplied,
+            sharedPoolDisabled,
+            sharedPoolNeedsManual,
+            themeApplied,
+            automationsImported,
+            automationsSkipped,
+            automationsInvalid,
+            automationsLimit,
             preferences: normalizeSyncPreferences(payload.preferences),
           });
         }
+        // 非设置导出不支持预览：即使带了 preview 标志也要先拿切号互斥再写入凭据。
+        if (previewOnly) await ensureAccountSwitchLock();
         const list = Array.isArray(payload && payload.accounts) ? payload.accounts : [];
         if (!list.length) throw new Error('导入文件中没有账号数据');
         ensureDirs(DATA_DIR);
@@ -28444,10 +29266,13 @@ function handleApi(req, res) {
         current: DAEMON_VERSION,
         latest: st.latest,
         hasUpdate: st.hasUpdate,
+        status: st.status,
+        releaseUrl: releasePageUrlOf(st.releaseUrl, st.source),
         dmgUrl: st.dmgUrl,
         dmgSize: st.dmgSize,
         assetName: st.assetName,
         assetSize: Number(st.dmgSize) || 0,
+        updateMode: st.updateMode === 'runtime' ? 'runtime' : 'full',
         notes: st.notes,
         publishedAt: st.publishedAt || null,
         message: st.message,
@@ -28473,9 +29298,12 @@ function handleApi(req, res) {
       error: updateState.error || null,
       latest: updateState.latest,
       hasUpdate: updateState.hasUpdate,
+      source: updateState.source || null,
+      releaseUrl: releasePageUrlOf(updateState.releaseUrl, updateState.source),
       publishedAt: updateState.publishedAt || null,
       assetName: updateState.assetName || null,
       assetSize: Number(updateState.dmgSize) || 0,
+      updateMode: updateState.updateMode === 'runtime' ? 'runtime' : 'full',
       notes: updateState.notes || '',
       downloaded: updateState.downloaded,
       verified: !!updateState.verified,
@@ -28531,6 +29359,7 @@ function handleApi(req, res) {
         error: e.message,
         status: updateState.status,
         attemptId: updateState.attemptId,
+        releaseUrl: releasePageUrlOf(updateState.releaseUrl, updateState.source),
         applyLog: path.join(UPDATE_DIR, 'apply.log'),
         debugLog: UPDATE_DEBUG_LOG,
       }));
@@ -29004,6 +29833,7 @@ function handleApi(req, res) {
 
   if (req.method === 'POST' && p === '/api/backup') {
     try {
+      if (typeof syncActiveAuthFile === 'function') syncActiveAuthFile();
       const info = backupCurrent(DATA_DIR, log);
       return json(res, 200, {
         ok: true,
@@ -29038,7 +29868,7 @@ function handleApi(req, res) {
         // 切到当前已在使用的账号是无操作：拿备份重写宿主登录位只可能把后台刚刷新
         // 或刚导入的旧快照塞回宿主，与正在使用的链抢跑换发触发吊销。
         if (sourceUid && sourceUid === uid) {
-          invalidateCurrentAccountCache();
+          invalidateCurrentAccountCache(); alignSharedPersonaForSameAccount(uid);
           if (PROFILE.kind !== 'codebuddy') {
             return json(res, 200, {
               ok: true, uid, nickname: sourceAccount.nickname || '',
@@ -29919,6 +30749,7 @@ function startServer() {
       writeUiPortFile(port);
       log(`[http] Web 界面: http://${HOST}:${port}  (数据目录: ${DATA_DIR})`);
       scheduleOfficialAlignmentAfterStartup();
+      schedulePackageCleanupAfterStartup();
     });
   };
   tryListen(0);
@@ -30222,7 +31053,7 @@ if (PROFILE.capabilities.modelRateLimitSource === 'ide-log') {
 setTimeout(() => { runAccountTokenKeepalive('startup').catch(() => {}); }, 20000).unref?.();
 const accountTokenKeepaliveTimer = setInterval(() => {
   runAccountTokenKeepalive('interval').catch(() => {});
-}, 6 * 3600 * 1000);
+}, ACCOUNT_TOKEN_KEEPALIVE_INTERVAL_MS);
 accountTokenKeepaliveTimer.unref && accountTokenKeepaliveTimer.unref();
 // 首次启动初始化（新电脑 / 数据目录为空时）：内置壁纸 + WorkDaddy 主题 + 默认蒙版 10%
 initBuiltinAssets();
@@ -30756,7 +31587,7 @@ scanAutomationAgentInbox();
 // 启动检查走缓存（checkUpdate(false)）：daemon 被 watchdog 频繁重启时不会重复打 GitHub；
 // 超过 6 小时或用户手动点「检查更新」才会真正请求上游。
 // 便携版同样要检查：旧逻辑用 !IS_PORTABLE_WIN 关掉了整个定时器，便携用户永远
-// 看不到红点，只能靠自己想起来点「检查更新」。安装形态只影响选包（Setup/Portable）。
+// 看不到红点，只能靠自己想起来点「检查更新」。安装形态只影响选包（Setup/Portable/Runtime）。
 try { removeStaleUpdatePartials(UPDATE_DIR); } catch (_) {}
 setTimeout(() => { checkUpdate(false).catch(() => {}); }, 8000);
 updateTimer = setInterval(() => { checkUpdate(false).catch(() => {}); }, UPDATE_CHECK_INTERVAL);
