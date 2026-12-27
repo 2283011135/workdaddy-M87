@@ -141,7 +141,7 @@ try {
   }
   $probeArchive = [IO.Compression.ZipFile]::OpenRead($runtimeTemp)
   try {
-    foreach ($requiredRuntime in @('scripts/daemon.js', 'scripts/inject.js', 'scripts/profiles.js', 'scripts/update-service.js', 'scripts/profile-id.txt', 'scripts/package-cleanup.js', 'scripts/package-manifest.json')) {
+    foreach ($requiredRuntime in @('scripts/daemon.js', 'scripts/inject.js', 'scripts/profiles.js', 'scripts/update-service.js', 'scripts/standalone-app.js', 'scripts/standalone-window.js', 'scripts/usage-analytics.js', 'scripts/usage-collector-ca.pem', 'scripts/profile-id.txt', 'scripts/package-cleanup.js', 'scripts/package-manifest.json')) {
       if (-not $probeArchive.GetEntry($requiredRuntime)) { throw "轻量更新包缺少 $requiredRuntime" }
     }
     if ($probeArchive.GetEntry('scripts/runtime/node/node.exe')) { throw '轻量更新包不能包含内置 Node 运行时' }

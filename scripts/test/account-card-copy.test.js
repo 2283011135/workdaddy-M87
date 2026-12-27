@@ -357,6 +357,8 @@ test('账号设置二级窗口可关闭、四项开关成组并翻译，吊销�
   assert.equal(detail.accountRevokedDetail({ authRejected: true, authRejectedReason: '' }), REVOKED_DETAIL);
   assert.equal(detail.accountRevokedDetail({ authRejected: true, authRejectedReason: 'foreign-chain' }),
     '同一登录态已在其它产品使用 请在本产品重新登录该账号');
+  assert.equal(detail.accountRevokedDetail({ authRejected: true, authRejectedReason: 'seamless-unbound' }),
+    '旧版无感登录签发的凭据缺少设备绑定 已失效 请重新登录该账号');
   assert.equal(detail.accountRevokedDetail({ authRejected: false }), '');
 });
 

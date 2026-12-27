@@ -63,8 +63,8 @@ test('四产品能力取值与允许差异逐项登记在能力矩阵', () => {
   assert.equal(CAPABILITY_MATRIX.shared.robotStyle, 'black');
   assert.equal(CAPABILITY_MATRIX.differences.clientName, undefined);
   for (const id of Object.keys(PROFILES)) assert.equal(PROFILES[id].capabilities.clientName, PROFILES[id].name);
-  assert.equal(workbuddy.capabilities.hostScrollbar, 'webkit');
-  assert.equal(codebuddy.capabilities.hostScrollbar, 'vscode');
+  assert.equal(workbuddy.capabilities.hostScrollbar, undefined);
+  assert.equal(codebuddy.capabilities.hostScrollbar, undefined);
   assert.equal(codebuddy.capabilities.poolDbName, 'codebuddy.db');
 });
 
@@ -107,8 +107,6 @@ test('面板与接口按能力开关隐藏入口，不再按产品身份门禁',
     [/CAPS\.softwareRendering === true/, '软件渲染由 CAPS.softwareRendering 决定'],
     [/var hasProgramIcon = CAPS\.programIcon !== false/, '图标卡由 CAPS.programIcon 决定'],
     [/var hasGlassRobot = CAPS\.glassRobot !== false/, '毛玻璃机器人由 CAPS.glassRobot 决定'],
-    [/if \(CAPS\.panelAppearance === 'light' && !CAPS\.theme\) root\.classList\.add\('wbs-panel-light'\)/, '支持主题时不强制浅色'],
-    [/CAPS\.hostScrollbar === 'vscode'[\s\S]{0,120}setAttribute\('data-wbs-host-scrollbar', 'vscode'\)/, '宿主滚动条走能力标记'],
     [/var tempSupported = temp\.supported !== false;/, '临时文件按后端能力展示'],
   ];
   for (const [pattern, message] of checks) assert.match(injectSource, pattern, message);
@@ -122,7 +120,7 @@ test('面板与接口按能力开关隐藏入口，不再按产品身份门禁',
   assert.match(daemonSource, /if \(!PROFILE\.capabilities\.clientTempCleanup\) \{/);
 });
 
-test('分支、分组与去重接口读取能力开关，切号后刷新 IDE 窗口', () => {
+test('分支、分组与去重接口读取能力开关，切号后重载面板页', () => {
   const routeChecks = [
     ['/api/sessions/fork', 900, /!PROFILE\.capabilities\.sessionFork/],
     ['/api/sidebar-groups/maps', 600, /!PROFILE\.capabilities\.sidebarGroups/],
@@ -135,11 +133,8 @@ test('分支、分组与去重接口读取能力开关，切号后刷新 IDE 窗
     assert.match(block, expected);
     assert.doesNotMatch(block, /PROFILE\.kind\s*!==\s*'workbuddy'/);
   }
-  assert.match(daemonSource, /reloadIdeWorkbenchWindows\('account-switch'\)/);
-  assert.match(daemonSource, /await ideSyncScan\(\)/);
   assert.match(daemonSource, /await reloadWorkBuddyPage\(\{ waitForInjection: false, account: acct \}\)/);
-  assert.match(daemonSource, /activeIdePage\(\)/);
-  assert.match(daemonSource, /ideSend\(entry, method, params\)/);
+  assert.match(daemonSource, /verifySwitchAccountInRenderer\(acct\)/);
 });
 
 // 源码树四个产品启动器并存：<fileBase>Launcher.exe 是同一份原生二进制的副本，

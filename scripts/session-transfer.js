@@ -15,13 +15,16 @@ const MAGIC = Buffer.from('WDS4\r\n\x1a\n');
 const PUBLIC_MAGIC = Buffer.from('WDSU\r\n\x1a\n');
 const HEADER_SIZE = 52;
 const MAX_METADATA = 1024 * 1024;
-const MAX_FILES = 20000;
+// 手动导出/导入上限 1GB；自动同步保持 100MB（daemon.js AUTO_COPY_MAX_BYTES）。
+const ONE_GB = 1024 * 1024 * 1024;
+const MAX_FILES = 100000;
+const MAX_SESSION_EXPORT_BYTES = ONE_GB;
 // 二进制上传没有 content-length 时只能按累计字节限流；与 daemon 的会话导入
-// 256MB 上限保持一致，chunked 请求也必须在此中止。
-const MAX_SESSION_UPLOAD_BYTES = 256 * 1024 * 1024;
-// 上传体积是压缩后的 256MB；gzip 解压比可以很高，恶意归档能在解压阶段
-// 写满磁盘。按实际写出的字节设上限 512MB，超过即中止。
-const MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024;
+// 1GB 上限保持一致，chunked 请求也必须在此中止。
+const MAX_SESSION_UPLOAD_BYTES = ONE_GB;
+// 上传体积是压缩后的 1GB；gzip 解压比可以很高，恶意归档能在解压阶段
+// 写满磁盘。按实际写出的字节设上限 1GB，超过即中止。
+const MAX_DECOMPRESSED_BYTES = ONE_GB;
 // 解压前只做安全闸：连归档体积的下限都放不下时先报磁盘不足，
 // 而不是写到一半才 ENOSPC 留下半成品。
 const IMPORT_SPACE_FLOOR_BYTES = 64 * 1024 * 1024;
@@ -43,7 +46,8 @@ function isSessionRecordArchivePath(relative, codeBuddy) {
 }
 
 function sessionUploadTooLargeError(maxBytes) {
-  const error = new Error('会话归档超过 ' + Math.round(maxBytes / 1048576) + 'MB 上限');
+  const size = Number(maxBytes) >= 1024 * 1024 * 1024 ? '1 GB' : Math.round(Number(maxBytes) / 1048576) + 'MB';
+  const error = new Error('会话归档超过 ' + size + ' 上限');
   error.code = 'SESSION_ARCHIVE_TOO_LARGE';
   error.statusCode = 413;
   return error;
@@ -108,6 +112,8 @@ class ChunkReader {
 
 async function* archiveChunks(sessions, options = {}) {
   let processedBytes = 0;
+  const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : MAX_SESSION_EXPORT_BYTES;
+  const limitText = maxBytes >= ONE_GB ? '1 GB' : Math.round(maxBytes / 1048576) + 'MB';
   // 「不含附件」只写在归档头：导入端据此明确告知用户只恢复了会话记录。
   const root = { type: 'archive', version: 4, count: sessions.length };
   if (options.withoutAttachments) root.withoutAttachments = true;
@@ -127,6 +133,7 @@ async function* archiveChunks(sessions, options = {}) {
           for await (const chunk of handle.createReadStream({ autoClose: false, start: 0, end: stat.size - 1 })) {
             options.signal?.throwIfAborted();
             total += chunk.length; processedBytes += chunk.length;
+            if (processedBytes > maxBytes) throw new Error('会话超过 ' + limitText + ' 上限 请勾选不含附件或拆分导出');
             if (options.onProgress) options.onProgress(processedBytes);
             yield chunk;
           }
@@ -164,8 +171,8 @@ async function writeSessionTransfer(file, sessions, password, options = {}) {
 }
 
 // 旧版兼容导出：v2 加密 JSON 信封 + base64 附件，旧客户端只认得这个格式。
-// 旧版是纯文本 JSON，附件必须整段进内存，因此设总量上限；超限明确报错，
-// 不能悄悄导出半个备份，也不能把内存打满。
+// 旧版是纯文本 JSON，附件必须整段进内存，因此仍限 160MB；手动导出 1GB 请用新版 .wds。
+// 超限明确报错，不能悄悄导出半个备份，也不能把内存打满。
 const MAX_LEGACY_EXPORT_BYTES = 160 * 1024 * 1024;
 
 async function writeLegacySessionTransfer(file, sessions, password, options = {}) {
@@ -395,7 +402,7 @@ function createSessionExportJobs({ prepare, directory, brand = 'WorkDaddy', writ
     if (active) throw new Error('正在导出会话 请等待完成或取消');
     // 不含附件只在本次导出生效，不做记忆：下次打开仍是完整导出。
     const withoutAttachments = !!(options && options.withoutAttachments === true);
-    const job = { id: crypto.randomUUID(), status: 'preparing', running: true, count: 0, withoutAttachments, legacy, passwordless,
+    const job = { id: crypto.randomUUID(), status: 'preparing', running: true, count: 0, withoutAttachments, warning: '', legacy, passwordless,
       processedBytes: 0, totalBytes: 0, percent: 0, file: '', error: '', startedAt: Date.now() };
     const controller = new AbortController();
     active = { job, controller }; latest = job; jobs.set(job.id, job);
@@ -409,6 +416,10 @@ function createSessionExportJobs({ prepare, directory, brand = 'WorkDaddy', writ
         const sessions = await prepare(ids, { withoutAttachments });
         controller.signal.throwIfAborted();
         job.count = sessions.length;
+        if (sessions && sessions.warning) {
+          job.warning = String(sessions.warning);
+          job.withoutAttachments = true;
+        }
         job.totalBytes = sessions.reduce((sum, session) => sum + session.files.reduce((bytes, file) => bytes + file.size, 0), 0);
         const outputDir = path.resolve(await directory());
         await fs.promises.mkdir(outputDir, { recursive: true, mode: 0o700 });
@@ -456,5 +467,5 @@ function createSessionExportJobs({ prepare, directory, brand = 'WorkDaddy', writ
 
 module.exports = {
   writeSessionTransfer, writeLegacySessionTransfer, readSessionTransfer, receiveSessionUpload, createSessionExportJobs,
-  isSessionRecordArchivePath, MAX_SESSION_UPLOAD_BYTES, MAX_DECOMPRESSED_BYTES,
+  isSessionRecordArchivePath, MAX_SESSION_EXPORT_BYTES, MAX_SESSION_UPLOAD_BYTES, MAX_DECOMPRESSED_BYTES,
 };

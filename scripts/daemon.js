@@ -1,20 +1,16 @@
 #!/usr/bin/env node
 /**
- * WorkBuddy 多账号切换器 - CDP 守护进程
+ * WorkDaddy 独立应用守护进程
  *
- * 方案：通过 Chrome DevTools Protocol (CDP) 直接连接正在运行的 WorkBuddy 桌面应用
- *  （Electron），监听其登录/认证网络事件与页面加载事件，自动把登录信息文件按
- *  account.uid 备份到稳定目录；提供本地 Web 界面一键切换登录账号（把备份复制回
- *  登录信息文件），切换后可通过 CDP 刷新应用窗口。
- *
- * 前提：WorkBuddy 需以 --remote-debugging-port 启动（见 scripts/relaunch-with-cdp.sh）。
- * 若未开启 CDP，守护进程自动降级为文件监听模式，基础备份/切换功能不受影响。
+ * 方案：四个产品统一为独立应用窗口，面板页面由本守护进程直接提供（/panel），
+ *  不再向宿主客户端注入脚本或连接调试端口。守护进程监听登录信息文件变化，
+ *  自动把登录态按 account.uid 备份到稳定目录；提供本地 Web 界面与独立应用页面
+ *  一键切换登录账号，并在切换后重启宿主客户端让新登录态生效。
  *
  * 环境变量：
  *   WBSWITCH_AUTH_FILE   登录信息文件路径（默认 CodeBuddyExtension 下 auth/workbuddy-desktop.info）
  *   WBSWITCH_DATA_DIR    备份数据目录（默认 ~/Library/Application Support/WorkDaddy）
  *   WBSWITCH_PORT        Web 界面端口（显式指定时固定；未指定时从 47832 起尝试）
- *   WBSWITCH_CDP_PORT    WorkBuddy CDP 首选端口（被占用时自动切换到 9222-9232/9333）
  *   WBSWITCH_WORKBUDDY_BIN / WBSWITCH_WORKBUDDY_VERSION
  *                         VPC/便携版目标程序路径与可选版本校验
  *
@@ -52,7 +48,7 @@ const {
   verifyMessageSnapshot,
   verifyMessageSnapshots,
 } = require('./shared-pool-journal.js');
-const { pollRendererAccount, createOwnershipMigration } = require('./ownership-migration.js');
+const { createOwnershipMigration } = require('./ownership-migration.js');
 const sharedPoolRowRestore = require('./shared-pool-row-restore.js');
 const {
   quarantineRoot,
@@ -94,16 +90,11 @@ const { normalizeSearchRequest } = require('./search-request.js');
 const net = require('net');
 const { inspectPersona, copyPersona, readPersonaSettings, listPersonaSources, configurePersona, dismissPersonaNotice, syncSharedPersonaForSwitch } = require('./persona.js');
 let sessionSync = require('./session-sync.js');
-const { createSessionPinSync, readPinsInRenderer, applyPinsInRenderer } = require('./session-pin-sync');
+const { createSessionPinSync } = require('./session-pin-sync');
 const {createCodeBuddyFiles} = require('./codebuddy-files.js');
 const { createAccountCreditCache } = require('./account-credit-cache.js');
 const { spawn, spawnSync, execFile } = require('child_process');
-const { createWallpaperRotation, updateWallpaperInRenderer, pickWallpaperDirectory } = require('./wallpaper-rotation');
-const {
-  VIDEO_MAX_BYTES, VIDEO_HEAD_BYTES, VIDEO_LAYER_CSS,
-  sniffVideo, resolveVideoFile, videoRootBackground,
-  updateVideoInRenderer, disposeVideoInRenderer,
-} = require('./wallpaper-video');
+const { createWallpaperRotation, pickWallpaperDirectory } = require('./wallpaper-rotation');
 const { readClientLaunchSettings, setClientLaunchSettings, getClientLaunchArgs } = require('./client-launch-settings.js');
 const { getWorkBuddyLaunchEnv } = require('./workbuddy-launch-env.js');
 const { requestClientTempCleanup, runPendingClientTempCleanup } = require('./client-temp.js');
@@ -111,7 +102,6 @@ const { createStorageUsageService } = require('./storage-usage.js');
 const PROBE_CLIENT_RUNNING = process.argv.includes('--probe-client-running');
 const daemonExitIntent = require('./daemon-exit.js');
 const {
-  INCOMPLETE_PROCESS_ENUMERATION_MESSAGE,
   assertProcessEnumerationComplete,
   assertSameProcessIdentity,
   attachProcessEnumerationMetadata,
@@ -145,7 +135,6 @@ try { wsLib = require('ws'); } catch (_) {
   const cands = [
     path.join(__dirname, 'node_modules', 'ws'),
     path.join(__dirname, '..', '..', 'scripts', 'node_modules', 'ws'),
-    '/Users/h/.workbuddy/binaries/node/workspace/node_modules/ws',
     path.join(os.homedir(), '.workbuddy', 'binaries', 'node', 'workspace', 'node_modules', 'ws'),
   ];
   for (const c of cands) {
@@ -176,7 +165,6 @@ const {
   knownAccountIdentities,
   switchTo,
   snapshotAuthFile,
-  restoreAuthSnapshot,
   deleteAccount,
   wdCompatText, // [wd-compat]
   wdCompatContainsEncryptedFields, // [wd-compat]
@@ -277,15 +265,13 @@ const {
   telemetryEnabled,
   telemetryEnvironmentOverride,
 } = require('./sentry-report.js');
-const { createUsageReporter } = require('./usage-report.js');
+const { createUsageAnalytics } = require('./usage-analytics.js');
 const { PROFILES, getProfile, profileDataDir, sharedDataDir, packageNameFor } = require('./profiles.js');
 const plat = require('./platform.js');
 const { readWorkBuddyTarget, writeWorkBuddyTarget, buildOfficialTargetFromBinary, officialProfileDefaults, resolveWorkBuddyAuthFile } = require('./workbuddy-target.js');
-const { BINDING, createRendererApiBridge, rendererBridgeSource } = require('./renderer-api-bridge.js');
 const { createCodeBuddyNative } = require('./codebuddy-native.js');
 const { recoverNativeSession, recoveryBlockedUid, recordRecoveryAttempt } = require('./codebuddy-native-recovery.js');
 const { createCodeBuddySessionStore } = require('./codebuddy-session-store.js');
-const { classifyTarget, looksLikeWbFamilyTarget, isTargetForProfile, selectPageTarget, selectIdeTargets } = require('./cdp-targets.js');
 const { createAvatarIcon } = require('./avatar-icon.js');
 const { createSessionDb, normalizeSessionIdBatch, parameterCount, SESSION_DB_MISSING, SESSION_DB_UNREADABLE } = require('./session-db.js');
 // 单独取一次：缺库/读不到标记的导入行被测试逐字锁定，不在那一行里追加导出。
@@ -303,6 +289,7 @@ const { forkedTitle, planForkAtMessage } = require('./session-fork.js');
 const { pipeline: transferPipeline } = require('node:stream/promises');
 const { replaceFileWithRetry, WINDOWS_TRANSIENT_CODES } = require('./atomic-file-write.js');
 const { parseUiPortState, profileUiPortCandidates } = require('./ui-port.js');
+const { renderStandaloneApp, HOST_DARK_COLORS, HOST_LIGHT_COLORS } = require('./standalone-app.js');
 const {
   CAPABILITIES: AUTOMATION_CAPABILITIES,
   SCHEMA_VERSION: AUTOMATION_SCHEMA_VERSION,
@@ -326,6 +313,7 @@ const {
   taskMatchesEvent,
   createScheduleTicker,
   taskNeedsPanelClosed,
+  taskRunsWithoutHostPage,
   stepsContainCheckin,
   setCheckinAutomationEnabled,
   taskIsPassiveCleanup,
@@ -355,11 +343,7 @@ const {
   scopeTaskToAccount,
 } = require('./automation-account-sync.js');
 
-const { assertAccountRequestUrl, createTaskState, cancellableWait, createRendererGate, probeSessionReceipt, probeCodeBuddySessionReceipt, receiptState } = require('./automation-runtime.js');
-const { normalizeAutomationModelId, selectAutomationModel, verifyAutomationModel, restoreNewTaskModelPreference } = require('./automation-model.js');
-const acquireAutomationRenderer = createRendererGate();
-const acquireAutomationInput = createRendererGate();
-let automationInputActive = false;
+const { assertAccountRequestUrl, createTaskState } = require('./automation-runtime.js');
 
 const { previewPackage, PACKAGE_FORMAT_VERSION } = require('./automation-packages.js');
 const { exportTasks, importTasks, exportDefinitions, importDefinitions, readTransferBody } = require('./automation-transfer.js');
@@ -371,10 +355,10 @@ const automationFailure = require('./automation-failure.js');
 const { buildTranscriptFileIndex } = require('./transcript-file-index.js');
 const readline = require('node:readline');
 
-const { createAutomationNotifier } = require('./toast-options.js');
-const { runCompletionReport, probeAccountCompletion } = require('./completion-report.js');
 const { createPrimaryAccountStore } = require('./primary-account.js');
 const PROFILE = getProfile();
+// 独立应用窗口模式（四产品统一）：不向宿主注入面板 不连接宿主调试端口 相关能力走本地文件与重启宿主兜底
+const STANDALONE_WINDOW = true; // 四产品统一为独立应用窗口 面板由守护进程自己提供
 /** 登录位路径动态解析：WorkBuddy 5.13 在宿主升级时把登录文件迁到 <数据根>/auth/，
  *  所有监听、备份、修复、持有者检测都必须跟随最新位置，而不是进程启动时的常量快照。 */
 function syncActiveAuthFile() {
@@ -954,7 +938,7 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.37：新版账号个性化设置支持确认复制、备份及 CDP 刷新，兼容旧版全局目录。
 // 1.2.38：防止 --probe-client-running 探测进程再次派生探测进程；监控仅由持有单实例锁的 daemon 启动。
 // 1.2.39：限制 macOS pgrep 探针和父进程等待时间，避免系统过载时探针长期堆积。
-// 1.2.40：周期性客户端运行探测改用 tasklist 轻量存在性检查（不经 WMI），CIM 进程查询加 -Filter 服务端过滤，刷新间隔 5s→15s（可用 WORKDADDY_CLIENT_REFRESH_MS 覆盖）；完整 CIM 验证仅保留给 /api/client/relaunch 等用户主动操作。
+// 1.2.40：周期性客户端运行探测改用 tasklist 轻量存在性检查（不经 WMI），CIM 进程查询加 -Filter 服务端过滤，刷新间隔 5s→15s（可用 WORKDADDY_CLIENT_REFRESH_MS 覆盖）；完整 CIM 验证仅保留给用户主动操作。
 // 1.2.41：会话工作目录巡检跳过已失效的卷，同一卷根只提示一次，卷恢复后自动继续修复。
 // 1.2.42：账号设置支持共享身份与记忆，切换时同步最新档案并保留覆盖前备份。
 // 1.2.44：精简来源选择文字，明确共享范围仅限身份与本地记忆。
@@ -985,12 +969,85 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
 // 模型页额度：宿主不下发 freeQuota 时按官方 rate-limit progress 代查。
-const DAEMON_VERSION = '5.2.0.21';
-const DAEMON_BUILD_ID = 'release-5.2.0.21-local.1';
+const DAEMON_VERSION = '5.2.0.22';
+const DAEMON_BUILD_ID = 'release-5.2.0.22-local.1';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
-const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
+// 匿名使用统计：唯一安装标识存放在应用数据目录之外，卸载重装不换号；开关与 /api/telemetry-settings 共用。
+const usageAnalytics = createUsageAnalytics({
+  dataDir: DATA_DIR,
+  profile: PROFILE.id,
+  version: DAEMON_VERSION,
+  mode: STANDALONE_WINDOW ? 'standalone' : 'host',
+  legacyIdFiles: [path.join(sharedDataDir(), 'installation-id')],
+});
+// 首启统计告知：每个版本第一次启动提示一次，确认后把版本号写进数据目录。
+// 存服务端而不是 localStorage，覆盖安装或换窗口后不会重复提示。
+const TELEMETRY_NOTICE_FILE = path.join(DATA_DIR, 'telemetry-notice.json');
+function readTelemetryNoticeVersion() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(TELEMETRY_NOTICE_FILE, 'utf8'));
+    return String((raw && raw.version) || '');
+  } catch (_) {
+    return '';
+  }
+}
+function writeTelemetryNoticeVersion(version) {
+  const value = String(version || '').trim();
+  if (!value) return false;
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
+  const tmp = TELEMETRY_NOTICE_FILE + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ version: value, acknowledgedAt: Date.now() }) + '\n', { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, TELEMETRY_NOTICE_FILE);
+    return true;
+  } catch (_) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    return false;
+  }
+}
+// 成功的功能接口 → 统计功能名（白名单在 usage-analytics.js）。自动轮询与刷新类接口不登记，避免噪音。
+const USAGE_ROUTE_FEATURES = Object.freeze({
+  'POST api/switch': 'account_switch',
+  'POST api/oauth/start': 'account_login',
+  'POST api/accounts/export': 'account_export',
+  'POST api/accounts/import': 'account_import',
+  'POST api/sessions/copy': 'session_copy',
+  'POST api/sessions/delete': 'session_delete',
+  'POST api/sessions/export': 'session_export',
+  'POST api/sessions/import': 'session_import',
+  'POST api/sessions/duplicates/merge': 'session_dedupe',
+  'POST api/sessions/shared-pool': 'session_pool',
+  'POST api/sessions/sync-settings': 'session_sync',
+  'POST api/sessions/auto-copy-all': 'session_sync',
+  'GET api/search': 'session_search',
+  'POST api/automations': 'automation_save',
+  'POST api/automations/run': 'automation_run',
+  'POST api/automations/discovery/import': 'automation_import',
+  'POST api/automations/export': 'automation_export',
+  'POST api/official-automations/run-now': 'automation_run',
+  'POST api/theme-apply': 'theme_apply',
+  'POST api/theme-save': 'theme_apply',
+  'POST api/theme-bg': 'wallpaper_set',
+  'POST api/theme-image': 'wallpaper_set',
+  'POST api/storage/logs/cleanup': 'storage_cleanup',
+  'POST api/storage/backups/cleanup': 'storage_cleanup',
+  'POST api/storage/client-temp/cleanup': 'storage_cleanup',
+  'POST api/update-download': 'update_install',
+  'POST api/update-apply': 'update_install',
+  'POST api/sleep-mode': 'sleep_mode',
+  'POST api/growth/streak/claim': 'growth_claim',
+});
+function noteUsageRouteSuccess(method, route, payload) {
+  try {
+    if (!method || !route) return;
+    if (payload && payload.preview === true) return;
+    const feature = USAGE_ROUTE_FEATURES[String(method).toUpperCase() + ' ' + String(route || '').replace(/^\/+/, '')];
+    if (!feature) return;
+    usageAnalytics.track('feature', feature, 1);
+  } catch (_) {}
+}
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
   // Public source metadata is shared; compatibility and installed tasks stay profile-specific.
@@ -1024,18 +1081,45 @@ const IS_PORTABLE_WIN = IS_WIN && PORTABLE_MARKER_NAMES.some((name) => {
 const UI_PORT_BASE = parseInt(process.env.WBSWITCH_PORT || String(profileUiPortCandidates(PROFILE.id)[0]), 10);
 const ALLOW_UI_PORT_FALLBACK = !process.env.WBSWITCH_PORT;
 let ACTUAL_PORT = UI_PORT_BASE; // 实际监听端口（可能回退到当前 profile 的备用端口）
-const PROFILE_CDP_PORT = {
-  'workbuddy-cn': officialProfileDefaults('workbuddy-cn').cdp.port,
-  'workbuddy-ai': officialProfileDefaults('workbuddy-ai').cdp.port,
-  'codebuddy-cn': 9224,
-  'codebuddy-intl': 9225,
-};
-const CDP_PORT_HINT = process.env.WBSWITCH_CDP_PORT
-  ? parseInt(process.env.WBSWITCH_CDP_PORT, 10)
-  : (Number(PROFILE.cdp && PROFILE.cdp.port) || PROFILE_CDP_PORT[PROFILE.id] || null);
-const CDP_PORT_FILE = path.join(DATA_DIR, 'cdp-port.json');
 const UI_PORT_FILE = path.join(DATA_DIR, 'ui-port.json');
 const API_TOKEN_FILE = path.join(DATA_DIR, '.api-token');
+const DIAGNOSTICS_FILE = path.join(DATA_DIR, 'diagnostics-latest.json');
+// 独立面板访问票据：/panel 内嵌完整 API token，任何本机进程直接打开都能拿到；
+// 用票据把入口限定为启动器带过来的导航。票据落在数据目录（0600），面板刷新与
+// 守护进程重启后仍可用；文件不可写时退回仅 Host 校验，避免把用户锁在面板外。
+const PANEL_TICKET_FILE = path.join(DATA_DIR, '.panel-ticket');
+function loadPanelTicket() {
+  const valid = (value) => /^[a-f0-9]{64}$/i.test(String(value || '').trim());
+  try {
+    const current = fs.readFileSync(PANEL_TICKET_FILE, 'utf8').trim();
+    if (valid(current)) return current;
+  } catch (_) {}
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(PANEL_TICKET_FILE, generated + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    try { fs.chmodSync(PANEL_TICKET_FILE, 0o600); } catch (_) {}
+    return generated;
+  } catch (_) {}
+  try {
+    const current = fs.readFileSync(PANEL_TICKET_FILE, 'utf8').trim();
+    if (valid(current)) return current;
+  } catch (_) {}
+  // 文件存在但内容损坏：覆盖成新票据，避免一次坏文件让面板永久不可用。
+  try {
+    fs.writeFileSync(PANEL_TICKET_FILE, generated + '\n', { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(PANEL_TICKET_FILE, 0o600); } catch (_) {}
+    return generated;
+  } catch (_) {}
+  return '';
+}
+const PANEL_TICKET = loadPanelTicket();
+function panelTicketMatches(value) {
+  if (!PANEL_TICKET) return true;
+  const expected = Buffer.from(PANEL_TICKET, 'utf8');
+  const actual = Buffer.from(String(value || ''), 'utf8');
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
 const BACKGROUND_BLUR_FILE = path.join(DATA_DIR, 'background-blur.json');
 const themeTextShadow = require('./theme-text-shadow.js').createThemeTextShadow(path.join(DATA_DIR, 'theme-text-shadow.json'));
 const MAX_BACKGROUND_BLUR_PX = 32;
@@ -1056,10 +1140,9 @@ const creditHistorySync = createCreditHistorySync({
 const CREDIT_USAGE_REFRESH_MS = 15000;
 const creditUsageSyncInFlight = new Map();
 const WATCH_INTERVAL = 3000; // 文件监听兜底
-const BACKUP_DEBOUNCE = 1500; // CDP 事件触发的备份防抖
-const CDP_RECONNECT_MS = 5000;
+const BACKUP_DEBOUNCE = 1500; // 备份防抖
 
-// API token 是当前 profile 的本地能力凭证：只注入 WorkBuddy renderer，不写日志、不回传状态接口。
+// API token 是当前 profile 的本地能力凭证：只注入本地面板页面，不写日志、不回传状态接口。
 // 用 wx + 重读避免两个 watchdog 进程启动竞态时各自生成一枚 token。
 function loadApiToken() {
   const valid = (value) => /^[a-f0-9]{64}$/i.test(String(value || '').trim());
@@ -1078,15 +1161,14 @@ function loadApiToken() {
       const existing = fs.readFileSync(API_TOKEN_FILE, 'utf8').trim();
       if (valid(existing)) return existing;
     } catch (_) {}
-    // 极端情况下数据目录不可写：只在内存中继续运行，启动器会从注入面板路径恢复；不记录 token。
+    // 极端情况下数据目录不可写：只在内存中继续运行；不记录 token。
     return generated;
   }
 }
 
 const API_TOKEN = loadApiToken();
-const handleRendererApiBinding = createRendererApiBridge({token: API_TOKEN, port: () => ACTUAL_PORT, send: cdpSend});
 
-// 远程 Sentry 与匿名使用统计已整体关闭；该开关只控制本地脱敏诊断详情是否写入日志。
+// 远程 Sentry 已关闭；该开关同时控制匿名使用统计上传与本地脱敏诊断详情是否写入日志。
 let diagnosticsState = { value: null, checkedAt: 0 };
 function diagnosticsEnabled() {
   const now = Date.now();
@@ -1123,34 +1205,6 @@ function shouldPersistBreadcrumb(body, diagnosticsEnabledOverride = diagnosticsE
   return !!diagnosticsEnabledOverride || !includesExceptionDetails;
 }
 
-function validCdpPort(port) {
-  return Number.isInteger(port) && port >= 1024 && port <= 65535;
-}
-
-function readCdpPortFile() {
-  try {
-    const value = JSON.parse(fs.readFileSync(CDP_PORT_FILE, 'utf8')).port;
-    return validCdpPort(value) ? value : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-function writeCdpPortFile(port, logFn = log) {
-  if (!validCdpPort(port)) return false;
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${CDP_PORT_FILE}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify({ port, updatedAt: new Date().toISOString() }) + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, CDP_PORT_FILE);
-    return true;
-  } catch (e) {
-    try { fs.unlinkSync(`${CDP_PORT_FILE}.tmp.${process.pid}`); } catch (_) {}
-    logFn(`[cdp] 保存端口配置失败: ${e.message}`);
-    return false;
-  }
-}
-
 function readUiPortFile() {
   try { return parseUiPortState(fs.readFileSync(UI_PORT_FILE, 'utf8'), PROFILE.id); } catch (_) { return null; }
 }
@@ -1170,16 +1224,6 @@ function writeUiPortFile(port, logFn = log) {
   }
 }
 
-function cdpPortCandidates() {
-  const ports = [];
-  const add = (port) => { if (validCdpPort(port) && !ports.includes(port)) ports.push(port); };
-  add(CDP_PORT_HINT);
-  add(readCdpPortFile());
-  for (let port = 9222; port <= 9232; port++) add(port);
-  add(9333);
-  return ports;
-}
-
 function isLocalPortAvailable(port) {
   return new Promise((resolve) => {
     const server = net.createServer();
@@ -1197,20 +1241,6 @@ function isLocalPortAvailable(port) {
     server.once('error', () => finish(false));
     server.listen({ host: HOST, port }, () => finish(true));
   });
-}
-
-async function findAvailableCdpPort() {
-  for (const port of cdpPortCandidates()) {
-    if (await isLocalPortAvailable(port)) return port;
-  }
-  throw new Error('9222-9232 9333 均被占用 无法分配 CDP 端口');
-}
-
-async function selectCdpPort(logFn = log) {
-  const port = await findAvailableCdpPort();
-  writeCdpPortFile(port, logFn);
-  logFn(`[cdp] 为 ${PROFILE.name} 选择端口 ${port}`);
-  return port;
 }
 
 /* ================= 自动更新（GitHub Releases 检查 + 下载 + 辅助脚本替换） =================
@@ -3851,11 +3881,16 @@ async function validateUpdateArtifact(file, expectSha = null) {
 }
 
 // ---------------------------------------------------------------------------
-// 无感登录（OAuth state 轮询采集，流程与 workbuddy-switch 一致）：
-//   1. POST /v2/plugin/auth/state?platform=<客户端标识> 申请 state + 授权链接
-//   2. 用户在系统浏览器完成扫码授权（WorkBuddy 全程不退出）
-//   3. 轮询 GET /v2/plugin/auth/token?state=... 拿 accessToken
-//   4. GET /v2/plugin/login/account?state=... 拉账号信息，拼成官方认证文件结构入库
+// 无感登录：
+//   WorkBuddy 宿主走「宿主自登」：由宿主自己的登录流程发起授权（创建授权 state 时带
+//   设备指纹，授权链接附带版本与设备参数，登录完成后宿主立即换发并落盘），这里只负责
+//   唤起、等待登录位更新，再把新账号同步进备份。由 WorkDaddy 代为换票的会话缺少这层
+//   设备绑定，载入宿主约半分钟后就被服务端拒绝并连带整条刷新链作废（issue #141）。
+//   CodeDaddy 仍走 OAuth state 轮询采集（流程与 workbuddy-switch 一致）：
+//     1. POST /v2/plugin/auth/state?platform=<客户端标识> 申请 state + 授权链接
+//     2. 用户在系统浏览器完成扫码授权（WorkBuddy 全程不退出）
+//     3. 轮询 GET /v2/plugin/auth/token?state=... 拿 accessToken
+//     4. GET /v2/plugin/login/account?state=... 拉账号信息，拼成官方认证文件结构入库
 // ---------------------------------------------------------------------------
 
 // 各客户端 API host 与 auth.domain 一致：国内版 www.workbuddy.cn / codebuddy.cn，
@@ -4052,6 +4087,8 @@ async function oauthPollOnce(loginId) {
   const info = oauthStates.get(loginId);
   if (!info) return { done: true, error: '登录请求不存在或已过期' };
   if (info.done) return { done: true, result: info.result, error: info.error };
+  // WorkBuddy 宿主自登：授权由客户端自己完成 这里只看宿主登录位是否换成新会话。
+  if (info.mode === 'host') return oauthPollHostDriven(loginId, info);
   if (Date.now() > info.expiresAt) {
     info.done = true;
     info.error = '登录超时 请重新发起';
@@ -4096,6 +4133,193 @@ async function oauthPollOnce(loginId) {
   } finally {
     info.polling = false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 宿主自登（WorkBuddy 宿主）：
+//   宿主页面上的 wb.invoke 是原生 IPC 直通，auth:login 与登录页上的登录按钮走同一条
+//   通道，默认不吊销被替换的旧会话。宿主内置的「切换账号」会吊销旧会话，这里不使用。
+//   invoke 会一直等到授权结束才返回，CDP 单条命令等不了那么久，所以只负责发起，结果由
+//   页面上的全局状态回传；完成与否以宿主登录位是否换成新会话为准。
+//   页面通道不可用时（客户端 5.14 起正式包不再开放调试端口）改走客户端登录页：与假退出
+//   同一条流程让客户端重启到登录页，用户在客户端里扫码，登录位换成新会话后同样由轮询采集。
+//   两种方式都由客户端自己发起登录，签发的会话带设备绑定；WorkDaddy 不代为换票，也不吊销
+//   被替换的旧会话。登录页方式下原账号已备份，取消或超时会切回原账号。
+// ---------------------------------------------------------------------------
+const HOST_LOGIN_STATE_KEY = '__wbsHostLogin';
+// 宿主自己的授权等待上限是 5 分钟，这里多留半分钟收尾。
+const HOST_LOGIN_TIMEOUT_SECONDS = 330;
+// 登录位换成新会话后，最多再等这么久让宿主完成自己的收尾（通常是一次立即换发）。
+const HOST_LOGIN_SETTLE_MAX_MS = 5000;
+
+/** 宿主登录位会话指纹：账号 + 两个 token + 会话标识。登录位换成别的会话时指纹必变。 */
+function hostSessionKey(session) {
+  const auth = session && session.auth && typeof session.auth === 'object' ? session.auth : null;
+  const accessToken = auth ? String(auth.accessToken || auth.access_token || '') : '';
+  if (!accessToken) return '';
+  return crypto.createHash('sha1').update([
+    accountIdentity((session && session.account) || {}),
+    accessToken,
+    String(auth.refreshToken || auth.refresh_token || ''),
+    String(auth.sessionState || ''),
+  ].join('\n')).digest('base64');
+}
+
+/** 页面通道不可用时让客户端进入登录页。复用假退出的同一条流程：当前登录态先备份，客户端
+ *  重启后停在登录页；全程不发起换票，也不调用吊销接口。 */
+async function enterHostLoginPage() {
+  let response;
+  let body = null;
+  try {
+    // 退出并重启客户端通常十几秒内完成，超时说明客户端没有正常退出。
+    response = await fetch(`http://${HOST}:${ACTUAL_PORT}/api/logout`, {
+      method: 'POST',
+      headers: { 'X-WorkDaddy-Token': API_TOKEN },
+      signal: AbortSignal.timeout(90000),
+    });
+    try { body = await response.json(); } catch (_) {}
+  } catch (_) {
+    throw new Error('客户端未能进入登录页 请稍后重试');
+  }
+  if (!response.ok || !body || body.ok !== true) {
+    throw new Error((body && body.error) || '客户端未能进入登录页 请稍后重试');
+  }
+}
+
+/** 登录页方式没有等到新登录就结束时切回原账号，客户端随之离开登录页。 */
+async function endHostLoginPageLogin(loginId, info, reason) {
+  info.done = true;
+  let message = reason;
+  if (info.loginPage && !info.restored) {
+    info.restored = true;
+    // 结束前用户其实已经登录成功：按登录完成处理，不能拿旧备份覆盖刚登录的新会话。
+    const live = readSessionFile(info.liveFile);
+    const liveKey = hostSessionKey(live);
+    if (liveKey && liveKey !== info.beforeKey) {
+      info.done = false;
+      return finishHostDrivenLogin(loginId, info, live);
+    }
+    if (info.fromUid) {
+      let releaseSwitch = null;
+      let anotherSwitchRunning = false;
+      try {
+        // 与切号接口互斥：用户可能关掉登录弹窗后马上点了别的账号，这里若直接写回原账号会把
+        // 刚切好的账号又覆盖掉。已有切号在进行时交给那次切号决定最终账号，不再切回。
+        if (typeof assertAccountSwitchIdle === 'function') {
+          try {
+            releaseSwitch = await assertAccountSwitchIdle();
+          } catch (lockError) {
+            if (/账号正在切换/.test(String((lockError && lockError.message) || lockError))) {
+              anotherSwitchRunning = true;
+              throw lockError;
+            }
+            // 会话同步占着锁时仍要切回原账号，否则客户端会一直停在登录页
+          }
+        }
+        // 拿到锁后再确认一次：等待期间用户可能已经在本机登录成功或切到了其它账号。
+        const latest = readSessionFile(info.liveFile);
+        const latestKey = hostSessionKey(latest);
+        if (latestKey && latestKey !== info.beforeKey) {
+          info.done = false;
+          return finishHostDrivenLogin(loginId, info, latest);
+        }
+        await switchAccountForProfile(info.fromUid);
+        log(`[oauth] 登录页登录未完成 已切回原账号 (${info.fromUid})`);
+        message = `${reason} 已切回原账号`;
+      } catch (error) {
+        const detail = String((error && error.message) || error);
+        if (anotherSwitchRunning) {
+          log(`[oauth] 登录页登录未完成 已有切号在进行 不再切回原账号: ${detail}`);
+        } else {
+          log(`[oauth] 登录页登录未完成 切回原账号失败: ${detail}`);
+          message = `${reason} 原账号可在账号列表手动切回`;
+        }
+      } finally {
+        if (releaseSwitch) { try { releaseSwitch(); } catch (_) {} }
+      }
+    }
+  }
+  info.error = message;
+  scheduleOAuthStateCleanup(loginId);
+  return { done: true, error: message };
+}
+
+/** 让客户端进入登录页由用户自己扫码登录。返回发起前的现场，供轮询判断登录位是否换成了新会话。 */
+async function startHostDrivenLogin() {
+  const liveFile = liveSessionPath(PROFILE);
+  const before = readSessionFile(liveFile);
+  const beforeKey = hostSessionKey(before);
+  // 新账号登录后宿主登录位会被替换，原账号的登录态只留在备份里：发起前先同步一次。
+  if (beforeKey) {
+    try { backupCurrent(DATA_DIR, log); }
+    catch (error) { log(`[oauth] 发起前备份当前登录态失败: ${error.message}`); }
+  }
+  const context = {
+    fromUid: String(((before && before.account) || {}).uid || ''),
+    liveFile,
+    beforeKey,
+  };
+  await enterHostLoginPage();
+  log('[oauth] 客户端已重启到登录页 等待用户在客户端登录');
+  return Object.assign(context, { loginPage: true });
+}
+
+function finishHostDrivenLogin(loginId, info, live) {
+  const account = (live && live.account) || {};
+  const uid = accountIdentity(account);
+  try { if (typeof syncActiveAuthFile === 'function') syncActiveAuthFile(); } catch (_) {}
+  try { if (typeof invalidateCurrentAccountCache === 'function') invalidateCurrentAccountCache(); } catch (_) {}
+  try { backupCurrent(DATA_DIR, log); }
+  catch (error) { log(`[oauth] 客户端登录态同步到备份失败: ${error.message}`); }
+  // 新登录态替换了旧链留下的记录：内存缓存与「已失效」结论都只对旧签名有效。
+  try {
+    if (typeof backupAuthRuntimeCache !== 'undefined' && backupAuthRuntimeCache && backupAuthRuntimeCache.delete) {
+      backupAuthRuntimeCache.delete(uid);
+    }
+  } catch (_) {}
+  try { clearTokenRejected(uid); } catch (_) {}
+  // 宿主直接换号不走切号接口：按切号接口的收尾补上会话归属迁移，并沿用同一个切号水位，
+  // 登录位监听据此不再重复迁移。
+  if (uid && uid !== info.fromUid) {
+    noteAccountSwitchWatermark(Date.now());
+    try { ownershipMigration.enqueue(uid); }
+    catch (error) { log(`[oauth] 会话归属迁移入队失败: ${error.message}`); }
+    if (info.fromUid) syncSessionPins(info.fromUid, uid).catch(() => {});
+  }
+  info.done = true;
+  info.result = { uid, nickname: wdCompatText(account.nickname) || '', email: '' };
+  scheduleOAuthStateCleanup(loginId);
+  log(`[oauth] 无感登录完成 客户端已登录账号 ${info.result.nickname || uid} (${uid})`);
+  return { done: true, result: info.result };
+}
+
+async function oauthPollHostDriven(loginId, info) {
+  const now = Date.now();
+  if (now > info.expiresAt) {
+    return endHostLoginPageLogin(loginId, info, '登录超时 请重新发起');
+  }
+  // 登录位没被改写时沿用上次的指纹，不必每次轮询都解密登录文件。
+  let liveSignature = '';
+  try {
+    const stat = fs.statSync(info.liveFile);
+    liveSignature = `${stat.mtimeMs}:${stat.size}`;
+  } catch (_) {}
+  let live = null;
+  let liveKey = info.liveKey || '';
+  if (liveSignature !== info.liveSignature) {
+    live = readSessionFile(info.liveFile);
+    liveKey = hostSessionKey(live);
+    info.liveSignature = liveSignature;
+    info.liveKey = liveKey;
+  }
+  const loggedIn = !!liveKey && liveKey !== info.beforeKey;
+  if (!loggedIn) return { done: false };
+  // 登录位已是新会话：等宿主自己的登录流程收尾，再同步进备份。
+  if (!info.settleSince) info.settleSince = now;
+  if (!live) live = readSessionFile(info.liveFile);
+  const refreshedByHost = Number((live && live.auth && live.auth.lastRefreshTime) || 0) >= info.startedAt;
+  if (!refreshedByHost && now - info.settleSince < HOST_LOGIN_SETTLE_MAX_MS) return { done: false };
+  return finishHostDrivenLogin(loginId, info, live);
 }
 
 // 从 dmg 中解出 WorkDaddy.app 到 UPDATE_DIR（挂载→拷贝→卸载），返回 app 目录
@@ -4592,6 +4816,15 @@ if (pendingSessionRootNotice) {
 // 放在日志初始化之后，恢复成功/哈希失效的提示才能正常写进 daemon.log。
 try { restoreDownloadedUpdateState(); } catch (_) {}
 
+const DAEMON_LOCK_FILE = path.join(DATA_DIR, '.daemon.lock');
+// Windows 上旧版可能以不同权限创建锁文件，导致当前用户无法覆盖；临时锁按数据目录哈希隔离。
+const DAEMON_LOCK_FALLBACK_FILE = path.join(
+  os.tmpdir(),
+  'WorkDaddy-daemon-' + crypto.createHash('sha256').update(path.resolve(DATA_DIR)).digest('hex').slice(0, 16) + '.lock'
+);
+let daemonLockFd = null;
+let daemonLockPath = DAEMON_LOCK_FILE;
+
 function isLockPermissionError(error) {
   return !!error && ['EACCES', 'EPERM', 'EROFS'].includes(error.code);
 }
@@ -4708,48 +4941,10 @@ function releaseDaemonLock() {
   } catch (_) {}
 }
 
-// 客户端关闭后 daemon/watchdog 必须立刻收尾：以前默认再等 2 分钟，任务管理器里
-// 始终留着 node.exe。现在 CDP 一断就做一次真实进程探测，确认进程确实消失后再等
-// 一次探测间隔就退出（默认 5 秒）。页面重载、官方更新器重启造成的短暂断线会被
-// 进程探测挡掉，不会误停。可设 WORKDADDY_CLIENT_EXIT_STOP_MS 调整，0 表示关闭。
-const CLIENT_EXIT_STOP_MS = (() => {
-  const raw = Number(process.env.WORKDADDY_CLIENT_EXIT_STOP_MS);
-  if (Number.isFinite(raw) && raw >= 0) return raw;
-  return 5000;
-})();
-// CDP 正常时只做内存判断，2 秒一次足够在客户端关闭后马上转入探测。
-const CLIENT_EXIT_CONNECTED_POLL_MS = 2000;
-// 已确认进程消失后每秒复查一次，宽限期一到立即退出。
-const CLIENT_EXIT_DISCONNECTED_POLL_MS = 1000;
-// 客户端还没出现、或正在跑批量任务时，探测不必每秒一次。
-const CLIENT_EXIT_IDLE_POLL_MS = 5000;
 let daemonStopRequested = false;
 // 主动重启客户端（一键恢复、退出登录、共享池恢复）期间必须豁免自动收尾，
 // 否则 daemon 会在客户端重启的几秒空档里把自己结束掉。
 let clientExitSuppressedUntil = 0;
-
-function daemonHasActiveWork(options) {
-  const clientGone = !!(options && options.clientGone);
-  try {
-    // 更新与账号切换必须做完：中断会留下半包/半写的登录文件。
-    if (updateState && ['downloading', 'verifying', 'installing'].includes(updateState.status)) return true;
-    if (accountSwitchInProgress) return true;
-    // 复制会话会直接写数据库，退出可能留下半条记录。
-    if (autoCopyWorkerRunning) return true;
-    if (autoCopyQueue && autoCopyQueue.length) return true;
-    if (sessionCopyLocks && sessionCopyLocks.size) return true;
-    // 客户端已经关闭时，界面自动化和批量任务已经失去操作对象，不再拖住退出；
-    // 它们只通过 CDP 操作宿主，宿主没了继续等也不会成功。
-    if (clientGone) return false;
-    if (batchState && batchState.running) return true;
-    if (typeof automationRuns !== 'undefined' && automationRuns) {
-      for (const run of automationRuns.values()) {
-        if (run && run.status === 'running') return true;
-      }
-    }
-  } catch (_) {}
-  return false;
-}
 
 // 退出前写意图文件：watchdog 据此区分「按请求停止」与「崩溃」，前者不再拉起。
 function requestDaemonStop(reason, detail) {
@@ -4762,74 +4957,6 @@ function requestDaemonStop(reason, detail) {
   try { for (const file of new Set([AUTH_FILE, INITIAL_AUTH_FILE])) if (file) fs.unwatchFile(file); } catch (_) {}
   // 留一点时间让日志落盘和 HTTP 响应写出，再退出。
   setTimeout(() => process.exit(0), 120);
-}
-
-let clientExitWatchStarted = false;
-let clientExitTimer = null;
-let kickClientExitWatch = null;
-function watchClientExitForShutdown() {
-  if (!(CLIENT_EXIT_STOP_MS > 0)) return;
-  if (clientExitWatchStarted) return;
-  clientExitWatchStarted = true;
-  let state = { sawClient: false, absentSince: 0 };
-  let probing = false;
-  // 只有真正连上过客户端之后，CDP 断开时的同名进程探测才可能是「客户端关闭后的残留」；
-  // 启动阶段 CDP 还没起来时不做任何清理，避免误判正在启动的客户端。
-
-  const schedule = (delay) => {
-    if (daemonStopRequested) return;
-    clientExitTimer = setTimeout(run, Math.max(0, delay));
-    if (clientExitTimer.unref) clientExitTimer.unref();
-  };
-
-  const settle = (alive, cdpAlive) => {
-    const now = Date.now();
-    const held = alive || daemonHasActiveWork({ clientGone: true }) || now < clientExitSuppressedUntil;
-    state = daemonExitIntent.nextClientAbsence(state, { clientAlive: held }, now);
-    if (daemonExitIntent.shouldStopForClientExit(state, now, CLIENT_EXIT_STOP_MS)) {
-      requestDaemonStop('client-exit', { absentMs: now - state.absentSince });
-      return;
-    }
-    if (state.sawClient && !held) {
-      // 正在倒计时：高频复查，客户端重新出现就立刻清零。
-      schedule(CLIENT_EXIT_DISCONNECTED_POLL_MS);
-    } else if (cdpAlive) {
-      schedule(CLIENT_EXIT_CONNECTED_POLL_MS);
-    } else {
-      // 从未见过客户端，或任务还没结束：低频探测，避免空转 tasklist。
-      schedule(CLIENT_EXIT_IDLE_POLL_MS);
-    }
-  };
-
-  const run = () => {
-    if (daemonStopRequested || probing) return;
-    // CDP 连着或调试端口仍可达：客户端一定还在，只做内存判断。
-    if (cdp.connected || cdp.endpointReachable) {
-      settle(true, true);
-      return;
-    }
-    // 断线不等于退出：页面重载、官方更新器重启都会短暂断开。必须用一次真实
-    // 进程探测确认，不能读 clientRunningState（客户端在跑时缓存最长 60 秒）。
-    probing = true;
-    probeClientRunningNow().then((value) => {
-      probing = false;
-      if (daemonStopRequested) return;
-      // null = 探测失败/未知：按还活着处理，宁可多等一轮也不能误杀。
-      const needsRelaunch = !!(clientDebugState && clientDebugState.needsDebugRelaunch);
-      settle(value !== false || needsRelaunch, false);
-    }).catch(() => {
-      probing = false;
-      if (daemonStopRequested) return;
-      settle(true, false);
-    });
-  };
-
-  kickClientExitWatch = () => {
-    if (daemonStopRequested || probing) return;
-    if (clientExitTimer) clearTimeout(clientExitTimer);
-    schedule(0);
-  };
-  run();
 }
 
 /* ================= 自动备份（双层触发：CDP 事件 + 文件监听兜底） ================= */
@@ -5197,8 +5324,8 @@ async function writeOfflineCodeBuddySwitch(uid) {
 }
 
 function codeBuddyClientConnected() {
-  if (cdp.connected) return true;
-  try { return activeIdePages().length > 0; } catch (_) { return false; }
+  // 独立应用不连接宿主调试端口与 IDE 窗口：宿主是否在线无法由本进程直接确认。
+  return false;
 }
 
 function isCodeBuddyOfflineSwitchError(error) {
@@ -5214,63 +5341,9 @@ function isCodeBuddyOfflineSwitchError(error) {
    切号事务保护：CodeDaddy 桌面端与官方 CLI 共用同一套账号体系，两者都能发起切换。
    切换前先停掉当前账号仍在生成的对话，再把两边的登录文件成对切到目标账号；任一步失败按
    宿主实际登录态回滚/对齐 CLI，杜绝账号不同步导致的两边各拿一条链刷新、触发复用吊销。 */
-const CODEBUDDY_STOP_INTERVAL_MS = 250;
-const CODEBUDDY_STOP_MAX_ATTEMPTS = 24;
 // 桌面端成对切号事务进行中：pending 标记只做崩溃兜底，不允许 syncCodeBuddyAuth 把事务中的
 // 宿主读取当成离线排队去重写登录文件，否则会掩盖宿主写入失败并留下错位状态。
 let codeBuddyPairedSwitchInProgress = false;
-
-/** 在 CodeDaddy Agents 页面里找可见的停止生成按钮并点击，返回点击前仍在生成的按钮数。 */
-function codeBuddyStopGenerationExpression() {
-  return `(function () {
-  var doc = document;
-  var root = doc.querySelector('#codebuddy-agents-container') || doc;
-  var scopes = Array.prototype.slice.call(root.querySelectorAll('.agents-split-pane[data-conversation-id]'));
-  if (!scopes.length) scopes = [root];
-  function visible(el) {
-    if (!el || !el.getBoundingClientRect) return false;
-    if (el.closest && el.closest('.wbs-root')) return false;
-    var rect = el.getBoundingClientRect();
-    if (!(rect.width > 0 && rect.height > 0)) return false;
-    if (el.disabled === true || el.getAttribute('aria-disabled') === 'true') return false;
-    if (el.closest && el.closest('[hidden],[aria-hidden="true"]')) return false;
-    var style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none')) return false;
-    return true;
-  }
-  function stopButtons(scope) {
-    var selectors = [
-      '[aria-label*="点击停止"]',
-      '[aria-label*="停止生成"]',
-      'button.cr-send-button--stop',
-      'button[aria-label*="停止"]',
-      '[role="button"][aria-label*="停止"]',
-      'button[aria-label*="Stop generating"]',
-      'button[aria-label="Stop"]',
-      'button[title*="停止生成"]',
-      '[class*="stopGenerate"]',
-      '[class*="StopGenerate"]'
-    ];
-    var list = [];
-    selectors.forEach(function (selector) {
-      Array.prototype.slice.call(scope.querySelectorAll(selector)).forEach(function (el) {
-        if (list.indexOf(el) === -1) list.push(el);
-      });
-    });
-    return list.filter(visible);
-  }
-  var clicked = 0;
-  var busy = 0;
-  scopes.forEach(function (scope) {
-    var buttons = stopButtons(scope);
-    busy += buttons.length;
-    buttons.forEach(function (button) {
-      try { button.click(); clicked += 1; } catch (_) {}
-    });
-  });
-  return { busy: busy, clicked: clicked };
-})()`;
-}
 
 function snapshotFileContent(file) {
   if (!file) return null;
@@ -5300,50 +5373,9 @@ function restoreFileContent(snapshot) {
   }
 }
 
-/** 切号前停止当前账号所有正在生成的 CodeDaddy 对话并等待停止按钮消失；
- *  停不下来（超时）直接抛 ACCOUNT_CONVERSATION_RUNNING，不允许在旧账号对话未结束时切走登录态。 */
-async function stopActiveCodeBuddyConversations(reason = 'account-switch', options = {}) {
-  if (!PROFILE || PROFILE.kind !== 'codebuddy') return { stopped: true, pages: 0, clicked: 0 };
-  let pages = [];
-  try { pages = typeof activeIdePages === 'function' ? activeIdePages() : []; } catch (_) { pages = []; }
-  if (!pages || !pages.length) return { stopped: true, pages: 0, clicked: 0 };
-  const expression = codeBuddyStopGenerationExpression();
-  const evaluatePages = async () => {
-    let busy = 0;
-    let clicked = 0;
-    for (const entry of pages) {
-      try {
-        const res = await ideSend(entry, 'Runtime.evaluate', { expression, returnByValue: true });
-        const value = res && res.result && res.result.value;
-        if (value && typeof value === 'object') {
-          busy += Number(value.busy) || 0;
-          clicked += Number(value.clicked) || 0;
-        }
-      } catch (_) {}
-    }
-    return { busy, clicked };
-  };
-  const intervalMs = Number(options.intervalMs) > 0 ? Number(options.intervalMs) : CODEBUDDY_STOP_INTERVAL_MS;
-  const maxAttempts = Number(options.maxAttempts) > 0 ? Number(options.maxAttempts) : CODEBUDDY_STOP_MAX_ATTEMPTS;
-  let totalClicked = 0;
-  let sawBusy = false;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const state = await evaluatePages();
-    totalClicked += state.clicked;
-    if (state.busy > 0) sawBusy = true;
-    if (state.busy === 0) {
-      if (sawBusy) {
-        try { log(`[switch] ${reason} 切换前已停止当前账号进行中的对话 clicked=${totalClicked}`); } catch (_) {}
-      }
-      return { stopped: true, pages: pages.length, clicked: totalClicked };
-    }
-    if (attempt + 1 < maxAttempts) {
-      if (typeof waitMs === 'function') await waitMs(intervalMs);
-    }
-  }
-  const error = new Error('当前账号还有对话正在生成 请先停止后再切换');
-  error.code = 'ACCOUNT_CONVERSATION_RUNNING';
-  throw error;
+/** 独立应用没有可注入的 IDE 窗口：切号前无需停止宿主对话，直接放行。 */
+async function stopActiveCodeBuddyConversations() {
+  return { stopped: true, pages: 0, clicked: 0 };
 }
 
 /** 宿主切号失败或复核失败后，把 CLI 登录文件对齐到宿主实际状态（绝不改写宿主，避免覆盖
@@ -5499,85 +5531,30 @@ function syncCodeBuddyAuth() {
   return work;
 }
 
-// renderer 里的账号由官方 SDK 提供，切号后可能滞后于登录文件，必须轮询确认。
-// 返回的是账号身份（企业号为 wdent_*），与 /api/switch 传入的 uid、备份文件名
-// 以及会话归属迁移的目标保持一致；直接返回 profile.uid 会让企业号永远确认不了。
-async function readRendererAccountUid() {
-  const result = await cdpSend('Runtime.evaluate', {
-    expression: `(async function () {
-      try {
-        var account = globalThis.wb && globalThis.wb.account;
-        var profile = account && typeof account.profile === 'function' ? await account.profile() : null;
-        if (!profile || typeof profile !== 'object') return null;
-        return { uid: String(profile.uid || ''), type: profile.type, enterpriseId: profile.enterpriseId };
-      } catch (_) { return null; }
-    })()`,
-    awaitPromise: true, returnByValue: true,
-  });
-  const profile = result && result.result ? result.result.value : null;
-  if (!profile || typeof profile !== 'object') return '';
-  return accountIdentity(profile);
-}
-
-// 切号后复核渲染进程账号：单次短复核会漏掉慢启动的窗口，按 5/15/30/60 秒轮询，
-// 账号仍不匹配就补刷一次页面；全部轮次结束仍未确认时把 switchUnverified 置位，
-// 由 /api/status 暴露给面板，而不是静默当作「切换成功、界面已生效」。
+// 独立应用没有渲染进程账号可轮询：登录文件写入后 currentAccount() 即权威结果。
 async function verifySwitchAccountInRenderer(acct) {
   const expectedUid = String((acct && acct.uid) || '');
   if (!expectedUid) return;
-  // CodeDaddy 的渲染进程没有 WorkBuddy 的 window.wb.account SDK，账号真源是切号时
-  // 写入的原生登录文件。先回读文件确认；继续按 SDK 轮询只会每轮都读到空 uid，
-  // 导致每次切号都误报 switchUnverified。
-  if (PROFILE.kind === 'codebuddy') {
-    invalidateCurrentAccountCache();
-    const current = currentAccount();
-    if (current && accountIdentity(current) === expectedUid) {
-      if (switchUnverified && switchUnverified.uid === expectedUid) switchUnverified = null;
-      log('[switch] CodeDaddy 登录文件已确认目标账号');
-      return;
-    }
-    log('[switch] CodeDaddy 登录文件未确认目标账号 继续复核渲染进程');
-  }
-  let mismatchReloaded = false;
-  for (const delay of SWITCH_ACCOUNT_RECHECK_DELAYS_MS) {
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    let rendererUid = '';
-    try { rendererUid = String(await readRendererAccountUid() || ''); } catch (_) { rendererUid = ''; }
-    if (rendererUid && rendererUid !== expectedUid && !mismatchReloaded) {
-      mismatchReloaded = true;
-      log(`[switch] 刷新后面板账号仍为 ${rendererUid} 补刷一次`);
-      try { await reloadWorkBuddyPage({ waitForInjection: false, account: acct }); } catch (_) {}
-    }
-    if (rendererUid !== expectedUid) continue;
-    if (switchUnverified && switchUnverified.uid === expectedUid) switchUnverified = null;
-    log('[switch] 面板账号已确认切换到目标账号');
+  invalidateCurrentAccountCache();
+  const current = currentAccount();
+  if (current && accountIdentity(current) === expectedUid) {
+    log('[switch] CodeDaddy 登录文件已确认目标账号');
     return;
   }
-  // 复核窗口最长约 110 秒，期间可能已经发生新的切号：只有目标账号仍是当前账号时才标记，
-  // 避免旧轮次把新一轮的切换结论覆盖成「未核实」。
-  let currentUid = '';
-  try {
-    invalidateCurrentAccountCache();
-    currentUid = String((currentAccount() || {}).uid || '');
-  } catch (_) { currentUid = ''; }
-  if (currentUid && currentUid !== expectedUid) {
-    log('[switch] 复核目标已被新的切号取代 跳过未核实标记');
-    return;
-  }
-  switchUnverified = { uid: expectedUid, at: Date.now() };
-  log('[switch] 渲染进程账号复核未通过 已标记 switchUnverified');
+  log('[switch] CodeDaddy 登录文件未确认目标账号');
 }
 
 // 切号后的共享池归属迁移：先确认 renderer 账号，5 秒未确认转内存重试队列。
 // 状态同时落盘，daemon 重启后仍能继续未完成的迁移。
 const OWNERSHIP_MIGRATION_FILE = path.join(DATA_DIR, 'ownership-migration.json');
 const ownershipMigration = createOwnershipMigration({
-  confirm: (uid) => pollRendererAccount({
-    expectedUid: uid,
-    read: readRendererAccountUid,
-    isConnected: () => !!cdp.connected,
-    sleep,
-  }),
+  confirm: async (uid) => {
+    // 独立应用没有渲染进程账号可轮询：登录位写入后 currentAccount() 就是权威结果。
+    invalidateCurrentAccountCache();
+    const current = currentAccount();
+    if (!current) return 'unavailable';
+    return accountIdentity(current) === String(uid) ? 'confirmed' : 'timeout';
+  },
   migrate: async (uid, sessionId) => {
     if (!sharedSessionPoolEnabled()) return null;
     // 带 sessionId 的待迁移项来自落盘 pending（多账号/单会话并存）。会话已经
@@ -6196,390 +6173,16 @@ refreshAuthWatchers();
 
 /* ================= CDP 客户端（Node 22 内置 WebSocket，零依赖） ================= */
 
-const cdp = {
-  ws: null,
-  connected: false,
-  port: null,
-  endpointReachable: false,
-  targetUrl: null,
-  targetTitle: null,
-  targetDescription: null,
-  error: null,
-  id: 0,
-  pending: new Map(),
-  manualClose: false,
-};
-
-const DIAGNOSTICS_FILE = path.join(DATA_DIR, 'diagnostics-latest.json');
-const DAEMON_LOCK_FILE = path.join(DATA_DIR, '.daemon.lock');
-// Windows 上旧版可能以不同权限创建锁文件，导致当前用户无法覆盖；临时锁按数据目录哈希隔离。
-const DAEMON_LOCK_FALLBACK_FILE = path.join(
-  os.tmpdir(),
-  'WorkDaddy-daemon-' + crypto.createHash('sha256').update(path.resolve(DATA_DIR)).digest('hex').slice(0, 16) + '.lock'
-);
-let daemonLockFd = null;
-let daemonLockPath = DAEMON_LOCK_FILE;
-// 注入节流：仅避免 connect 与 loadEventFired 在同一瞬间（<1.5s）重复注入导致闪烁；
-// 但每次页面刷新（含 Command+R）都应重新注入最新代码，因此不用“一次加载只注入一次”的布尔去重，
-// 否则 Electron 重载未触发 loadEventFired 时会遗留旧版本组件。
-let lastInjectTs = 0;
-let injectRetryTimer = null; // 被节流跳过的自动注入的兜底补种定时器
-let manualInjectPromise = null; // launcher 超时重试时复用同一轮注入，避免并发清理/重挂载 renderer
-let pendingReloadInjection = null; // 仅对 WorkDaddy 主动触发的页面重载做一次主 frame 早期注入
+// 四产品统一为独立应用：面板页面由守护进程自己提供，不再连接宿主调试端口，也不再向宿主页面注入脚本。
+// 这里只保留断开状态的占位对象，供尚未迁移的宿主调试调用方安全失败。
+const cdp = { ws: null, connected: false, port: null, endpointReachable: false, targetUrl: null, targetTitle: null, error: '独立应用模式不连接宿主调试端口', id: 0, pending: new Map() };
+const cdpPageSessionId = '';
 let mainFrameNavigationSerial = 0;
-let suppressPageLoadInjectionForNavigation = 0;
-let cdpPageSessionId = '';
 const automationEventKeys = new Set();
 let pendingAutomationAccountSwitch = null;
-// 切号后渲染进程账号复核状态：{ uid, at } 或 null。刷新是异步导航，界面可能短暂
-// 仍是旧账号；复核失败时通过 /api/status.switchUnverified 暴露，确认后清除。
-let switchUnverified = null;
-// 单次短复核会漏掉慢启动的窗口；多轮轮询仍失败才算「未核实」。
-const SWITCH_ACCOUNT_RECHECK_DELAYS_MS = [5000, 15000, 30000, 60000];
-// 自动主题恢复可能与用户刚关闭/开启接管开关并发。递增此序号使旧的
-// Runtime.evaluate 在真正写入页面前失效，避免 WorkDaddy/WorkBuddy 两套主题来回闪烁。
-let themeApplyGeneration = 0;
-
-function settlePendingReloadInjection(pending, mounted) {
-  if (!pending || pendingReloadInjection !== pending || pending.settled) return;
-  pending.settled = true;
-  if (pending.timer) clearTimeout(pending.timer);
-  pendingReloadInjection = null;
-  // 早期注入已挂载时，紧随其后的 loadEventFired 只做备份/主题恢复，不能再次销毁组件。
-  if (mounted && !pending.loadFired) {
-    suppressPageLoadInjectionForNavigation = pending.navigationSerial || mainFrameNavigationSerial;
-  }
-  pending.resolve(!!mounted);
-}
-
-function armPendingReloadInjection(frameId) {
-  if (pendingReloadInjection) settlePendingReloadInjection(pendingReloadInjection, false);
-  let resolveReady;
-  const ready = new Promise((resolve) => { resolveReady = resolve; });
-  const pending = {
-    frameId: frameId || null,
-    expiresAt: Date.now() + 5000,
-    injecting: false,
-    loadFired: false,
-    navigationSerial: mainFrameNavigationSerial,
-    attempts: 0,
-    settled: false,
-    resolve: resolveReady,
-    ready,
-    timer: null,
-  };
-  pending.timer = setTimeout(() => settlePendingReloadInjection(pending, false), 5000);
-  if (pending.timer.unref) pending.timer.unref();
-  pendingReloadInjection = pending;
-  return pending;
-}
-
-function runPendingReloadInjection(reason, executionContextId) {
-  const pending = pendingReloadInjection;
-  if (!pending || pending.injecting || pending.settled) return;
-  pending.injecting = true;
-  pending.attempts++;
-  injectWidget(reason, executionContextId)
-    .then((info) => {
-      if (pendingReloadInjection !== pending || pending.settled) return;
-      pending.injecting = false;
-      if (info && info.mounted) {
-        restoreSavedTheme().catch((e) => log('[theme] 早期恢复失败: ' + e.message));
-        settlePendingReloadInjection(pending, true);
-        return;
-      }
-      if (pending.loadFired && pending.attempts < 3) {
-        setTimeout(() => runPendingReloadInjection('reload-page-load-retry'), 150);
-      }
-    })
-    .catch(() => {
-      if (pendingReloadInjection !== pending || pending.settled) return;
-      pending.injecting = false;
-      if (pending.loadFired && pending.attempts < 3) {
-        setTimeout(() => runPendingReloadInjection('reload-page-load-retry'), 150);
-      }
-    });
-}
-
-async function findCdpEndpoint() {
-  cdp.endpointReachable = false;
-  // profile 已由启动器绑定时不能扫描其他产品的端口；CodeBuddy Agents/Editor
-  // 共用 Browser 标识，跨 profile 扫描会把注入发到另一端。
-  //
-  // Linux 例外：端口常被其他服务占用（本机 9222 就被别的进程占着），
-  // 启动脚本会把 App 改派到 9223/9224…，此时若只盯 profile 默认端口就会
-  // 连到兄弟实例的页面上。因此 Linux 允许扫描候选端口，但归属判定仍是严格
-  // profile 匹配（页面 URL 必须命中本 profile 的安装目录/登录域名），
-  // 不会退化成「只看标题」的猜测，也就不会误连兄弟端。
-  const ports = (process.env.WBSWITCH_PROFILE && !IS_LINUX)
-    ? [CDP_PORT_HINT, readCdpPortFile()].filter((p, i, a) => validCdpPort(p) && a.indexOf(p) === i)
-    : cdpPortCandidates();
-  for (const p of ports) {
-    try {
-      const [versionRes, listRes] = await Promise.all([
-        fetch(`http://127.0.0.1:${p}/json/version`, { signal: AbortSignal.timeout(1500) }),
-        fetch(`http://127.0.0.1:${p}/json/list`, { signal: AbortSignal.timeout(1500) }),
-      ]);
-      const version = await versionRes.json();
-      const list = await listRes.json();
-      if (!version || typeof version.Browser !== 'string' || !Array.isArray(list)) continue;
-      cdp.endpointReachable = true;
-      const targets = list;
-      const browserInfo = [version.Browser, version['User-Agent']].filter(Boolean).join(' ');
-      const belongsToWorkBuddy = /workbuddy|codebuddy/i.test(browserInfo) || (IS_LINUX && targetsBelongToProfile(targets));
-      if (belongsToWorkBuddy && targets.some(isWorkBuddyCdpTarget)) {
-        if (readCdpPortFile() !== p) writeCdpPortFile(p);
-        return p;
-      }
-      // 旧逻辑会把任意 Chromium（常见为 Antigravity）当成 WorkBuddy。
-      // 扫描到历史误注入标记时仅做清理，不对该应用执行任何新注入。
-      await cleanupForeignInjectedTargets(targets);
-    } catch (_) {
-      /* 端口未开放，跳过 */
-    }
-  }
-  return null;
-}
-
-/**
- * Linux 兜底：Electron 的 /json/version 里 Browser 字段固定是 "Chrome/xxx"，
- * 应用名只出现在 User-Agent（且部分打包方式会省略）。因此额外接受
- * 「页面 URL 命中当前 profile 的强信号」作为归属证据 —— classifyTarget 只认
- * 应用安装路径（/opt/WorkBuddy/、workbuddy-ai/）与登录域名，不会退化成裸标题猜测，
- * 所以不会误连其他 Chromium 应用。
- */
-function targetsBelongToProfile(targets) {
-  const installRoot = WORKBUDDY_APP ? path.resolve(WORKBUDDY_APP) : '';
-  const prefix = installRoot && (installRoot.endsWith('/') ? installRoot : installRoot + '/');
-  return targets.some((target) => {
-    if (!target || target.type !== 'page') return false;
-    if (classifyTarget(target.url, target.title, target.description) === PROFILE.id) return true;
-    // 安装目录包裹：企业版/自定义安装路径下，页面 URL 里可能不含 workbuddy 字样，
-    // 只要 file:// 页面确实来自当前 profile 可执行文件所在目录，即认定归属。
-    if (!prefix) return false;
-    const url = String(target.url || '');
-    if (!/^file:/i.test(url)) return false;
-    try {
-      const pagePath = decodeURIComponent(new URL(url).pathname);
-      return pagePath === installRoot || pagePath.startsWith(prefix);
-    } catch (_) {
-      return false;
-    }
-  });
-}
-
-function isWorkBuddyCdpTarget(target) {
-  // 严格归属判定（见 cdp-targets.js）：页面明确属于其他客户端 → 一律拒绝，
-  // 未绑定 profile 的旧 daemon 不会再靠标题 "WorkBuddy" 误连兄弟客户端页面。
-  return isTargetForProfile(target, PROFILE);
-}
-
-async function getPageTarget(port) {
-  const r = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) });
-  const list = await r.json();
-  return selectPageTarget(list, PROFILE);
-}
-
-// CDP 调试端口只应返回本机回环地址；同机恶意进程抢占端口后返回外部 ws 地址
-// 会截获注入脚本里的 API token，因此建立连接前必须再校验一次。
-function isLoopbackWebSocketUrl(value) {
-  try {
-    const url = new URL(String(value || ''));
-    if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return false;
-    const host = url.hostname;
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
-  } catch (_) {
-    return false;
-  }
-}
-
-async function cleanupForeignInjectedTargets(targets) {
-  if (!WebSocketCtor) return;
-  for (const target of targets) {
-    if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) continue;
-    try { await cleanupForeignInjectedTarget(target); } catch (_) {}
-  }
-}
-
-async function cleanupForeignInjectedTarget(target) {
-  // 四客户端同族页面可能携带其他 profile daemon 注入的合法组件（如未绑定 CN daemon
-  // 扫描到 WorkBuddy AI 页面），必须跳过，不能当作"历史误注入"清理。
-  if (looksLikeWbFamilyTarget(target)) {
-    log(`[cdp] 跳过同族页面清理: ${(target.title || target.url || 'unknown').slice(0, 80)}`);
-    return;
-  }
-  await new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      try { ws.close(); } catch (_) {}
-      resolve();
-    };
-    if (!isLoopbackWebSocketUrl(target.webSocketDebuggerUrl)) {
-      log('[cdp] 跳过非回环调试目标: ' + String(target.webSocketDebuggerUrl || '').slice(0, 80));
-      settled = true;
-      resolve();
-      return;
-    }
-    const ws = new WebSocketCtor(target.webSocketDebuggerUrl);
-    const timer = setTimeout(finish, 1800);
-    ws.onopen = () => {
-      ws.send(JSON.stringify({
-        id: 1,
-        method: 'Runtime.evaluate',
-        params: {
-          returnByValue: true,
-          expression: `(function(){
-            var marked = !!(document.querySelector('.wbs-root,#wbs-style,#wbs-theme-style') || window.__wbsWidget);
-            if (!marked) return { removed: false };
-            try { if (window.__wbsWidget && typeof window.__wbsWidget.destroy === 'function') window.__wbsWidget.destroy(); } catch (_) {}
-            try { delete window.__wbsWidget; } catch (_) { window.__wbsWidget = null; }
-            document.querySelectorAll('.wbs-root,.wbs-stash-inline,.wbs-stash-btn,#wbs-style,#wbs-theme-style,#wbs-diag-badge,#wbs-debug-panel').forEach(function (n) { n.remove(); });
-            return { removed: true };
-          })()`,
-        },
-      }));
-    };
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.id === 1) {
-          clearTimeout(timer);
-          if (msg.error) log(`[cdp] 清理宿主页旧注入失败: ${msg.error.message || msg.error}`);
-          else if (msg.result && msg.result.result && msg.result.result.value && msg.result.result.value.removed) {
-            log(`[cdp] 已清理非 ${PROFILE.name} 目标的旧注入: ${target.url || target.title || 'unknown'}`);
-          }
-          finish();
-        }
-      } catch (_) {}
-    };
-    ws.onerror = finish;
-    ws.onclose = finish;
-  });
-}
-
-function cdpFocusDiagnostics(label, extra = {}) {
-  if (!cdp.connected || !cdp.ws || cdp.ws.readyState !== 1) return Promise.resolve(null);
-  const expression = `(function(){try{
-    var a=document.activeElement;
-    var r=a&&a.getBoundingClientRect?a.getBoundingClientRect():null;
-    return {href:location.href,title:document.title,readyState:document.readyState,viewport:{w:window.innerWidth,h:window.innerHeight,dpr:window.devicePixelRatio},active:a?{tag:a.tagName,id:a.id||'',cls:typeof a.className==='string'?a.className.slice(0,180):'',editable:a.isContentEditable===true||a.tagName==='TEXTAREA'||a.tagName==='INPUT',rect:r?{x:r.x,y:r.y,w:r.width,h:r.height}:null}:null,hasSelection:!!(window.getSelection&&!window.getSelection().isCollapsed)}
-  }catch(e){return {error:String(e)}}})()`;
-  return cdpSend('Runtime.evaluate', { expression, returnByValue: true }).then((r) => {
-    const data = r && r.result && r.result.value;
-    log('[cdp-focus-diagnostics] ' + label + ' ' + JSON.stringify({ targetUrl: cdp.targetUrl, targetTitle: cdp.targetTitle, extra, page: data }));
-    return data;
-  }).catch((e) => { log('[cdp-focus-diagnostics] ' + label + ' failed=' + e.message); return null; });
-}
-
-async function cdpMouseClick(source, x, y, extra = {}, options = {}) {
-  await cdpFocusDiagnostics('mouse-click:before', { source, x, y, ...extra });
-  log('[cdp-focus-diagnostics] mouse-click:dispatch ' + JSON.stringify({ source, x, y, extra, targetUrl: cdp.targetUrl, targetTitle: cdp.targetTitle }));
-  // 页面未产出绘制帧时，mouseMoved 的 ACK 可卡约 5 秒，期间坐标可能已过期。
-  // 明确定位的弹窗关闭按钮不依赖 hover，直接按下/松开即可。
-  if (!options.skipMove) await cdpSend('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-  await cdpSend('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-  await cdpSend('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
-}
-
-// 只移动指针、不按键。用于让 hover-only 的控件显形（例如侧栏工作区的「新建任务」按钮）。
-async function cdpMouseMove(source, x, y, extra = {}) {
-  log('[cdp-focus-diagnostics] mouse-move:dispatch ' + JSON.stringify({ source, x, y, extra, targetUrl: cdp.targetUrl }));
-  await cdpSend('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-}
-
-// CodeDaddy 的主 CDP 连接只绑定 agentManager.html；IDE 窗口由独立的
-// idePages 管理器维护。主题等 daemon→页面操作在只有 IDE 窗口时必须回落到
-// 已挂载的 workbench，否则会出现「面板有主题开关但提示 CDP 未连接」。
-function activeIdePages() {
-  if (PROFILE.kind !== 'codebuddy') return [];
-  const pages = [];
-  for (const entry of idePages.values()) {
-    if (!entry.closed && entry.mounted && entry.ws && entry.ws.readyState === 1) pages.push(entry);
-  }
-  return pages;
-}
-
-function activeIdePage() {
-  return activeIdePages()[0] || null;
-}
-
-// 账号数据（积分/签到/模型限流）变化后主动通知面板。
-// CodeDaddy 的主 CDP 常未连接，完整面板挂在 workbench（idePages）；
-// 只发主连接会让 IDE 里的面板一直停在旧快照，所以两条通道都要覆盖。
-function notifyAccountsUpdated() {
-  const expression = "window.dispatchEvent(new CustomEvent('workdaddy:accounts-updated'))";
-  const jobs = [];
-  if (cdp.connected) jobs.push(cdpSend('Runtime.evaluate', { expression }).catch(() => {}));
-  for (const entry of activeIdePages()) {
-    jobs.push(ideSend(entry, 'Runtime.evaluate', { expression }).catch(() => {}));
-  }
-  return Promise.allSettled(jobs);
-}
-
-// 主 CDP 断线时允许回落到 IDE 窗口的方法白名单。主题注入是 Runtime.evaluate，
-// 必须覆盖所有已挂载窗口；Input.*（真实点击/输入）和 Page.reload/navigate
-// 一旦误发到 IDE 窗口会点错按钮或刷新错页面，必须显式失败而不是「找个窗口就发」。
-const IDE_FALLBACK_METHODS = new Set(['Runtime.evaluate', 'Runtime.callFunctionOn']);
-// 主 CDP 请求的单条超时：连接断开时 ws.onclose 会 reject 全部 pending，
-// 但半死连接（端口仍在、页面已停止响应）只能靠超时兜底，否则调用方永久挂起。
-const CDP_COMMAND_TIMEOUT_MS = 15000;
-
-function cdpSend(method, params = {}, _retry = 0) {
-  if (!cdp.ws || cdp.ws.readyState !== 1) {
-    if (!IDE_FALLBACK_METHODS.has(method)) {
-      return Promise.reject(new Error('CDP 未连接 ' + method + ' 不允许回落到 IDE 窗口'));
-    }
-    const pages = activeIdePages();
-    if (!pages.length) return Promise.reject(new Error('CDP 未连接'));
-    // 多 IDE 窗口时逐个发送：主题注入只作用第一个窗口会让另一个窗口保持旧外观。
-    // 只要有一个窗口成功就返回它的结果，全部失败才报错。
-    return Promise.allSettled(pages.map((entry) => ideSend(entry, method, params))).then((results) => {
-      const fulfilled = results.find((item) => item.status === 'fulfilled');
-      if (fulfilled) return fulfilled.value;
-      throw (results[0] && results[0].reason) || new Error('IDE 页面请求失败');
-    });
-  }
-  const id = ++cdp.id;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      if (!cdp.pending.has(id)) return;
-      cdp.pending.delete(id);
-      reject(new Error('CDP 请求超时: ' + method));
-    }, CDP_COMMAND_TIMEOUT_MS);
-    cdp.pending.set(id, { resolve, reject, timer });
-    try {
-      cdp.ws.send(JSON.stringify({ id, method, params }));
-    } catch (error) {
-      cdp.pending.delete(id);
-      clearTimeout(timer);
-      reject(error);
-    }
-  }).catch((e) => {
-    // "the tab is inactive"：Electron 窗口失焦/最小化/被遮挡时页面 lifecycle 变 inactive，
-    // CDP 命令（尤其 Input.*、Page.captureScreenshot、Page.reload）会被拒绝。
-    // 自动激活页面后重试一次，避免外部调用方暴露这个错误。
-    if (_retry < 1 && /inactive/i.test(String((e && e.message) || e))) {
-      return cdpActivatePage().then(() => cdpSend(method, params, _retry + 1));
-    }
-    throw e;
-  });
-}
-
-// 激活页面（强制 lifecycle active + 置前），供 cdpSend 自动恢复与 devtools-proxy 保活复用
-function cdpActivatePage() {
-  const raw = () => {
-    if (!cdp.ws || cdp.ws.readyState !== 1) return Promise.resolve();
-    const id = ++cdp.id;
-    return new Promise((resolve) => {
-      const t = setTimeout(() => { cdp.pending.delete(id); resolve(); }, 800);
-      cdp.pending.set(id, { resolve: () => { clearTimeout(t); resolve(); }, reject: () => { clearTimeout(t); resolve(); } });
-      cdp.ws.send(JSON.stringify({ id, method: 'Page.setWebLifecycleState', params: { state: 'active' } }));
-    });
-  };
-  return raw().then(() => new Promise((r) => setTimeout(r, 60)));
-}
+function cdpSend() { return Promise.reject(new Error('独立应用模式不连接宿主调试端口')); }
+function notifyAccountsUpdated() { return Promise.resolve(); }
+function reloadIdeWorkbenchWindows() { return 0; }
 
 /* ================= 自定义头像光栅化 =================
  * SVG → PNG 不引第三方库：借用客户端自己的调试端口，在**新建的隐藏 target** 里渲染，
@@ -6608,245 +6211,7 @@ function decodeAvatarPngs(input) {
   return out;
 }
 
-// 最小 CDP 客户端：只用于截图，命令超时后 reject，连接关闭后不再等待
-function openCdpSocket(wsUrl) {
-  return new Promise((resolve, reject) => {
-    let socket = null;
-    try { socket = new WebSocketCtor(wsUrl); } catch (error) { reject(error); return; }
-    const pending = new Map();
-    let seq = 0;
-    let opened = false;
-    const connectTimer = setTimeout(() => {
-      try { socket.close(); } catch (_) {}
-      reject(new Error('CDP 连接超时'));
-    }, 4000);
-    const failAll = (message) => {
-      for (const [id, entry] of pending) {
-        clearTimeout(entry.timer);
-        pending.delete(id);
-        try { entry.reject(new Error(message)); } catch (_) {}
-      }
-    };
-    const send = (method, params = {}, sessionId) => new Promise((res, rej) => {
-      const id = ++seq;
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        rej(new Error('CDP 命令超时: ' + method));
-      }, 6000);
-      pending.set(id, { resolve: res, reject: rej, timer });
-      try {
-        const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
-        socket.send(JSON.stringify(payload));
-      } catch (error) {
-        pending.delete(id);
-        clearTimeout(timer);
-        rej(error);
-      }
-    });
-    socket.onopen = () => {
-      clearTimeout(connectTimer);
-      opened = true;
-      resolve({ send, close: () => { try { socket.close(); } catch (_) {} } });
-    };
-    socket.onmessage = (ev) => {
-      let msg = null;
-      try { msg = JSON.parse(ev.data); } catch (_) { return; }
-      const entry = msg && pending.get(msg.id);
-      if (!entry) return;
-      pending.delete(msg.id);
-      clearTimeout(entry.timer);
-      if (msg.error) entry.reject(new Error(msg.error.message || 'CDP 命令失败'));
-      else entry.resolve(msg.result || {});
-    };
-    socket.onerror = () => {
-      clearTimeout(connectTimer);
-      if (!opened) reject(new Error('CDP WebSocket 连接失败'));
-      failAll('CDP 连接失败');
-    };
-    socket.onclose = () => {
-      clearTimeout(connectTimer);
-      if (!opened) reject(new Error('CDP 连接已关闭'));
-      failAll('CDP 连接已断开');
-    };
-  });
-}
-
-function avatarSvgDocument(svg) {
-  // 让 svg 铺满视口，viewBox 负责等比缩放；背景透明，ico/icns 里保留圆角
-  return '<!doctype html><html><head><meta charset="utf-8"><style>'
-    + 'html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent}'
-    + 'svg{width:100%;height:100%;display:block}'
-    + '</style></head><body>' + svg + '</body></html>';
-}
-
-// 返回 [{ size, png }]，拿不到的尺寸跳过；整体失败时抛错由调用方降级
-async function rasterizeAvatarSvg(svg, sizes = AVATAR_RASTER_SIZES) {
-  if (!WebSocketCtor) throw new Error('当前 Node 运行时没有 WebSocket');
-  const port = cdp.port || await findCdpEndpoint();
-  if (!port) throw new Error('未发现客户端调试端口');
-  const versionRes = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) });
-  const version = await versionRes.json();
-  const browserWs = String((version && version.webSocketDebuggerUrl) || '');
-  if (!isLoopbackWebSocketUrl(browserWs)) throw new Error('客户端调试端点不是本机回环地址');
-  const session = await openCdpSocket(browserWs);
-  const shots = [];
-  let targetId = '';
-  try {
-    const created = await session.send('Target.createTarget', {
-      url: 'about:blank', width: 512, height: 512, background: true,
-    });
-    targetId = String((created && created.targetId) || '');
-    if (!targetId) throw new Error('无法创建渲染目标');
-    const attached = await session.send('Target.attachToTarget', { targetId, flatten: true });
-    const sessionId = String((attached && attached.sessionId) || '');
-    if (!sessionId) throw new Error('无法附加渲染目标');
-    await session.send('Page.enable', {}, sessionId).catch(() => {});
-    const tree = await session.send('Page.getFrameTree', {}, sessionId);
-    const frameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
-    if (!frameId) throw new Error('渲染目标没有主 frame');
-    await session.send('Page.setDocumentContent', { frameId, html: avatarSvgDocument(svg) }, sessionId);
-    for (const size of sizes) {
-      const pixels = Math.max(1, Math.round(Number(size) || 0));
-      try {
-        await session.send('Emulation.setDeviceMetricsOverride', {
-          width: pixels, height: pixels, deviceScaleFactor: 1, mobile: false,
-        }, sessionId);
-        const shot = await session.send('Page.captureScreenshot', {
-          format: 'png',
-          fromSurface: true,
-          clip: { x: 0, y: 0, width: pixels, height: pixels, scale: 1 },
-        }, sessionId);
-        const png = Buffer.from(String((shot && shot.data) || ''), 'base64');
-        if (png.length) shots.push({ size: pixels, png });
-      } catch (error) {
-        log(`[avatar] ${pixels}px 渲染失败: ${error.message}`);
-      }
-    }
-  } finally {
-    if (targetId) await session.send('Target.closeTarget', { targetId }).catch(() => {});
-    session.close();
-  }
-  return shots;
-}
-
-async function connectCdp() {
-  if (!WebSocketCtor) throw new Error('当前 Node 运行时没有 WebSocket 且未找到内置 ws 模块');
-  cdp.port = await findCdpEndpoint();
-  if (!cdp.port) {
-    cdp.connected = false;
-    cdp.error = cdp.endpointReachable
-      ? '调试端口可达 但未找到与当前配置匹配的客户端页面 请检查所选客户端路径与 profile 配置'
-      : '未发现 CDP 端口 请以 --remote-debugging-port 启动客户端';
-    return false;
-  }
-  const target = await getPageTarget(cdp.port).catch(() => null);
-  if (!target) {
-    cdp.connected = false;
-    cdp.error = `端口 ${cdp.port} 上没有可注入的页面目标`;
-    return false;
-  }
-  return new Promise((resolve) => {
-    if (!isLoopbackWebSocketUrl(target.webSocketDebuggerUrl)) {
-      cdp.connected = false;
-      cdp.error = 'CDP 目标地址不是本机回环 已拒绝连接';
-      log('[cdp] 拒绝非回环调试目标: ' + String(target.webSocketDebuggerUrl || '').slice(0, 80));
-      resolve(false);
-      return;
-    }
-    const ws = new WebSocketCtor(target.webSocketDebuggerUrl);
-    ws.onopen = () => {      cdp.ws = ws;
-      cdp.connected = true;
-      cdp.error = null;
-      cdp.targetUrl = target.url || '';
-      cdp.targetTitle = target.title || '';
-      cdp.targetDescription = target.description || '';
-      cdp.mainFrameId = '';
-      cdpSend('Page.getFrameTree').then((tree) => {
-        const id = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
-        if (cdp.connected && id) cdp.mainFrameId = id;
-      }).catch(() => {});
-      // Target ids survive a transient WebSocket reconnect but change with a
-      // restarted renderer, unlike the navigation serial missed while offline.
-      cdpPageSessionId = String(target.id || target.webSocketDebuggerUrl || 'unknown');
-      log(`[cdp] 已连接 ${PROFILE.name} (port=${cdp.port}, target=${cdp.targetUrl})`);
-      // 打开感兴趣的能力域
-      cdpSend('Page.enable').catch(() => {});
-      cdpSend('Network.enable').catch(() => {});
-      cdpSend('Runtime.enable').catch(() => {});
-      // 刚连上说明应用刚启动/刚登录，立刻同步一次 + 注入右下角组件
-      setTimeout(() => scheduleBackup('cdp-connect'), 800);
-      setTimeout(() => {
-        injectWidget('connect').catch((e) => log(`[cdp] 注入失败: ${e.message}`));
-        // 清理可能残留的历史「运行期间隐藏面板」临时样式（1.1.73 及更早用 wbs-auto-hide-ui；
-        // 上次运行被中断/重启可能没清掉，会导致页面一直收不起面板的兄弟状态）。只删 tag，不误开面板。
-        automationClearStaleHideTag();
-        // 恢复已保存的主题（页面刷新/WorkBuddy 重启后 WorkBuddy 回到官方浅色，
-        // 这里重新应用，保证「WorkDaddy 主题=深色 / WorkBuddy 默认主题=浅色」在重启后仍生效）
-        restoreSavedTheme().catch((e) => log(`[theme] 恢复主题失败: ${e.message}`));
-        // 连接可能发生在 loadEventFired 之后，也可能正好处于页面加载中。
-        waitForPageReadyThenDispatch(cdpPageSessionId);
-      }, 1200);
-      resolve(true);
-    };
-    ws.onmessage = (ev) => {
-      let msg;
-      try {
-        msg = JSON.parse(ev.data);
-      } catch (_) {
-        return;
-      }
-      if (msg.id !== undefined) {
-        const p = cdp.pending.get(msg.id);
-        if (p) {
-          cdp.pending.delete(msg.id);
-          if (p.timer) clearTimeout(p.timer);
-          msg.error ? p.reject(new Error(msg.error.message)) : p.resolve(msg.result);
-        }
-        return;
-      }
-      onCdpEvent(msg.method, msg.params || {});
-    };
-    ws.onerror = () => {
-      cdp.connected = false;
-      cdp.error = `连接 ${cdp.port} WebSocket 失败`;
-      log(`[cdp] 连接错误: ${cdp.error}`);
-      resolve(false);
-    };
-    ws.onclose = () => {
-      // 旧连接的迟到 close 不能清掉新连接（重连期间两条 ws 可能短暂并存）。
-      if (cdp.ws && cdp.ws !== ws) return;
-      cdp.connected = false;
-      cdp.ws = null;
-      // 主连接断开后必须 reject 所有在途请求并清空队列：否则主题注入、
-      // 点击、诊断等调用会永远等不到结果，只能在 UI 上一直转圈。
-      const pending = [...cdp.pending.values()];
-      cdp.pending.clear();
-      for (const entry of pending) {
-        if (entry.timer) clearTimeout(entry.timer);
-        try { entry.reject(new Error('CDP 连接已断开')); } catch (_) {}
-      }
-      if (pendingReloadInjection) settlePendingReloadInjection(pendingReloadInjection, false);
-      // 客户端可能刚刚关闭：立刻触发一次真实探测，不再等下一轮轮询。
-      try { if (kickClientExitWatch) kickClientExitWatch(); } catch (_) {}
-      log('[cdp] 连接已断开 5 秒后重连');
-    };
-  });
-}
-
-function waitForPageReadyThenDispatch(pageSessionId, attempt = 0) {
-  if (!cdp.connected || pageSessionId !== cdpPageSessionId) return;
-  const retry = () => {
-    if (attempt < 20) setTimeout(() => waitForPageReadyThenDispatch(pageSessionId, attempt + 1), 500);
-  };
-  cdpSend('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }).then((response) => {
-    if (!cdp.connected || pageSessionId !== cdpPageSessionId) return;
-    if (response && response.result && response.result.value === 'complete') {
-      dispatchAutomationEvent('pageReady', { navigationSerial: mainFrameNavigationSerial, pageSessionId, source: 'connect' });
-      return;
-    }
-    retry();
-  }).catch(retry);
-}
+async function rasterizeAvatarSvg() { throw new Error('独立应用模式不支持通过客户端页面渲染图标'); }
 
 function dispatchAutomationEvent(type, detail = {}) {
   const eventType = String(type || '').trim();
@@ -6880,526 +6245,6 @@ function dispatchAutomationEvent(type, detail = {}) {
     }
   });
 }
-
-// __wbsInjectionTargetBlockStart
-// Injection identity is deliberately URL-only: titles can belong to the old
-// document while a cross-origin navigation is already committed.
-function injectionInstallationRoot(profile) {
-  // 显式安装根优先：Windows 自定义盘符与版本化安装没有可用的默认 appPath，
-  // 由 injectionTrustProfile() 按实际运行的主程序解析后通过 installRoot 传入。
-  const explicit = String(profile && profile.installRoot || '').trim();
-  if (explicit) return explicit;
-  const binary = String(profile && profile.appPath || '');
-  if (!binary) return '';
-  const app = /^(.+?\.app)[\\/]Contents[\\/]/i.exec(binary);
-  if (app) return app[1];
-  return path.dirname(binary);
-}
-
-function parseInjectionUrl(value) {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  try {
-    const url = new URL(value);
-    if (!['http:', 'https:', 'file:', 'vscode-file:'].includes(url.protocol)) return null;
-    if (url.username || url.password) return null;
-    return url;
-  } catch (_) {
-    return null;
-  }
-}
-
-function isTrustedInjectionUrl(value, profile) {
-  const url = parseInjectionUrl(value);
-  if (!url || !profile) return false;
-  const domains = {
-    'workbuddy-cn': ['workbuddy.cn'],
-    'workbuddy-ai': ['workbuddy.ai'],
-    'codebuddy-cn': ['codebuddy.cn'],
-    'codebuddy-intl': ['codebuddy.ai'],
-  };
-  if (url.protocol === 'http:' || url.protocol === 'https:') {
-    if (profile.customTarget) {
-      try {
-        const api = new URL(profile.apiHost);
-        return (api.protocol === 'https:' || api.protocol === 'http:') && api.origin === url.origin;
-      } catch (_) { return false; }
-    }
-    // 只接受明确列出的 origin；任意子域、非标准端口和 HTTP 都不是注入身份。
-    return injectionTargetConfig(profile).allowedOrigins.includes(url.origin);
-  }
-  let pathname;
-  try { pathname = decodeURIComponent(url.pathname).replace(/\\/g, '/'); } catch (_) { return false; }
-  if (url.protocol === 'vscode-file:') {
-    // VS Code's file scheme uses a virtual vscode-app host, not the on-disk
-    // installation path. The profile-bound CDP session plus these renderer
-    // entrypoints are the identity; arbitrary vscode-file documents stay out.
-    return profile.kind === 'codebuddy' && url.hostname.toLowerCase() === 'vscode-app' && /\/(?:agentManager|workbench)\.html$/i.test(pathname);
-  }
-  if (url.hostname && url.hostname !== 'localhost') return false;
-  const root = injectionInstallationRoot(profile).replace(/\\/g, '/').replace(/\/$/, '');
-  if (!root) return false;
-  const windows = /^[A-Za-z]:\//.test(root);
-  const normalizedPath = windows ? '/' + pathname.replace(/^\//, '') : pathname;
-  const normalizedRoot = windows ? '/' + root : root;
-  const comparePath = windows ? normalizedPath.toLowerCase() : normalizedPath;
-  const compareRoot = windows ? normalizedRoot.toLowerCase() : normalizedRoot;
-  return comparePath === compareRoot || comparePath.startsWith(compareRoot + '/');
-}
-
-function injectionTargetConfig(profile) {
-  const domains = {
-    'workbuddy-cn': ['workbuddy.cn'],
-    'workbuddy-ai': ['workbuddy.ai'],
-    'codebuddy-cn': ['codebuddy.cn'],
-    'codebuddy-intl': ['codebuddy.ai'],
-  };
-  const allowedOrigins = profile.customTarget ? [profile.apiHost] : (domains[profile.id] || []).flatMap((domain) =>
-    ['https://' + domain, 'https://www.' + domain, 'https://accounts.' + domain]);
-  const validOrigins = allowedOrigins.filter((value) => {
-    try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password; } catch (_) { return false; }
-  }).map((value) => new URL(value).origin);
-  return {
-    profileId: profile.id, profileKind: profile.kind,
-    installRoot: injectionInstallationRoot(profile),
-    trustedDomains: profile.customTarget ? [] : (domains[profile.id] || []),
-    allowedOrigins: validOrigins,
-  };
-}
-
-// Main-frame events own the target cache; child-frame navigations must never
-// relabel the top-level identity. Even an empty/invalid main URL replaces the
-// old cache so a later load event cannot authorize the previous document.
-function applyCdpFrameNavigation(state, frame) {
-  const next = { targetUrl: state && state.targetUrl || '', mainFrameId: state && state.mainFrameId || '' };
-  if (!frame || typeof frame !== 'object') return { ...next, role: 'unknown', changed: false };
-  if (frame.parentId) return { ...next, role: 'subframe', changed: false };
-  if (!frame.id) return { ...next, role: 'unknown', changed: false };
-  const targetUrl = typeof frame.url === 'string' ? frame.url : '';
-  const changed = targetUrl !== next.targetUrl || frame.id !== next.mainFrameId;
-  return { targetUrl, mainFrameId: frame.id, role: 'mainframe', changed };
-}
-function applyCdpSameDocumentNavigation(state, frameId, url) {
-  const next = { targetUrl: state && state.targetUrl || '', mainFrameId: state && state.mainFrameId || '' };
-  if (frameId && next.mainFrameId && frameId !== next.mainFrameId) {
-    return { ...next, role: 'subframe', changed: false };
-  }
-  const targetUrl = typeof url === 'string' ? url : '';
-  return { targetUrl, role: 'mainframe', changed: targetUrl !== next.targetUrl };
-}
-// __wbsInjectionTargetBlockEnd
-
-// Windows 官方客户端可以装在任意盘符（README 也以「支持非系统盘」为卖点），5.12+ 更是
-// versions/<版本>/ 的版本化布局：profile.appPath 的缺省值
-// %LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe 在自定义安装盘上并不存在。只按它推导
-// 安装根，真实页面就会被判成「非可信注入目标」，注入被整轮拒绝、面板完全不出现。
-// 未显式绑定 target 时安装根必须以「已通过进程校验的实际运行主程序」为准；安装器
-// --configure 写入 workbuddy-target.json 的机器继续使用配置值，不做任何放宽。
-const INJECTION_TRUST_PROFILE_TTL_MS = 60 * 1000;
-let injectionTrustProfileCache = { at: 0, profile: null };
-
-function injectionTrustProfile() {
-  if (!IS_WIN || PROFILE.kind !== 'workbuddy' || PROFILE.customTarget || PROFILE.configuredTarget) return PROFILE;
-  const now = Date.now();
-  if (injectionTrustProfileCache.profile && now - injectionTrustProfileCache.at < INJECTION_TRUST_PROFILE_TTL_MS) {
-    return injectionTrustProfileCache.profile;
-  }
-  let root = '';
-  try {
-    const binary = resolveWorkBuddyBinary();
-    if (binary) root = path.win32.dirname(binary);
-  } catch (e) {
-    // 版本化/非标准安装下启动桩与 versions\<版本>\*-app.exe 会同时运行，
-    // 唯一性校验因此失败。此时只信任带 resources\ 的 Electron 实体宿主，
-    // 且必须唯一，避免把注入面放宽到任意目录。
-    const host = resolveElectronHostDirectory();
-    if (host) {
-      root = host;
-      log('[cdp] 多实例安装目录无法唯一判定 改用 Electron 实体进程目录: ' + root);
-    } else {
-      log('[cdp] 解析客户端安装目录失败 沿用 profile 安装根: ' + e.message);
-    }
-  }
-  if (root && root !== path.win32.dirname(PROFILE.appPath)) {
-    log('[cdp] 注入安装根按实际客户端目录解析: ' + root);
-  }
-  // 版本化布局下实体进程在 versions/<版本>/ 且页面同在该目录内；启动桩在安装根时
-  // 页面是根目录的子目录。两种布局都由「实际运行目录」这一条覆盖，不放宽到兄弟目录。
-  const profile = root ? { ...PROFILE, installRoot: root } : PROFILE;
-  injectionTrustProfileCache = { at: now, profile };
-  return profile;
-}
-
-// 枚举当前 profile 的运行进程，返回唯一的 Electron 实体宿主目录（含 resources\）。
-// 只有启动桩与实体进程并存、唯一性校验失败时才被调用。
-function resolveElectronHostDirectory() {
-  let processes = [];
-  try { processes = enumerationProcessList(enumerateWindowsWorkBuddyProcesses()); } catch (_) { return ''; }
-  const hosts = new Map();
-  for (const item of processes) {
-    const name = String(item && item.Name || '').toLowerCase();
-    if (!PROFILE_BINARY_NAMES.has(name) || !/-app\.exe$/i.test(name)) continue;
-    let executable = '';
-    try { executable = resolveWindowsExecutable(item.ExecutablePath); } catch (_) { continue; }
-    const dir = path.win32.dirname(executable);
-    try {
-      if (!fs.existsSync(path.win32.join(dir, 'resources'))) continue;
-    } catch (_) { continue; }
-    hosts.set(dir.toLowerCase(), dir);
-  }
-  return hosts.size === 1 ? Array.from(hosts.values())[0] : '';
-}
-
-function onCdpEvent(method, params) {
-  switch (method) {
-    case 'Runtime.bindingCalled': {
-      if (PROFILE.kind === 'codebuddy') handleRendererApiBinding(params).catch(() => {});
-      break;
-    }
-    case 'Network.requestWillBeSent': {
-      const url = (params.request && params.request.url) || '';
-      if (/auth|realms|login|token/i.test(url)) scheduleBackup('cdp-auth');
-      break;
-    }
-    case 'Runtime.consoleAPICalled': {
-      if (!diagnosticsEnabled()) break;
-      // 持久采集渲染进程 console（含注入脚本 breadcrumb/console.error），崩溃时也能留痕
-      const type = params.type || 'log';
-      let args;
-      try {
-        args = (params.args || []).map((a) => (a && a.value !== undefined ? String(a.value) : a && a.description !== undefined ? String(a.description) : String(a && a.type)));
-      } catch (_) {
-        args = [];
-      }
-      logRendererEvent(type, args.join(' '));
-      break;
-    }
-    case 'Runtime.exceptionThrown': {
-      if (!diagnosticsEnabled()) break;
-      const d = params.exceptionDetails || {};
-      const desc =
-        d.exception && d.exception.description !== undefined
-          ? d.exception.description
-          : (d.exception && d.exception.value !== undefined ? String(d.exception.value) : '');
-      logRendererEvent('exception', desc || d.text || '');
-      break;
-    }
-    case 'Runtime.executionContextCreated': {
-      const context = params.context || {};
-      const auxData = context.auxData || {};
-      if (!pendingReloadInjection || Date.now() > pendingReloadInjection.expiresAt) {
-        if (pendingReloadInjection) settlePendingReloadInjection(pendingReloadInjection, false);
-        break;
-      }
-      if (auxData.isDefault === true && auxData.frameId === pendingReloadInjection.frameId) {
-        runPendingReloadInjection('reload-context', context.id);
-      }
-      break;
-    }
-    case 'Page.loadEventFired': {
-      scheduleBackup('cdp-page-load');
-      const loadedNavigationSerial = mainFrameNavigationSerial;
-      if (pendingReloadInjection) {
-        pendingReloadInjection.loadFired = true;
-        runPendingReloadInjection('reload-page-load');
-      } else if (suppressPageLoadInjectionForNavigation === mainFrameNavigationSerial) {
-        suppressPageLoadInjectionForNavigation = 0;
-        log('[cdp] 页面加载完成 早期注入已挂载 跳过重复注入');
-      } else {
-        suppressPageLoadInjectionForNavigation = 0;
-        // 非 WorkDaddy 触发的刷新仍在页面加载完成后恢复组件。
-        injectWidget('page-load').catch(() => {});
-      }
-      // 页面刷新后 WorkBuddy 回到官方浅色，重新应用已保存主题（WorkDaddy=深色 / 默认=浅色）
-      restoreSavedTheme().catch((e) => log(`[theme] 页面刷新恢复主题失败: ${e.message}`));
-      const switchEvent = pendingAutomationAccountSwitch;
-      if (switchEvent) {
-        pendingAutomationAccountSwitch = null;
-        dispatchAutomationEvent('pageReady', { navigationSerial: loadedNavigationSerial, source: 'account-switch', account: switchEvent.account });
-      }
-      dispatchAutomationEvent('pageReady', { navigationSerial: loadedNavigationSerial, source: 'load' });
-      break;
-    }
-    case 'Page.frameNavigated': {
-      const frame = params.frame || {};
-      const navigation = applyCdpFrameNavigation(cdp, frame);
-      cdp.targetUrl = navigation.targetUrl;
-      cdp.mainFrameId = navigation.mainFrameId;
-      // 跨账号刷新会换掉主 frame id；必须在默认 execution context 创建前跟随新 id。
-      // 子框架导航只更新它自己的文档，不得改写主 target 身份。
-      if (navigation.role === 'mainframe') {
-        mainFrameNavigationSerial++;
-        if (pendingReloadInjection) {
-          pendingReloadInjection.frameId = frame.id;
-          pendingReloadInjection.navigationSerial = mainFrameNavigationSerial;
-        }
-      }
-      scheduleBackup('cdp-navigate');
-      break;
-    }
-    case 'Page.navigatedWithinDocument': {
-      // 同文档重定向没有 frameNavigated，也必须立即作废旧 URL。
-      const navigation = applyCdpSameDocumentNavigation(cdp, params.frameId, params.url);
-      cdp.targetUrl = navigation.targetUrl;
-      if (navigation.role === 'mainframe') mainFrameNavigationSerial++;
-      break;
-    }
-    default:
-      break;
-  }
-}
-
-// ===== [CodeBuddy IDE 状态栏] IDE 主窗口浮层管理器 =====
-// 主连接（connectCdp）保持 1.2.9 原行为：只绑定 agentManager.html（完整面板）。
-// IDE 主窗口（workbench.html）由本管理器并行维护：每个 IDE 窗口一条独立 ws，
-// 注入与主连接同一份完整面板脚本（1.2.10 起 IDE 与 Agents 共用面板；inject.js
-// 按 location.href 为 workbench 追加原生账号菜单去重样式）。
-// 主连接单 target 且不重选：若让 workbench 走主连接，先出现的 workbench 会被
-// 绑定，后打开的 agents 窗口将永远等不到注入（实测回归），故必须双路。
-const idePages = new Map(); // Per-target connection, navigation and injection retry state.
-const IDE_INJECT_MAX_ATTEMPTS = 3;
-const IDE_COMMAND_TIMEOUT_MS = 10000;
-
-function ideSend(entry, method, params = {}) {
-  return new Promise((resolve, reject) => {
-    if (!entry.ws || entry.ws.readyState !== 1) return reject(new Error('IDE ws 未连接'));
-    const id = ++entry.msgId;
-    const timer = setTimeout(() => {
-      entry.pending.delete(id);
-      reject(new Error('IDE CDP request timed out'));
-    }, IDE_COMMAND_TIMEOUT_MS);
-    entry.pending.set(id, { resolve, reject, timer });
-    try {
-      entry.ws.send(JSON.stringify({ id, method, params }));
-    } catch (e) {
-      entry.pending.delete(id);
-      clearTimeout(timer);
-      reject(e);
-    }
-  });
-}
-
-function ideInjectPage(entry, reason) {
-  if (entry.injecting) return entry.injecting;
-  if (entry.closed || entry.mounted || entry.attempts >= IDE_INJECT_MAX_ATTEMPTS || Date.now() < entry.retryAt) return Promise.resolve();
-  const navigation = entry.navigation;
-  entry.attempts++;
-  entry.injecting = (async () => {
-    try {
-      if (entry.closed || entry.ws.readyState !== 1) return;
-      const current = await ideSend(entry, 'Runtime.evaluate', {
-        expression: '(function(){try{return {url:location.href,isTop:window.top===window};}catch(e){return {error:String(e)};}})()',
-        returnByValue: true,
-      });
-      if (entry.closed || entry.navigation !== navigation) return;
-      const target = current && current.result && current.result.value;
-      if (!target || target.error || target.isTop !== true || typeof target.url !== 'string') {
-        throw new Error('无法读取 IDE 主框架 URL');
-      }
-      entry.url = target.url;
-      if (!isTrustedInjectionUrl(target.url, PROFILE)) throw new Error('IDE 当前页面不是可信注入目标');
-      const script = buildInjectScript();
-      // 与主连接注入管线一致：先注册 binding（rendererBridgeSource 的 __wbsApiFetch 依赖它）
-      await ideSend(entry, 'Runtime.addBinding', { name: BINDING });
-      if (entry.closed || entry.navigation !== navigation) return;
-      // 脚本顶部 cleanup IIFE 已移除 #wbs-ide-statusbar-root，这里不重复清理
-      const result = await ideSend(entry, 'Runtime.evaluate', { expression: script, returnByValue: false });
-      if (result && result.exceptionDetails) {
-        const ex = result.exceptionDetails.exception;
-        log(`[cdp-ide] IDE 浮层注入抛错(${reason}): ${redactDiagnosticText((ex && (ex.description || ex.value)) || result.exceptionDetails.text || '', 300)}`);
-        return;
-      }
-      // IDE workbench 挂的是完整面板根（.wbs-root）；旧轻量浮层根保留兼容探测
-      let mounted = false;
-      for (let attempt = 0; attempt < 3 && !mounted && !entry.closed && entry.navigation === navigation; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 200 : 600));
-        if (entry.closed || entry.navigation !== navigation) return;
-        // IDE 分支挂完整面板（.wbs-root）；旧轻量浮层根（wbs-ide-statusbar-root）保留兼容
-        const check = await ideSend(entry, 'Runtime.evaluate', {
-          expression: 'JSON.stringify({ fab: !!(document.querySelector(".wbs-root") || document.getElementById("wbs-ide-statusbar-root")), ready: document.readyState })',
-          returnByValue: true,
-        }).catch(() => null);
-        const state = check && check.result && check.result.value ? JSON.parse(check.result.value) : {};
-        mounted = !!state.fab;
-        if (attempt === 2) log(`[cdp-ide] IDE 浮层注入${mounted ? '确认' : '未确认'}(${reason}): ${JSON.stringify(state)}`);
-      }
-      if (entry.closed || entry.navigation !== navigation) return;
-      entry.mounted = mounted;
-      if (mounted) log(`[cdp-ide] IDE 浮层已注入(${reason}) target=${String(entry.url || '').slice(-64)}`);
-    } catch (e) {
-      log(`[cdp-ide] IDE 浮层注入失败(${reason}): ${e.message}`);
-    }
-  })().finally(() => {
-    entry.injecting = null;
-    if (!entry.closed && entry.navigation === navigation && !entry.mounted) {
-      entry.retryAt = Date.now() + 1000 * (2 ** (entry.attempts - 1));
-    }
-  });
-  return entry.injecting;
-}
-
-function ideConnectPage(target) {
-  const entry = { ws: null, url: target.url, msgId: 0, pending: new Map(), reloadTimer: null,
-    injecting: null, mounted: false, attempts: 0, retryAt: 0, navigation: 0, closed: false };
-  idePages.set(target.id, entry);
-  // [CodeBuddy IDE 状态栏] workbench 页面 CSP 禁止直接 fetch http://，api() 走
-  // __wbsApiFetch（Runtime.bindingCalled 通道）。主连接的 bridge 把 send 绑死在
-  // cdpSend 上，因此每个 IDE 页面必须建自己的 bridge 实例，回复才能回到同一页面。
-  entry.bridge = createRendererApiBridge({ token: API_TOKEN, port: () => ACTUAL_PORT, send: (method, params) => ideSend(entry, method, params) });
-  if (!isLoopbackWebSocketUrl(target.webSocketDebuggerUrl)) {
-    entry.closed = true;
-    idePages.delete(target.id);
-    log('[cdp-ide] 拒绝非回环调试目标: ' + String(target.webSocketDebuggerUrl || '').slice(0, 80));
-    return entry;
-  }
-  const ws = new WebSocketCtor(target.webSocketDebuggerUrl);
-  entry.ws = ws;
-  ws.onopen = () => {
-    ideSend(entry, 'Page.enable').catch(() => {}); // 监听 loadEventFired 以便刷新后补注入
-    ideInjectPage(entry, 'connect');
-  };
-  ws.onmessage = (ev) => {
-    let msg;
-    try { msg = JSON.parse(ev.data); } catch (_) { return; }
-    if (msg.id !== undefined) {
-      const p = entry.pending.get(msg.id);
-      if (p) {
-        entry.pending.delete(msg.id);
-        clearTimeout(p.timer);
-        msg.error ? p.reject(new Error(msg.error.message)) : p.resolve(msg.result);
-      }
-      return;
-    }
-    // IDE 浮层 FAB 的账号列表/切换请求经 binding 通道进来，用本页 bridge 应答
-    if (msg.method === 'Runtime.bindingCalled') {
-      entry.bridge(msg.params || {}).catch(() => {});
-      return;
-    }
-    if (msg.method === 'Page.frameNavigated') {
-      const frame = msg.params && msg.params.frame || {};
-      const navigation = applyCdpFrameNavigation(entry, frame);
-      if (navigation.role === 'mainframe' && navigation.changed) {
-        entry.url = navigation.targetUrl;
-        entry.mainFrameId = navigation.mainFrameId;
-        entry.navigation++;
-        entry.mounted = false;
-      }
-    }
-    if (msg.method === 'Page.navigatedWithinDocument') {
-      const navigation = applyCdpSameDocumentNavigation(entry, msg.params && msg.params.frameId, msg.params && msg.params.url);
-      if (navigation.role === 'mainframe') {
-        entry.url = navigation.targetUrl;
-        entry.navigation++;
-        entry.mounted = false;
-      }
-    }
-    // workbench 刷新会重建 DOM，加载完成后补一次注入（脚本幂等）
-    if (msg.method === 'Page.loadEventFired') {
-      entry.navigation++;
-      entry.mounted = false;
-      entry.attempts = 0;
-      entry.retryAt = Date.now() + 400;
-      if (entry.reloadTimer) clearTimeout(entry.reloadTimer);
-      entry.reloadTimer = setTimeout(() => {
-        entry.reloadTimer = null;
-        if (entry.ws && entry.ws.readyState === 1) ideInjectPage(entry, 'reload');
-      }, 400);
-    }
-  };
-  ws.onclose = () => {
-    entry.closed = true;
-    for (const pending of entry.pending.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error('IDE CDP connection closed'));
-    }
-    entry.pending.clear();
-    if (entry.reloadTimer) clearTimeout(entry.reloadTimer);
-    if (idePages.get(target.id) === entry) idePages.delete(target.id);
-    log(`[cdp-ide] IDE 页面连接关闭 target=${String(target.url || '').slice(-64)}`);
-  };
-  ws.onerror = () => {};
-}
-
-async function ideSyncScan() {
-  if (PROFILE.kind !== 'codebuddy' || !WebSocketCtor) return;
-  let port = cdp.port;
-  if (!port) port = await findCdpEndpoint();
-  if (!port) return;
-  let list;
-  try {
-    const r = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) });
-    list = await r.json();
-  } catch (_) {
-    return; // 端口不可达，跳过本轮
-  }
-  const targets = selectIdeTargets(list, PROFILE);
-  for (const target of targets) {
-    if (!target.webSocketDebuggerUrl) continue;
-    const entry = idePages.get(target.id);
-    if (!entry) ideConnectPage(target);
-    else if (entry.ws && entry.ws.readyState === 1) ideInjectPage(entry, 'retry');
-  }
-  // 兜底清理：target 已消失但 ws 尚未触发 close 的陈旧条目
-  const alive = new Set(targets.map((t) => t.id));
-  for (const [id, entry] of idePages) {
-    if (!alive.has(id) && (!entry.ws || entry.ws.readyState !== 1)) idePages.delete(id);
-  }
-}
-
-// [CodeBuddy 会话同步] 手动同步（copy/migrate）后刷新 IDE workbench 窗口。
-// 根因：genie 扩展宿主的会话列表 indexCache（LRU，TTL 5 分钟）不会因外部写入
-// history index.json 而失效（无文件监听），v2 广播对新会话只做 rename/delete——
-// applyUpsert 对缓存外会话直接跳过（"upsert skip, not in this EH"）。侧边栏因此
-// 只能等缓存过期或重启。手动同步是显式用户动作，直接 Page.reload（与账号切换
-// 同级别）。自动复制（切号触发）不刷新：账号切换的 session-change 事件本身
-// 会触发 clearHistoryIndexCache。reload 后 loadEventFired 处理器会自动补注入。
-function reloadIdeWorkbenchWindows(reason) {
-  if (PROFILE.kind !== 'codebuddy') return false;
-  let scheduled = 0;
-  for (const entry of idePages.values()) {
-    if (!entry.ws || entry.ws.readyState !== 1) continue;
-    scheduled++;
-    ideSend(entry, 'Page.reload', { ignoreCache: false })
-      .then(() => log(`[sessions-sync] 已刷新 IDE 窗口(${reason}) target=${String(entry.url || '').slice(-48)}`))
-      .catch((e) => log(`[sessions-sync] IDE 窗口刷新失败(${reason}): ${e.message}`));
-  }
-  if (!scheduled) log(`[sessions-sync] 无已连接的 IDE 窗口可刷新(${reason})`);
-  return scheduled > 0;
-}
-
-// [客户端调试端口丢失检测] 配套状态与判定（纯函数部分可单测，见 test/client-debug-relaunch.test.js）。
-// 背景：WorkBuddy 官方自动更新后自行重启，新进程丢失 --remote-debugging-port，
-// daemon 表现为"进程在跑但 CDP 不可达"，cdpLoop 会无限重试。连续命中阈值后
-// 标记 needsDebugRelaunch，由 /api/status 与根路径状态页向用户暴露并提供一键恢复。
-// 为 VM 切片单测，以下块只依赖 log / Date，不依赖 workBuddyRunning（由调用方注入结果）。
-// __wbsClientDebugStateBlockStart
-const CLIENT_DEBUG_MISS_THRESHOLD = 3;
-const clientDebugState = { consecutiveMiss: 0, needsDebugRelaunch: false, updatedAt: 0 };
-
-function resetClientDebugState() {
-  clientDebugState.consecutiveMiss = 0;
-  if (clientDebugState.needsDebugRelaunch) {
-    clientDebugState.needsDebugRelaunch = false;
-    clientDebugState.updatedAt = Date.now();
-  }
-  return clientDebugState;
-}
-
-// clientRunning: true=进程在跑 / false=没跑 / null=未知（探测失败时不计数，避免误报）
-function updateClientDebugState({ cdpConnected, cdpReachable, clientRunning }) {
-  if (cdpConnected || cdpReachable || clientRunning === false) {
-    return resetClientDebugState();
-  }
-  if (clientRunning !== true) return clientDebugState;
-  clientDebugState.consecutiveMiss += 1;
-  if (clientDebugState.consecutiveMiss >= CLIENT_DEBUG_MISS_THRESHOLD && !clientDebugState.needsDebugRelaunch) {
-    clientDebugState.needsDebugRelaunch = true;
-    clientDebugState.updatedAt = Date.now();
-    // 这条日志在四个产品都会走，不能写死某个产品名；具体是哪个客户端由行首的 [client=…] 给。
-    log('[cdp] 检测到客户端进程在运行但调试端口不可达 疑似官方自动更新后重启 请在状态页一键恢复');
-  }
-  return clientDebugState;
-}
-// __wbsClientDebugStateBlockEnd
 
 function safeClientRunning() {
   try {
@@ -7562,147 +6407,7 @@ function startClientRunningMonitor() {
   refreshClientRunning().catch(() => {}).finally(schedule);
 }
 
-async function cdpLoop() {
-  for (;;) {
-    if (!cdp.connected) {
-      try {
-        await connectCdp();
-      } catch (e) {
-        log(`[cdp] 连接异常: ${e.message}`);
-      }
-    }
-    // [客户端调试端口丢失检测] WorkBuddy 官方自动更新器装完更新会自行重启应用，
-    // 新进程不再带 --remote-debugging-port：此时进程在跑、CDP 永远连不上，
-    // 表现为右下角机器人按钮消失且无任何可操作的提示。这里只做检测与状态暴露，
-    // 不静默杀进程；恢复由用户在状态页一键触发（POST /api/client/relaunch）。
-    try {
-      // clientRunning 已由后台一次性子进程刷新，避免 cdpLoop 周期性阻塞事件循环。
-      updateClientDebugState({ cdpConnected: cdp.connected, cdpReachable: cdp.endpointReachable, clientRunning: clientRunningState.value });
-    } catch (e) {
-      log(`[cdp] 客户端状态探测异常: ${e.message}`);
-    }
-    // [CodeBuddy IDE 状态栏] IDE 主窗口浮层独立于主连接扫描注入（详见 ideSyncScan）
-    ideSyncScan().catch((e) => log(`[cdp-ide] IDE 扫描异常: ${e.message}`));
-    await new Promise((r) => setTimeout(r, CDP_RECONNECT_MS));
-  }
-}
-
-async function reloadWorkBuddyPage(options = {}) {
-  if (!cdp.connected) throw new Error('CDP 未连接 无法自动刷新窗口');
-  const withTimeout = (promise, ms, label) => new Promise((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      reject(new Error(label + '超时'));
-    }, ms);
-    promise.then((value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(value);
-    }, (error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(error);
-    });
-  });
-  let frameId = null;
-  try {
-    const tree = await withTimeout(cdpSend('Page.getFrameTree'), 10000, '读取 WorkBuddy 页面状态');
-    frameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
-  } catch (error) {
-    log(`[cdp] 获取主页面 frame 失败 将在页面加载完成后注入: ${error.message}`);
-  }
-  let navigationPlan = null;
-  if (options.account && PROFILE.kind === 'workbuddy') {
-    try {
-      navigationPlan = await withTimeout(readRendererAccountSnapshot(options.account.uid), 10000, '读取切换后的 WorkBuddy 账号');
-    } catch (_) {
-      log('[cdp] 账号快照导航失败 回退页面刷新');
-    }
-  }
-  const pending = armPendingReloadInjection(frameId);
-  try {
-    let navigated = false;
-    if (navigationPlan) {
-      try {
-        const navigation = await withTimeout(cdpSend('Page.navigate', { url: navigationPlan.url }), 10000, '导航 WorkBuddy 页面');
-        if (navigation && navigation.errorText) throw new Error(navigation.errorText);
-        navigated = true;
-      } catch (_) {
-        log('[cdp] 账号快照导航失败 回退页面刷新');
-      }
-    }
-    if (!navigated) {
-      if (options.account && PROFILE.kind === 'workbuddy') {
-        // profile IPC 可能尚未观察到登录文件变化。直接 reload 会再次 hydrate
-        // URL 内旧账号的身份/套餐；清除快照后由官方正常 getAccount 流程恢复。
-        let cleared = false;
-        try {
-          const result = await withTimeout(cdpSend('Runtime.evaluate', {
-            expression: `(function () {
-              var url = new URL(location.href);
-              url.searchParams.delete('accountSnapshot');
-              history.replaceState(history.state, '', url.href);
-              return !new URL(location.href).searchParams.has('accountSnapshot');
-            })()`,
-            returnByValue: true,
-          }), 10000, '清除旧账号快照');
-          cleared = !!(result && !result.exceptionDetails && result.result && result.result.value === true);
-        } catch (_) {}
-        if (!cleared) throw new Error('无法清除旧账号快照 请重新打开 WorkDaddy 后重试切换');
-      }
-      await withTimeout(cdpSend('Page.reload', { ignoreCache: false }), 10000, '刷新 WorkBuddy 页面');
-    }
-    if (options.waitForInjection === false) return true;
-    const mounted = await pending.ready;
-    if (!mounted) log('[cdp] 页面重载后组件未在 5 秒内确认挂载 继续后台流程');
-    return mounted;
-  } catch (error) {
-    settlePendingReloadInjection(pending, false);
-    throw error;
-  }
-}
-
-// WorkBuddy 在创建 renderer 时从 URL 的 accountSnapshot 做首屏 hydrate。
-// Page.reload 会保留旧 URL，因此切账号必须用切换后的实时 profile 生成新地址。
-async function readRendererAccountSnapshot(expectedUid) {
-  const uid = String(expectedUid || '').trim();
-  if (!uid) throw new Error('切换账号缺少 uid');
-  const result = await cdpSend('Runtime.evaluate', {
-    expression: `(async function () {
-      var profile = null;
-      try {
-        var account = globalThis.wb && globalThis.wb.account;
-        if (account && typeof account.profile === 'function') profile = await account.profile();
-      } catch (_) {}
-      if (!profile || typeof profile !== 'object') return { error: 'profile-unavailable' };
-      var value = String(profile.uid || '').trim();
-      if (!value) return { error: 'profile-missing-uid' };
-      return { uid: value, nickname: profile.nickname, type: profile.type,
-        editionType: profile.editionType, enterpriseId: profile.enterpriseId,
-        enterpriseName: profile.enterpriseName, enterpriseUserName: profile.enterpriseUserName,
-        avatarUrl: profile.avatarUrl, isPro: profile.isPro, isAdmin: profile.isAdmin,
-        oneidAccountId: profile.oneidAccountId, enableArdotDesign: profile.enableArdotDesign,
-        showDefaultPermission: profile.showDefaultPermission, href: location.href };
-    })()`,
-    awaitPromise: true, returnByValue: true,
-  });
-  const profile = result && result.result && result.result.value;
-  if (!profile || profile.error || accountIdentity(profile) !== uid) throw new Error('切换后的客户端账号未就绪');
-  if (typeof profile.nickname !== 'string' || typeof profile.type !== 'string' || typeof profile.href !== 'string') {
-    throw new Error('切换后的客户端账号资料不完整');
-  }
-  const snapshot = { version: 1, uid: String(profile.uid), nickname: profile.nickname, type: profile.type, savedAt: Date.now() };
-  for (const key of ['editionType', 'enterpriseId', 'enterpriseName', 'enterpriseUserName', 'avatarUrl', 'isPro', 'isAdmin', 'oneidAccountId', 'enableArdotDesign', 'showDefaultPermission']) {
-    if (profile[key] !== undefined && profile[key] !== null) snapshot[key] = profile[key];
-  }
-  const url = new URL(profile.href);
-  url.searchParams.set('accountSnapshot', encodeURIComponent(JSON.stringify(snapshot)));
-  return { snapshot, url: url.href };
-}
+async function reloadWorkBuddyPage() { return true; }
 
 const WORKBUDDY_TARGET = IS_WIN ? null : readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id });
 // 三平台的应用标识（WORKBUDDY_BINARY 用于 pgrep/pkill 精确匹配与直接启动）：
@@ -8211,7 +6916,7 @@ async function quitWorkBuddy() {
   }
 }
 
-/** 探测 WorkDaddy.app 位置（macOS 专用：退出登录后打开它，由其 launcher 以 CDP 模式重启 WorkBuddy 并注入组件） */
+/** 探测 WorkDaddy.app 位置（macOS 专用：退出登录后打开它，由其 launcher 重启 WorkBuddy） */
 function findWorkDaddyApp() {
   if (!IS_MAC) return null;
   const appPackageName = WORKDADDY_INSTALL_NAME + '.app';
@@ -8263,13 +6968,10 @@ function resolveLinuxLaunchTarget() {
 }
 
 /** 重新启动 WorkBuddy：macOS 优先走 WorkDaddy.app launcher；Windows 直接带 CDP 参数重启 exe */
+/** 重新启动客户端进程（不再附加任何远程调试端口参数） */
 function relaunchWorkBuddy() {
   return (async () => {
-    const port = await selectCdpPort(log);
-    // Linux 与 Windows 都支持「直接带 --remote-debugging-port 启动主程序」；
-    // 只有 macOS 因为 .app 包与登录自启的限制才需要绕道 WorkDaddy.app launcher。
     if (IS_WIN || IS_LINUX) {
-      const environmentMode = !!(PROFILE.cdp && PROFILE.cdp.mode === 'environment');
       let command = '';
       let viaLauncher = false;
       if (IS_LINUX) {
@@ -8281,26 +6983,21 @@ function relaunchWorkBuddy() {
         command = resolveWorkBuddyBinary();
         if (!command) throw new Error('未找到 WorkBuddy 可执行文件 WorkBuddy.exe 可用环境变量 WBSWITCH_WORKBUDDY_BIN 指定');
       }
-      // 日志用 ASCII 标记（非用户可见文案，无需进 i18n 词典）
-      log(`[logout] 以 ${environmentMode ? '环境变量' : '命令行参数'} CDP=${port} 重启 WorkBuddy: ${command}${viaLauncher ? ' [via launcher]' : ''}`);
+      log(`[logout] 重启客户端: ${command}${viaLauncher ? ' [via launcher]' : ''}`);
       if (IS_WIN) await runPendingClientTempCleanup(DATA_DIR, PROFILE, {
         isStopped: () => verifiedWindowsWorkBuddyProcesses(command).length === 0,
       });
       const childEnv = getWorkBuddyLaunchEnv(PROFILE, DATA_DIR, process.platform, process.env);
-      if (environmentMode) childEnv.WORKBUDDY_REMOTE_DEBUGGING_PORT = String(port);
       if (viaLauncher) {
         // 关键：启动器要用它自己环境的 $HOME 反推真实家目录，必须还原真实 HOME
         const launcherHome = resolveLauncherHome(command);
         if (launcherHome) childEnv.HOME = launcherHome;
       }
-      const args = environmentMode ? [] : [`--remote-debugging-port=${port}`, ...(PROFILE.nativeDebugPort ? [`--inspect=127.0.0.1:${PROFILE.nativeDebugPort}`] : [])];
+      const args = [...(PROFILE.nativeDebugPort ? [`--inspect=127.0.0.1:${PROFILE.nativeDebugPort}`] : [])];
       args.push(...getClientLaunchArgs(DATA_DIR, PROFILE.id, process.platform));
       const child = spawn(command, args, {
         detached: true,
         stdio: 'ignore',
-        // WorkBuddy 是 GUI 程序：windowsHide:true 会把 STARTUPINFO.wShowWindow 置为 SW_HIDE，
-        // Electron 主窗口走 ShowWindow(SW_SHOWDEFAULT) 会继承该值，导致重启后主窗口隐藏启动、
-        // 只剩托盘图标。与 win-launcher.js 的冷启动路径保持一致（那里的注释早已说明此坑）。
         windowsHide: false,
         env: childEnv,
       });
@@ -8310,7 +7007,6 @@ function relaunchWorkBuddy() {
       });
       child.unref();
       if (!IS_WIN) return;
-      // 窗口创建可能晚于 CDP/进程就绪，重复几次恢复，仍不影响重启流程本身。
       for (let attempt = 0; attempt < 5; attempt++) {
         await sleep(1000);
         await restoreWorkBuddyWindow(child.pid);
@@ -8331,8 +7027,8 @@ function relaunchWorkBuddy() {
     if (!fs.existsSync(WORKBUDDY_BINARY)) {
       throw new Error(`未找到 WorkBuddy 可执行文件: ${WORKBUDDY_BINARY}`);
     }
-    log(`[logout] 未找到 WorkDaddy.app 直接重新启动 WorkBuddy 带 CDP 端口 ${port}`);
-    const child = spawn(WORKBUDDY_BINARY, [`--remote-debugging-port=${port}`, ...(PROFILE.nativeDebugPort ? [`--inspect=127.0.0.1:${PROFILE.nativeDebugPort}`] : [])], {
+    log('[logout] 未找到 WorkDaddy.app 直接重新启动 WorkBuddy');
+    const child = spawn(WORKBUDDY_BINARY, [...(PROFILE.nativeDebugPort ? [`--inspect=127.0.0.1:${PROFILE.nativeDebugPort}`] : [])], {
       detached: true,
       stdio: 'ignore',
     });
@@ -8342,85 +7038,6 @@ function relaunchWorkBuddy() {
     });
     child.unref();
   })();
-}
-
-/**
- * 通过 CDP 在 WorkBuddy 渲染进程里查找/点击元素（trusted 事件，可靠触发应用业务）
- *
- * 策略：先 Runtime.evaluate 找元素 + 获取视口坐标（必要时 scrollIntoView），
- * 再用 Input.dispatchMouseEvent 发送真实鼠标事件，绕过业务代码对 event.isTrusted 的检查。
- */
-async function clickByText(text, { tag = null, exact = false } = {}) {
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  const escaped = String(text).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-  const tags = tag ? `self::${tag}` : "self::button or self::a or @role='button'";
-  const contains = exact ? 'text()' : 'normalize-space(.)';
-  const cmp = exact ? '=' : 'contains';
-  // 精确匹配：限定为 button/a/role=button；尺寸合理（按钮不会全屏）；文字短
-  const expr = `(function(){
-    try {
-      var xpath = "//*[" + ${JSON.stringify(tags)} + "][" + ${JSON.stringify(cmp)} + "(" + ${JSON.stringify(contains)} + ", '" + ${JSON.stringify(escaped)} + "')]";
-      var r = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-      for (var i = 0; i < r.snapshotLength; i++) {
-        var el = r.snapshotItem(i);
-        var cs = getComputedStyle(el);
-        if (cs.visibility === 'hidden' || cs.display === 'none') continue;
-        var b = el.getBoundingClientRect();
-        if (b.width <= 0 || b.height <= 0) continue;
-        if (b.width > 400 || b.height > 200) continue; // 全屏容器忽略
-        var txt = (el.textContent || '').trim();
-        if (txt.length > 40) continue; // 按钮文字一般 < 40 字
-        try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch(_) {}
-        var b2 = el.getBoundingClientRect();
-        return {
-          x: b2.x + b2.width / 2,
-          y: b2.y + b2.height / 2,
-          w: b2.width,
-          h: b2.height,
-          tag: el.tagName,
-          text: txt,
-          xpath: xpath,
-        };
-      }
-      return null;
-    } catch (e) { return { error: String(e) }; }
-  })()`;
-  const r = await cdpSend('Runtime.evaluate', { expression: expr, returnByValue: true });
-  const found = r.result && r.result.value;
-  if (!found) throw new Error('未找到元素');
-  if (found.error) throw new Error('查找异常: ' + found.error);
-  // 记录点击前的页面焦点、视口和目标坐标；不改变点击行为。
-  await cdpFocusDiagnostics('clickByText:before-mouse', { text: String(text), tag, exact, found });
-  // 用 Input 事件模拟真实鼠标点击（trusted）
-  await cdpMouseClick('clickByText:' + String(text), found.x, found.y, { tag, exact, found });
-  return found;
-}
-
-async function findByText(text, { tag = null, exact = false } = {}) {
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  const escaped = String(text).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-  const tags = tag ? `self::${tag}` : "self::button or self::a or @role='button'";
-  const contains = exact ? 'text()' : 'normalize-space(.)';
-  const cmp = exact ? '=' : 'contains';
-  const expr = `(function(){
-    try {
-      var xpath = "//*[" + ${JSON.stringify(tags)} + "][" + ${JSON.stringify(cmp)} + "(" + ${JSON.stringify(contains)} + ", '" + ${JSON.stringify(escaped)} + "')]";
-      var r = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-      var out = [];
-      for (var i = 0; i < r.snapshotLength; i++) {
-        var el = r.snapshotItem(i);
-        var cs = getComputedStyle(el);
-        var b = el.getBoundingClientRect();
-        if (b.width > 400 || b.height > 200) continue;
-        var txt = (el.textContent || '').trim();
-        if (txt.length > 40) continue;
-        out.push({ tag: el.tagName, text: txt.slice(0,40), visible: cs.visibility!=='hidden'&&cs.display!=='none', w: Math.round(b.width), h: Math.round(b.height), x: Math.round(b.x), y: Math.round(b.y) });
-      }
-      return { xpath: xpath, count: out.length, items: out };
-    } catch (e) { return { error: String(e) }; }
-  })()`;
-  const r = await cdpSend('Runtime.evaluate', { expression: expr, returnByValue: true });
-  return r.result && r.result.value;
 }
 
 /* ================= 自动领取积分（轮询点击"立即领取"） ================= */
@@ -8446,27 +7063,6 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-/** 等待页面加载完成（reload 后调用），超时返回 false */
-async function waitPageLoaded(timeoutMs = 6000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await cdpSend('Runtime.evaluate', {
-        expression: 'document.readyState',
-        returnByValue: true,
-      });
-      if (r.result && r.result.value === 'complete') return true;
-    } catch (_) {
-      /* 页面正在导航，忽略 */
-    }
-    await sleep(200);
-  }
-  return false;
-}
-
-/** 找出页面上所有匹配文字、可见、尺寸合理的可点击元素中心坐标。
- *  兼容：shadow DOM、同域 iframe、aria-label/title、React/Vue 事件绑定。
- */
 /* ================= 积分自动领取（直接调接口，带每日缓存） ================= */
 
 const CHECKIN_CACHE_FILE = path.join(DATA_DIR, 'checkin-cache.json');
@@ -8610,7 +7206,7 @@ async function refreshRejectedAccountTokenReport(uid) {
     const result = await refreshAccountBackupToken(uid, { force: true });
     if (!result || result.error || !result.root) {
       // 未真正发起换发（切号中/静默期/并发锁/读不出等）是瞬态，不能把账号判成被吊销。
-      const transientReasons = ['switch-in-progress', 'rotation-grace', 'chain-locked', 'live-session', 'live-unreadable', 'peer-newer', 'not-due'];
+      const transientReasons = ['switch-in-progress', 'rotation-grace', 'chain-locked', 'live-session', 'live-unreadable', 'peer-newer', 'not-due', 'host-logged-out'];
       const transient = !!(result && (result.skipped === true || transientReasons.includes(String(result.reason || '')))
         && !result.error);
       return { token: '', rejected: !transient, transient, reason: (result && result.reason) || (result && result.error) || 'refresh-failed' };
@@ -8680,7 +7276,6 @@ const dailyProgressCache = createDailyProgressCache(async (uid) => {
   }));
 });
 const automationRuns = new Map();
-let completionReportRunning = false;
 const automationStateFile = () => path.join(DATA_DIR, 'automation-state.json');
 function readAutomationState() {
   try { const value = JSON.parse(fs.readFileSync(automationStateFile(), 'utf8')); return value && typeof value === 'object' ? value : {}; } catch (_) { return {}; }
@@ -8690,145 +7285,6 @@ function writeAutomationState(value) {
   const tmp = file + '.tmp-' + process.pid;
   fs.writeFileSync(tmp, JSON.stringify(value || {}, null, 2) + '\n', { mode: 0o600 });
   fs.renameSync(tmp, file);
-}
-async function automationAccountStatus(account, fields) {
-  const target = account || currentAccount();
-  if (!target || !target.uid) throw new Error('没有可用账号');
-  const file = accountBackupFile(target.uid);
-  if (!fs.existsSync(file)) throw new Error('账号备份不存在');
-  const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(file, 'utf8'))); // [wd-compat]
-  const auth = raw && raw.auth && typeof raw.auth === 'object' ? raw.auth : {};
-  const result = { uid: target.uid, isPrimary: primaryAccountStore.get() === target.uid, checkin: {}, activity: {}, credits: {} };
-  // 能力矩阵：国际版没有签到和成长服务，默认字段收窄为积分，避免调用不存在的接口。
-  const supportsCheckin = !(PROFILE.capabilities && PROFILE.capabilities.checkin === false);
-  const supportsGrowth = !(PROFILE.capabilities && PROFILE.capabilities.growthDaily === false);
-  const defaultFields = [];
-  if (supportsCheckin) defaultFields.push('checkin.today');
-  if (supportsGrowth) defaultFields.push('activity.today');
-  if (!defaultFields.length) defaultFields.push('credits');
-  const wanted = Array.isArray(fields) && fields.length ? fields : defaultFields;
-  if (wanted.includes('checkin.today') && supportsCheckin) {
-    const today = todayStr();
-    let mark = null;
-    try { mark = await CREDIT_USAGE_STORE.getDailyCheckin(target.uid, today); } catch (_) {}
-    const cache = loadCheckinCache();
-    const hit = mark || cache[target.uid];
-    result.checkin = { today: !!(hit && hit.date === today && hit.ok && (hit.verified === true || classifyCheckinResult({ httpOk: true, code: hit.code, message: hit.message }).ok)), verified: !!(hit && hit.date === today && hit.verified === true), source: mark ? 'sqlite' : 'cache' };
-  }
-  if (wanted.includes('activity.today') && supportsGrowth) {
-    const token = wdCompatAuthToken(auth);
-    if (!token) throw new Error('备份中无 accessToken');
-    result.activity = Object.assign({ source: 'server' }, await fetchGrowthTodayActive(token, {
-      apiHost: typeof apiHostForToken === 'function' ? apiHostForToken(token, PROFILE.apiHost) : PROFILE.apiHost,
-    }));
-  }
-  if (wanted.includes('activity.streak') && supportsGrowth) {
-    const streak = await growthStreakCache.get(target.uid);
-    result.activity.streak = { days: Number.isFinite(streak && streak.days) ? streak.days : null, status: streak && streak.status || 'unavailable' };
-  }
-  if (wanted.includes('credits')) {
-    const token = wdCompatAuthToken(auth);
-    if (!token) throw new Error('备份中无 accessToken');
-    const credits = await fetchCredits(token, raw.account || {});
-    result.credits = { total: credits.credits, unlimited: !!credits.unlimited, cycleResetTime: credits.cycleResetTime || null };
-  }
-  return result;
-}
-function automationDeepLocatorExpression(locator) {
-  if (Array.isArray(locator)) return `(function(){var candidates=[${locator.map(automationDeepLocatorExpression).join(',')}].filter(Boolean);return candidates.find(function(el){var r=el.getBoundingClientRect();var cs=el.ownerDocument.defaultView.getComputedStyle(el);return r.width>0&&r.height>0&&cs.display!=='none'&&cs.visibility!=='hidden'})||candidates[0]||null})()`;
-  const l = locator && typeof locator === 'object' ? locator : {};
-  const kind = JSON.stringify(String(l.kind || 'css'));
-  const value = JSON.stringify(String(l.value || ''));
-  return `(function(){
-    var kind=${kind};var value=${value};var preferVisible=${l.visible === true};var roots=[document];var seen=new Set(roots);
-    for(var ri=0;ri<roots.length&&ri<200;ri++){
-      var root=roots[ri];var elements=[];try{elements=Array.from(root.querySelectorAll('*'))}catch(_){}
-      for(var ei=0;ei<elements.length;ei++){
-        var element=elements[ei];
-        if(element.shadowRoot&&!seen.has(element.shadowRoot)){seen.add(element.shadowRoot);roots.push(element.shadowRoot)}
-        if(element.tagName==='IFRAME'){try{var frameDocument=element.contentDocument;if(frameDocument&&!seen.has(frameDocument)){seen.add(frameDocument);roots.push(frameDocument)}}catch(_){}}
-      }
-    }
-    function first(selector){var fallback=null;for(var i=0;i<roots.length;i++){try{
-      if(!preferVisible){var found=roots[i].querySelector(selector);if(found)return found;continue}
-      var matches=roots[i].querySelectorAll(selector);
-      for(var j=0;j<matches.length;j++){var el=matches[j];if(!fallback)fallback=el;var r=el.getBoundingClientRect();var cs=getComputedStyle(el);if(r.width>0&&r.height>0&&cs.display!=='none'&&cs.visibility!=='hidden')return el}
-    }catch(_){}}return fallback}
-    function choose(matches){if(!preferVisible)return matches[0]||null;return matches.find(function(el){var r=el.getBoundingClientRect();var cs=el.ownerDocument.defaultView.getComputedStyle(el);return r.width>0&&r.height>0&&cs.display!=='none'&&cs.visibility!=='hidden'})||matches[0]||null}
-    function firstByAttribute(name){var matches=[];for(var i=0;i<roots.length;i++){var all=[];try{all=roots[i].querySelectorAll('['+name+']')}catch(_){}for(var j=0;j<all.length;j++){if((all[j].getAttribute(name)||'')===value)matches.push(all[j])}}return choose(matches)}
-    if(kind==='xpath'){var matches=[];for(var xi=0;xi<roots.length;xi++){try{var doc=roots[xi].ownerDocument||roots[xi];var match=doc.evaluate(value,roots[xi],null,7,null);for(var xj=0;xj<match.snapshotLength;xj++)matches.push(match.snapshotItem(xj))}catch(_){}}return choose(matches)}
-    if(kind==='text'){var matches=[];for(var ti=0;ti<roots.length;ti++){var candidates=[];try{candidates=roots[ti].querySelectorAll('button,a,[role="button"],input,textarea,[contenteditable="true"]')}catch(_){}for(var ci=0;ci<candidates.length;ci++){var text=(candidates[ci].innerText||candidates[ci].textContent||candidates[ci].value||'').trim();if(text.includes(value))matches.push(candidates[ci])}}return choose(matches)}
-    if(kind==='ariaLabel')return firstByAttribute('aria-label');
-    if(kind==='placeholder')return firstByAttribute('placeholder');
-    if(kind==='role')return firstByAttribute('role');
-    if(kind==='attribute')return first('['+value+']');
-    return first(value);
-  })()`;
-}
-async function automationDomAction(op, locator, detail) {
-  const assertActive = () => { if (detail && detail.isCancelled && detail.isCancelled()) throw new Error('任务已停止'); };
-  assertActive();
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  const expr = automationDeepLocatorExpression(locator);
-  const attribute = JSON.stringify(String(detail && (detail.attribute || detail.until && detail.until.attribute) || ''));
-  const inspect = `(function(){var el=${expr};if(!el)return null;var r=el.getBoundingClientRect();var cs=getComputedStyle(el);var blocked=false;
-    if(${op === 'dom.click' || op === 'dom.wait'}){var root=el.getRootNode();var hit=root.elementFromPoint(r.x+r.width/2,r.y+r.height/2);blocked=!hit||!(hit===el||el.contains(hit))||el.disabled===true||el.getAttribute('aria-disabled')==='true';}
-    return {inFrame:el.ownerDocument!==document,editable:el.isContentEditable||/^(INPUT|TEXTAREA)$/.test(el.tagName),x:r.x,y:r.y,w:r.width,h:r.height,blocked:blocked,visible:cs.display!=='none'&&cs.visibility!=='hidden'&&r.width>0&&r.height>0,text:(el.innerText||el.textContent||el.value||'').trim().slice(0,100000),value:el.value||'',attribute:el.getAttribute(${attribute})}})()`;
-  const read = async () => {
-    assertActive();
-    const r = await cdpSend('Runtime.evaluate', { expression: inspect, returnByValue: true });
-    assertActive();
-    if (r && r.exceptionDetails) throw new Error('DOM locator evaluation failed: ' + String(r.exceptionDetails.text || 'unknown error'));
-    return r && r.result && r.result.value;
-  };
-  if (op === 'dom.wait' && detail && detail.until) {
-    const timeout = Math.min(300000, Math.max(100, Number(detail.timeoutMs) || 10000)); const started = Date.now();
-    while (Date.now() - started < timeout) {
-      const item = await read();
-      // 关闭后节点通常直接移除；不存在同样满足 hidden，不能一直等到超时。
-      const until = detail.until;
-      const matched = until.state === 'hidden' ? !item || !item.visible : until.state === 'attached' ? !!item : until.state === 'detached' ? !item : !!item && item.visible &&
-        (until.state !== 'clickable' || !item.blocked) && (until.text == null || item.text.includes(String(until.text))) && (until.attribute == null || item.attribute === String(until.value == null ? '' : until.value));
-      if (matched) return item || { visible: false };
-      await cancellableWait(100, detail.isCancelled);
-    }
-    throw new Error('等待页面元素超时');
-  }
-  if (op === 'dom.wait') { await new Promise((resolve) => setTimeout(resolve, Math.min(300000, Math.max(0, Number(detail && detail.seconds) * 1000 || 0)))); return { ok: true }; }
-  const found = await read();
-  if (!found) throw new Error('未找到页面元素');
-  if (op === 'dom.find') return found;
-  if (op === 'dom.readText') return found.text;
-  if (op === 'dom.readAttribute') return found.attribute;
-  if (found.inFrame) throw new Error('暂不支持 iframe 内的输入或点击 请使用主页面定位器');
-  if (op === 'dom.clear' && !found.editable) throw new Error('目标不是可编辑输入框');
-  if (!found.visible) throw new Error('页面元素不可见');
-  if (op === 'dom.click') {
-    assertActive();
-    if (found.blocked) throw new Error('页面元素被遮挡或禁用 稍后重试');
-    const x = found.x + found.w / 2; const y = found.y + found.h / 2;
-    const locators = Array.isArray(locator) ? locator : [locator];
-    const locatorLabel = locators.map((item) => item && item.value || '').filter(Boolean).join(' | ');
-    await cdpMouseClick('dom.click:' + locatorLabel, x, y, { op, found }, { skipMove: locators.some((item) => item && item.visible === true) });
-    return found;
-  }
-  const focus = `(function(){var el=${expr};if(!el)return false;el.focus();return true})()`;
-  const focused = await cdpSend('Runtime.evaluate', { expression: focus, returnByValue: true });
-  assertActive();
-  if (!(focused && focused.result && focused.result.value)) throw new Error('无法聚焦页面元素');
-  if (op === 'dom.clear') {
-    // Chromium editing commands support input, textarea and rich contenteditable,
-    // without synthesizing macOS menu shortcuts (the historical About-window bug).
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', commands: ['selectAll'] });
-    assertActive();
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace' });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace' });
-    const empty = await read();
-    if (empty && (empty.value || empty.text)) throw new Error('输入框未确认清空');
-  }
-  if (op === 'dom.type') await cdpSend('Input.insertText', { text: String(detail && detail.text || '') });
-  if (op === 'dom.press') { const key = String(detail && detail.key || 'Enter'); await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key }); await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key }); }
-  return { ok: true };
 }
 async function automationHttpRequest(request, account) {
   const url = new URL(String(request.url || ''));
@@ -8856,94 +7312,42 @@ async function automationHttpRequest(request, account) {
 }
 function automationPublicRun(run) { return { id: run.id, taskId: run.taskId, status: run.status, phase: run.phase || 'executing', sync: run.sync || null, stopRequested: !!run.stopRequested, startedAt: run.startedAt, finishedAt: run.finishedAt || 0, error: run.error || '', failureStage: run.failureStage || '', failureReason: run.failureReason || '', logs: run.logs, result: run.result || null }; }
 
-// 自动化运行前收拢 WorkDaddy 面板「窗口」，避免其 contenteditable/悬浮层与 WorkBuddy 原生
-// composer 抢焦点或遮挡，导致任务把提示词键入到 WorkDaddy 面板输入框 / 点不到官方发送按钮
-// （用户实测：面板开着任务发不出去，关了才行）。
-// 实现：不注入 <style> 硬改 display（老板 09-07：旧法会连 FAB 一起藏 / 破坏面板 DOM 状态），
-// 而是 dispatch 事件让 inject 走「点关闭按钮」同一条 setOpen(false) —— 等价于点一次面板关闭。
-// 运行结束若运行前面板本是展开的，再走「点机器人按钮」同一条 setOpen(true) 恢复。全程可逆。
-function automationPanelSetInputActive(active) {
-  automationInputActive = !!active;
-  if (!cdp.connected) return active ? Promise.reject(new Error('CDP 未连接')) : Promise.resolve();
-  return cdpSend('Runtime.evaluate', {
-    expression: `window.__wbsAutomationInputActive=${!!active};${active ? "window.dispatchEvent(new CustomEvent('workdaddy:panel-open',{detail:{open:false,automation:true}}));" : ''}`,
-    returnByValue: false,
-  }).then((result) => {
-    if (result && result.exceptionDetails) throw new Error('无法关闭面板 请重试');
-  });
-}
-
-function automationPanelSetOpen(open) {
-  if (!cdp.connected) return Promise.resolve(false);
-  return cdpSend('Runtime.evaluate', {
-    expression: `window.dispatchEvent(new CustomEvent('workdaddy:panel-open',{detail:{open:${!!open},automation:true}}))`,
-    returnByValue: false,
-  }).then(() => true).catch(() => false);
-}
-// 读当前面板是否展开（.wbs-panel 是否带 .show，且视觉可见）
-function automationPanelIsOpen() {
-  if (!cdp.connected) return Promise.resolve(false);
-  return cdpSend('Runtime.evaluate', {
-    expression: `(function(){try{var p=document.querySelector('.wbs-root .wbs-panel');if(!p)return false;var r=p.getBoundingClientRect();return p.classList.contains('show')&&r.width>0&&r.height>0;}catch(e){return false}})()`,
-    returnByValue: true,
-  }).then((r) => !!(r && r.result && r.result.value)).catch(() => false);
-}
-// 清理历史遗留的「运行期间隐藏面板」临时 <style>（1.1.73 及更早版本用过 wbs-auto-hide-ui；
-// daemon 重启/运行中断可能残留，页面会一直面板不可见）。无 tag 时是 no-op，不影响面板开合状态。
-function automationClearStaleHideTag() {
-  if (!cdp.connected) return Promise.resolve();
-  return cdpSend('Runtime.evaluate', {
-    expression: `(function(){var h=document.getElementById('wbs-auto-hide-ui');if(h){h.remove();return true}return false})()`,
-    returnByValue: false,
-  }).catch(() => {});
-}
-
-/** CDP 探测当前会话「最后一条完整 assistant 回复」：
- *  用不可见完成标记（结尾零宽字符 / [wbs-reply-done] 行）判定回复是否真正结束，
- *  不再依赖 5.5.3 已删除的 .cb-assistant-message。消息列表容器取 5.5.3 的
- *  .cr-message-list / .cr-conversation-timeline，assistant 块过滤 loading。
- *  返回值 { lastText, lastDone, rowCount } */
-function automationMarkerProbeExpression() {
-  return '(function(){try{' +
-    'function visible(e){if(!e)return false;var r=e.getBoundingClientRect();return r.width>0&&r.height>0}' +
-    'function hasMarker(t){if(!t)return false;var ts=t.replace(/[ \\t\\r\\n\\f\\v\\u00A0]+$/,\'\');if(!ts)return false;' +
-      'if(ts.slice(-3)===\'\\u200B\\u200B\\u2060\')return true;' +
-      'if(/[\\u200B\\u200C\\u200D\\u2060\\uFEFF]$/.test(ts))return true;' +
-      'if(/(^|\\n)\\s*\\[wbs-reply-done\\]:/im.test(ts))return true;return false}' +
-    'var list=document.querySelector(\'.cr-message-list,.cr-conversation-timeline,.conversation-timeline\')||document;' +
-    'var rows=[];try{rows=Array.from(list.querySelectorAll(\'[class*="assistant-message"],[class*="_assistantMessage_"]\')).filter(visible)}catch(e){}' +
-    'var last=null;for(var i=rows.length-1;i>=0;i--){var c=typeof rows[i].className===\'string\'?rows[i].className:\'\';if(/loading/i.test(c))continue;' +
-      'var t=\'\';try{t=(rows[i].innerText||rows[i].textContent||\'\').replace(/[\\s\\u00A0]+$/,\'\')}catch(e){continue}if(!t)continue;last={text:t};break}' +
-    'return {lastText:last?last.text:\'\',lastDone:last?hasMarker(last.text):false,rowCount:rows.length}' +
-  '}catch(e){return {err:String(e&&e.message||e)}}})()';
-}
-
-async function automationNotifyToast(detail) {
-  if (!cdp.connected) throw new Error('客户端未连接 无法显示通知');
-  const response = await cdpSend('Runtime.evaluate', {
-    expression: `typeof window.__wbsNotifyToast === 'function' ? window.__wbsNotifyToast(${JSON.stringify(detail)}) : null`,
-    returnByValue: true,
-  });
-  if (response.exceptionDetails || !response.result || !response.result.value || !response.result.value.ok) throw new Error('通知组件未就绪');
-  return response.result.value;
-}
 let accountSwitchInProgress = false;
-const ACCOUNT_SYNC_FAILURE_TTL_MS = 30 * 60 * 1000;
 const accountSyncFailures = new Map();
-function getAccountSyncFailure(uid) {
-  const key = String(uid || '');
-  const entry = accountSyncFailures.get(key);
-  if (!entry) return null;
-  if (Date.now() - Number(entry.at || 0) > ACCOUNT_SYNC_FAILURE_TTL_MS) {
-    accountSyncFailures.delete(key);
-    return null;
-  }
-  return entry;
-}
 function isIgnorableAutomationSyncFailure(job) {
   if (!job || job.status === 'done' || !Array.isArray(job.details) || !job.details.length) return false;
   const failed = job.details.filter(item => item && item.status === 'failed');
   return failed.length > 0 && failed.every(item => ['会话消息文件没有消息 未同步', '会话消息文件为空 未同步'].includes(item.error));
+}
+// 独立应用没有调试端口：用运行中的宿主页面自动化任务与目标会话消息文件的最近写入时间判断是否仍在生成。
+function workBuddyStandaloneSessionBusy(sessionIds = []) {
+  if (!STANDALONE_WINDOW) throw new Error('无法确认会话状态 请连接客户端后重试');
+  for (const run of automationRuns.values()) {
+    // 纯 HTTP 内置任务不碰宿主页面 不应把整个账号判成忙而漏掉同步。
+    if (run && run.status === 'running' && !run.standaloneSafe) return true;
+  }
+  const ids = Array.isArray(sessionIds) ? sessionIds.map((id) => String(id || '').trim()).filter(Boolean) : [];
+  const wanted = new Set(ids.map((id) => id + '.jsonl'));
+  const root = path.join(PROFILE.dataRoot || '', 'projects');
+  const cutoff = Date.now() - 8000;
+  const stack = [root];
+  let visited = 0;
+  while (stack.length && visited < 20000) {
+    const dir = stack.pop();
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { continue; }
+    for (const entry of entries) {
+      visited++;
+      if (visited > 20000) break;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { stack.push(full); continue; }
+      if (!/\.jsonl$/i.test(entry.name)) continue;
+      // 按完整文件名精确匹配，避免 id 互为子串或 4000 文件截断造成误判/漏判。
+      if (ids.length && !wanted.has(entry.name)) continue;
+      try { if (fs.statSync(full).mtimeMs >= cutoff) return true; } catch (_) {}
+    }
+  }
+  return false;
 }
 // 会话忙碌时先轮询等待空闲，超时才报错；原实现立即抛错会中止整轮切号。
 const SESSION_SYNC_IDLE_WAIT_MS = 60000;
@@ -8954,18 +7358,9 @@ async function sessionSyncBusy(sessionIds = []) {
     return sessions.some((s) => (!sessionIds.length || sessionIds.includes(s.conversationId)) && ['Working', 'Planning'].includes(s.status));
   }
   if (PROFILE.kind !== 'workbuddy') return false;
-  if (!cdp.connected) throw new Error('无法确认会话状态 请连接客户端后重试');
-  const ids = Array.isArray(sessionIds) ? sessionIds.map((id) => String(id || '').trim()).filter(Boolean) : [];
-  const expression = ids.length
-    ? "typeof window.__wbsSessionsBusy === 'function' ? window.__wbsSessionsBusy(" + JSON.stringify(ids) + ") : (typeof window.__wbsAnySessionBusy === 'function' ? window.__wbsAnySessionBusy() : null)"
-    : "typeof window.__wbsAnySessionBusy === 'function' ? window.__wbsAnySessionBusy() : null";
-  const result = await cdpSend('Runtime.evaluate', {
-    expression,
-    returnByValue: true,
-  });
-  const busy = result && result.result && result.result.value;
-  if (result.exceptionDetails || typeof busy !== 'boolean') throw new Error('无法确认会话状态 请等待面板加载后重试');
-  return busy;
+  // 独立应用不连接宿主页面：直接检查本地会话文件与自动化运行态。
+  if (typeof workBuddyStandaloneSessionBusy === 'function') return workBuddyStandaloneSessionBusy(sessionIds);
+  throw new Error('无法确认会话状态 请连接客户端后重试');
 }
 // options.isCancelled：调用方任务被停止时尽快中断等待；options.timeoutMs / pollMs 供测试覆盖。
 async function assertSessionSyncIdle(sessionIds = [], options = {}) {
@@ -9008,7 +7403,20 @@ async function assertAccountSwitchIdle() {
   return () => { accountSwitchInProgress = false; };
 }
 
-let automationAccountSwitchTail = Promise.resolve();
+/** 切号接口专用的锁等待：前一次切号返回后只剩延迟收尾（通常几百毫秒），期间用户再点
+ *  别的账号时排队等它结束，而不是直接报「账号正在切换」。其它接口仍立即返回忙。 */
+async function acquireAccountSwitchForUser(timeoutMs = 2500) {
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+  for (;;) {
+    try { return await assertAccountSwitchIdle(); }
+    catch (error) {
+      const message = String((error && error.message) || error);
+      if (!/账号正在切换/.test(message) || Date.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
 function assertAutoCopySucceeded(job) {
   if (job && !isIgnorableAutomationSyncFailure(job) && (job.status !== 'done' || job.processed !== job.total || job.failed || job.failedItems || job.partial || job.conflicts)) {
     throw new Error('会话同步未成功完成 已停止自动切换 同步任务 ' + job.id + ' 状态 ' + job.status);
@@ -9031,120 +7439,6 @@ function recordAccountSyncResult(job) {
   }
 }
 
-function automationSwitchProgress(options, phase, job = null) {
-  if (typeof options.onProgress !== 'function') return;
-  options.onProgress({ phase, sync: job ? {
-    jobId: job.id, status: job.status, processed: job.processed, total: job.total,
-    failed: job.failed || 0, conflicts: job.conflicts || 0,
-  } : null });
-}
-
-async function waitAutomationSyncJob(job, options) {
-  // Completion includes worker cleanup. Keep the account lock while writes drain,
-  // even after Stop; releasing it early would let restoration race file commits.
-  let finished = false;
-  job.completion.then(() => { finished = true; });
-  while (!finished) {
-    automationSwitchProgress(options, options.isCancelled && options.isCancelled() ? 'stopping-sync' : 'syncing-sessions', job);
-    await sleep(200);
-  }
-  automationSwitchProgress(options, 'syncing-sessions', job);
-  assertAutoCopySucceeded(job);
-}
-
-async function acquireAutomationAccountSwitch(options) {
-  for (;;) {
-    if (options.isCancelled && options.isCancelled()) throw new Error('任务已停止');
-    const busy = accountSwitchInProgress || autoCopyWorkerRunning || autoCopyQueue.length || sessionCopyLocks.size;
-    if (!busy) {
-      // Check the latest inbound result, not just an empty queue. A failed job
-      // must not silently become permission to switch once its worker stops.
-      const uid = String((currentAccount() || {}).uid || '');
-      assertAutoCopySucceeded(getAccountSyncFailure(uid));
-      let latest = null;
-      for (const job of autoCopyJobs.values()) if (job.targetUid === uid) latest = job;
-      assertAutoCopySucceeded(latest);
-      // No await between the idle check and claiming the synchronous switch lock.
-      return assertAccountSwitchIdle();
-    }
-    const pending = Array.from(autoCopyJobs.values()).find(job => job.status === 'queued' || job.status === 'running');
-    automationSwitchProgress(options, 'waiting-sync', pending);
-    await sleep(200);
-  }
-}
-
-function automationSwitchAccount(account, options = {}) {
-  const target = account && typeof account === 'object' ? account : { uid: String(account || '').trim() };
-  const run = automationAccountSwitchTail.then(async () => {
-    const uid = String(target.uid || '').trim();
-    if (!uid) throw new Error('账号切换缺少 uid');
-    const releaseAccountSwitch = await acquireAutomationAccountSwitch(options);
-    let releaseRendererReload = null;
-    try {
-      if (options.isCancelled && options.isCancelled()) throw new Error('任务已停止');
-      const active = currentAccount();
-      const sourceUid = String(active && active.uid || '');
-      if (active && active.uid === uid) return { ok: true, uid, switched: false };
-      automationSwitchProgress(options, options.restore ? 'restoring-account' : 'switching-account');
-      releaseRendererReload = beginRendererReloadPriority();
-      await preserveAccountSwitchTheme(uid);
-      if (options.isCancelled && options.isCancelled()) throw new Error('任务已停止');
-      await alignOfficialAutomationWatermark(sourceUid, uid);
-      if (options.isCancelled && options.isCancelled()) throw new Error('任务已停止');
-      const acct = await switchAccountForProfile(uid);
-      let automationSync = { enabled: false, copied: 0, skipped: 0, total: 0 };
-      let officialAutomationSync = { enabled: false, copied: 0, skipped: 0, total: 0 };
-      if (!sourceUid && typeof automationSyncEnabled === 'function' && automationSyncEnabled()) {
-        log('[automation-switch] 当前账号未识别 跳过定时任务与会话同步');
-      }
-      if (sourceUid && sourceUid !== uid && typeof automationSyncEnabled === 'function' && automationSyncEnabled()) {
-        automationSync.enabled = true;
-        try { Object.assign(automationSync, syncAccountAutomations(sourceUid, uid)); }
-        catch (error) { automationSync.error = '定时任务同步失败'; log(`[automation-switch] 定时任务同步失败: ${error.message}`); }
-        officialAutomationSync.enabled = true;
-        try { Object.assign(officialAutomationSync, await syncOfficialAccountAutomations(sourceUid, uid)); }
-        catch (error) { officialAutomationSync.error = '官方定时任务同步失败'; log(`[automation-switch] 官方定时任务同步失败: ${error.message}`); }
-      }
-      pendingAutomationAccountSwitch = { account: { uid: acct.uid, nickname: acct.nickname } };
-      const mounted = await reloadWorkBuddyPage({ account: acct });
-      // 页面未在超时内确认挂载时不能派发 pageReady：既会在空白页启动任务，又会用
-      // 当前 navigationSerial 占住去重键，导致真实加载后的事件被忽略。这里保留
-      // pendingAutomationAccountSwitch，交给后续真实 Page.loadEventFired 补发。
-      if (mounted && pendingAutomationAccountSwitch) {
-        const switchEvent = pendingAutomationAccountSwitch;
-        pendingAutomationAccountSwitch = null;
-        dispatchAutomationEvent('pageReady', { navigationSerial: mainFrameNavigationSerial, source: 'automation-account-switch', account: switchEvent.account });
-      }
-      const rules = sourceUid ? getAutoCopyRules(DATA_DIR, sourceUid) : {};
-      let job = null;
-      if (!sharedSessionPoolEnabled() && hasRunnableAutoCopy(rules)) {
-        job = startAutoCopyJob(sourceUid, uid, [], { sourceName: active.nickname, targetName: acct.nickname });
-      }
-      // Sync yields to reload priority: release it before awaiting the job.
-      releaseRendererReload();
-      releaseRendererReload = null;
-      if (job) await waitAutomationSyncJob(job, options);
-      if (options.isCancelled && options.isCancelled()) throw new Error('任务已停止');
-      return { ok: true, uid: acct.uid, nickname: acct.nickname, switched: true, syncJobId: job ? job.id : null, automationSync, officialAutomationSync,
-        sharedPoolMigration: acct.sharedPoolMigration || null, sharedPoolMigrationError: acct.sharedPoolMigrationError || '' };
-    } catch (error) {
-      pendingAutomationAccountSwitch = null;
-      throw error;
-    } finally {
-      if (releaseRendererReload) releaseRendererReload();
-      releaseAccountSwitch();
-      automationSwitchProgress(options, 'executing');
-    }
-  });
-  automationAccountSwitchTail = run.catch(() => {});
-  return run;
-}
-function automationNotificationNamespace(task, runId) {
-  // Navigation-scoped popup cleanup is intentionally restartable. Its success
-  // notices describe the popup, so a task-level namespace lets a repeated page
-  // navigation update the existing toast instead of stacking another copy.
-  return taskIsPassiveCleanup(task) ? 'automation-task:' + task.id : 'automation:' + runId;
-}
 // ---- 自动化会话保留（#60）----
 // 自动化任务的 session.create 每跑一次就新建一个会话，按小时轮询时会在会话页
 // 堆出成百条「任务名 + 一行提示词」。面板可以设置只保留最近 0-5 次：运行结束
@@ -9565,7 +7859,19 @@ async function findShellSessionIds(rows) {
 }
 
 function startAutomationRun(task, event = null) {
-  if (event && (event.navigationSerial == null || event.pageSessionId == null)) event = { ...event, navigationSerial: event.navigationSerial == null ? mainFrameNavigationSerial : event.navigationSerial, pageSessionId: event.pageSessionId || cdpPageSessionId };
+  // 独立应用没有宿主页面：纯 HTTP / 本地状态任务（内置签到、派猫猫旅行）照常执行，
+  // 需要 DOM 或宿主会话操作的任务直接返回明确的失败记录。
+  const standaloneSafe = STANDALONE_WINDOW && taskRunsWithoutHostPage(task);
+  if (STANDALONE_WINDOW && !standaloneSafe) {
+    const id = 'run_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex');
+    const run = {
+      id, taskId: task && task.id, status: 'failed', startedAt: Date.now(), finishedAt: Date.now(),
+      error: '独立应用模式暂不支持自动执行任务', failureStage: 'unsupported', failureReason: '独立应用模式暂不支持自动执行任务',
+      logs: [], result: null,
+    };
+    automationRuns.set(id, run);
+    return run;
+  }
   if (automationRuns.size > 200) {
     for (const [key, value] of automationRuns) {
       if (value.status !== 'running') automationRuns.delete(key);
@@ -9573,343 +7879,62 @@ function startAutomationRun(task, event = null) {
     }
   }
   const id = 'run_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex');
-  const run = { id, taskId: task.id, status: 'running', startedAt: Date.now(), finishedAt: 0, error: '', failureStage: '', failureReason: '', logs: [], result: null, navigationSerial: event && event.navigationSerial, pageSessionId: event && event.pageSessionId };
-  const isCancelled = () => run.stopRequested === true || run.status === 'cancelled' || run.superseded === true ||
-    (task.trigger.restartOnNavigation && event && (event.navigationSerial !== mainFrameNavigationSerial || event.pageSessionId !== cdpPageSessionId));
-  log('[automation-focus-diagnostics] automation:start ' + JSON.stringify({ runId: id, taskId: task.id, source: event && event.source || '', account: event && event.account || null, cdpTargetUrl: cdp.targetUrl, cdpTargetTitle: cdp.targetTitle }));
+  const run = { id, taskId: task.id, status: 'running', phase: 'executing', startedAt: Date.now(), finishedAt: 0, error: '', failureStage: '', failureReason: '', logs: [], result: null, standaloneSafe };
+  const isCancelled = () => run.stopRequested === true || run.status === 'cancelled' || run.superseded === true;
+  log('[automation] start ' + JSON.stringify({ runId: id, taskId: task.id, source: event && event.source || '' }));
   const appendRunLog = (message) => {
     run.logs.push({ at: Date.now(), message: String(message || '').slice(0, 300) });
     // 单次运行最多保留 500 条日志，避免长任务内存和 /api/automations 响应无限增长。
     if (run.logs.length > 500) run.logs.splice(0, run.logs.length - 500);
   };
   automationRuns.set(id, run);
-  run.wasPanelOpen = false;
-  const requiresLease = taskNeedsPanelClosed(task) && !taskIsPassiveCleanup(task);
-  run.phase = requiresLease ? 'queued' : 'executing';
-  // 运行前若面板正展开，先「点一下关闭按钮」把它收起（走 inject 同一 setOpen，等价于点面板 ✕），
-  // 避免面板 contenteditable/悬浮层干扰官方 composer 键入与发送（用户实测：面板开着发不出去）。
-  // 结束时会按 wasPanelOpen 恢复。机器人按钮 .wbs-fab 始终保留可见。
-  let releaseRenderer = () => {};
-  const panelPrepare = (requiresLease ? acquireAutomationRenderer(isCancelled).then(release => { releaseRenderer = release; run.phase = 'executing'; return automationPanelIsOpen(); }) : Promise.resolve(false)).then((open) => {
-    if (isCancelled()) return;
-    run.wasPanelOpen = open;
-    log('[automation-focus-diagnostics] automation:panel-state ' + JSON.stringify({ runId: id, open }));
-    if (open) return automationPanelSetOpen(false).then((result) => {
-      log('[automation-focus-diagnostics] automation:panel-close ' + JSON.stringify({ runId: id, result }));
-      return result;
-    });
-    return undefined;
-  }).catch((error) => { throw automationFailure.tagFailureStage(error, 'prepare_session'); });
   const scopedState = createTaskState(task.id, readAutomationState, writeAutomationState);
   const runScopedState = scopedState.get, setRunState = scopedState.set;
-  const withInput = async (fn, restoring = false) => {
-    const release = await acquireAutomationInput(restoring ? () => false : isCancelled);
-    try {
-      if (requiresLease) {
-        if (await automationPanelIsOpen()) run.wasPanelOpen = true;
-        await automationPanelSetInputActive(true);
-      }
-      return await fn();
-    } finally {
-      try { if (requiresLease) await automationPanelSetInputActive(false).catch(() => {}); }
-      finally { release(); }
-    }
-  };
-  let lastReceipt = null;
-  const readSession = async (expectedReceipt = null) => {
-    if (isCancelled()) throw new Error('任务已停止');
-    const expected = expectedReceipt && typeof expectedReceipt === 'object'
-      ? { userMessageId: String(expectedReceipt.userMessageId || ''), requestId: String(expectedReceipt.requestId || '') }
-      : null;
-    const probe = isCodeBuddyProfile() ? probeCodeBuddySessionReceipt : probeSessionReceipt;
-    const response = await cdpSend('Runtime.evaluate', { expression: '(' + probe.toString() + ')(' + JSON.stringify(expected) + ')', returnByValue: true });
-    return response && response.result && response.result.value || null;
-  };
-  const sessionAction = async (op, detail) => {
-    if (isCancelled()) throw new Error('任务已停止');
-    if (op === 'session.wait') {
-      const receipt = detail.receipt || lastReceipt;
-      if (!receipt || !receipt.userMessageId || !receipt.conversationId || !receipt.accountUid) throw new Error('需要本轮发送返回的会话回执');
-      const accountLabel = receipt.accountNickname ? '账号' + receipt.accountNickname : '账号';
-      const end = Date.now() + Math.min(300000,Math.max(1000,Number(detail.timeoutMs)||120000));
-      // 账号切换、页面重载和会话重挂载都会让渲染进程短暂读不到会话：空快照或
-      // 短暂看到别的会话都属于过渡态。只有确定换了账号、回复失败，或过渡态持续
-      // 超过宽限期才中断——否则一次瞬时读空就会让整个多账号任务失败。
-      let driftedSince = 0;
-      // CodeDaddy 没有 controller，完成判据是「停止按钮消失 + 助手正文非空」。
-      // 首帧可能刚好落在两者交替的间隙，要求连续两次读到同一快照再认完成。
-      const codeBuddyQuiescence = isCodeBuddyProfile();
-      let stableKey = '';
-      let stableHits = 0;
-      while (Date.now() < end) {
-        // 切换收尾阶段 currentAccount() 可能短暂解析不出账号，不能据此判定账号已变化。
-        const active = currentAccount();
-        if (active && active.uid && active.uid !== receipt.accountUid) throw new Error('账号已变化 ' + (active.nickname || active.uid) + ' 已停止等待');
-        let snapshot = null;
-        try { snapshot = await readSession(receipt); }
-        catch (error) {
-          // 页面重载会销毁执行上下文；等下一次注入完成后再读，不要把重载当成回复失败。
-          const message = String(error && error.message || error);
-          if (!/Execution context was destroyed|Cannot find (?:default execution context|context with specified id)|Promise was collected|Inspected target navigated or closed/i.test(message)) throw error;
-        }
-        const state = receiptState(receipt, snapshot);
-        if (state.ok && codeBuddyQuiescence) {
-          const key = String(snapshot.assistantId || '') + ':' + String(snapshot.textLength == null ? '' : snapshot.textLength);
-          if (key !== stableKey) { stableKey = key; stableHits = 1; }
-          else stableHits += 1;
-          if (stableHits < 2) { await cancellableWait(400, isCancelled); continue; }
-        }
-        if (state.ok) {
-          if (detail.contains) {
-            const contains = String(detail.contains);
-            const expression = isCodeBuddyProfile()
-              ? `(function(){var els=document.querySelectorAll('#codebuddy-agents-container [data-discussion-message-type="assistant"]');var last=els[els.length-1];return !!last&&String(last.innerText||last.textContent||'').includes(${JSON.stringify(contains)});})()`
-              : `(function(){var c=window.__wbsWorkBuddyCompat.findConversationControllers(document).find(c=>String(c.conversationId)===${JSON.stringify(receipt.conversationId)});if(!c)return false;var m=c.messageStore.getState().messages.find(m=>String(m.id||m.requestId||'')===${JSON.stringify(snapshot.assistantId)});return !!m&&JSON.stringify(m.content||[]).includes(${JSON.stringify(contains)});})()`;
-            const response = await cdpSend('Runtime.evaluate', {expression, returnByValue:true});
-            if (!(response && response.result && response.result.value)) throw new Error('回复已完成但不包含指定内容');
-          }
-          return {ok:true,conversationId:receipt.conversationId,requestId:receipt.requestId,assistantId:snapshot.assistantId};
-        }
-        if (state.reason === 'failed') throw new Error(state.message);
-        if (state.reason === 'conversation-changed' || state.reason === 'other-request') {
-          if (!driftedSince) driftedSince = Date.now();
-          if (Date.now() - driftedSince > 6000) throw new Error(state.message);
-        } else {
-          driftedSince = 0;
-        }
-        await cancellableWait(250,isCancelled);
-      }
-      throw new Error(accountLabel + '的会话回复等待超时 未确认回复完成');
-    }
-    const accountUid = (currentAccount() || {}).uid;
-    if (!accountUid) throw new Error('没有可用账号');
-    let modelId = detail.model === undefined ? null : normalizeAutomationModelId(detail.model);
-    // CodeDaddy 的 Agents composer 没有 WorkBuddy 的 cr-model-selector，无法在发送前
-    // 校验并切换模型；跳过模型步骤继续发送，而不是让整个任务失败。
-    if (modelId && isCodeBuddyProfile()) {
-      appendRunLog('session:model:unsupported');
-      modelId = null;
-    }
-    let ensuredSurface = null;
-    if (op === 'session.create') ensuredSurface = await withInput(() => ensureAutomationNewTask({ guard: () => {
-      if (isCancelled() || (currentAccount() || {}).uid !== accountUid) throw new Error('发送前账号或运行状态已变化');
-    }, cwd: detail.cwd, workspace: detail.workspace }));
-    // 指定工作目录时，落点已由 ensureAutomationNewTask 校验（不一致会在发送前抛错）；
-    // 这里把页面真实显示的绑定名写进运行日志，便于事后追溯「这个会话到底落哪了」。
-    if (op === 'session.create' && (detail.cwd || detail.workspace)) {
-      const boundSurface = await readAutomationAgentSurface(false).catch(() => null);
-      if (boundSurface && boundSurface.boundWorkspace) {
-        appendRunLog('session:workspace:bound:' + String(boundSurface.boundWorkspace).slice(0, 60));
-      }
-    }
-    let before = await readSession();
-    // New Task has no conversation controller until WorkBuddy accepts the first
-    // send. Keep the first controller it mounts as the send baseline; after that,
-    // a conversation change is still treated as an external navigation.
-    let sendBaseline = before;
-    let sendSubmitted = false;
-    if (op === 'session.send') {
-      if (!detail.conversationId || !before || before.conversationId !== detail.conversationId) throw new Error('只能发送到已选中的指定会话');
-      if (before.busy) throw new Error('目标会话正在运行');
-      // The common sender checks the exact editor immediately before typing.
-      // New Task surface discovery cannot identify a conversation composer.
-    }
-    let modelSelection = null;
-    try {
-      if (modelId) {
-        modelSelection = await withInput(() => selectAutomationModelById(modelId,
-          op === 'session.send' ? { conversationId: detail.conversationId } : { accountUid }));
-        modelId = modelSelection.model;
-        appendRunLog('session:model:confirmed');
-        // Selecting a model on New Task may mount its provisional conversation
-        // before any text is entered. Treat that renderer-owned transition as
-        // the send baseline; later changes are still rejected by the guard.
-        if (op === 'session.create') {
-          before = await readSession();
-          sendBaseline = before;
-        }
-      }
-      if (isCancelled() || (currentAccount() || {}).uid !== accountUid) throw new Error('发送前账号或运行状态已变化');
-      // CodeDaddy 的新建任务草稿已由 ensureCodeBuddyNewTask 落盘到暂存；输入框清空
-      // 成功时仍要求空输入框，清空失败才允许发送链路整体替换（草稿已在暂存里）。
-      const requireEmpty = !(ensuredSurface && ensuredSurface.draftPreserved && !ensuredSurface.composerCleared);
-      await withInput(() => acSendPhrase(String(detail.message || ''), { requireEmpty, isCancelled, beforeSubmit: () => {
-        sendSubmitted = true;
-      }, guard: async () => {
-        if (isCancelled() || (currentAccount() || {}).uid !== accountUid) throw new Error('账号或运行状态已变化 停止发送');
-        const selected = await readSession();
-        if (op === 'session.send') {
-          if (!selected || selected.conversationId !== detail.conversationId) throw new Error('会话已变化 停止发送');
-        } else if (selected) {
-          if (!sendBaseline) sendBaseline = selected;
-          else if (selected.conversationId !== sendBaseline.conversationId) {
-            if (!sendSubmitted) throw new Error('会话已变化 停止发送');
-            // WorkBuddy creates the real conversation immediately after the
-            // official send click. Accept that one expected transition.
-            sendBaseline = selected;
-          }
-        }
-        // Before the official click, the selected model is a hard safety guard.
-        // Once the click has happened, WorkBuddy may briefly unmount the New
-        // Task controller while mounting the real conversation. The post-send
-        // receipt loop below confirms that real controller with retries; do
-        // not reject an already-submitted message during that transition.
-        if (modelId && !sendSubmitted) await confirmAutomationModel(modelId, { displayName: modelSelection.displayName,
-          ...(op === 'session.send'
-            ? { conversationId: detail.conversationId }
-            : (selected && selected.conversationId ? { conversationId: selected.conversationId, accountUid } : { accountUid })) });
-      } }));
-      // Do not retry an unconfirmed send: it may already have reached WorkBuddy.
-      const end = Date.now() + 30000;
-      while (Date.now() < end) {
-        if ((currentAccount() || {}).uid !== accountUid) throw new Error('发送后账号已变化 请检查会话 不会自动重发');
-        const snapshot = await readSession();
-        // CodeDaddy 发送后先渲染 optimistic-* 的临时消息 id，服务端回执到达才换成
-        // 稳定 id；新会话的 id 也会晚一帧挂到 pane 上。用这种半成品 id 建回执会让
-        // session.wait 误判「会话已有其他请求」，因此等标识稳定后再返回。
-        if (snapshot && snapshot.userMessageId && isCodeBuddyProfile() &&
-            (!snapshot.conversationId || /^optimistic-/.test(String(snapshot.userMessageId)))) {
-          await cancellableWait(150, isCancelled);
-          continue;
-        }
-        if (snapshot && snapshot.userMessageId && (!before || snapshot.conversationId !== before.conversationId || snapshot.userMessageId !== before.userMessageId)) {
-          if (op === 'session.send' && snapshot.conversationId !== detail.conversationId) throw new Error('发送后会话发生变化 请检查发送结果');
-          if (modelId && op === 'session.create') {
-            let confirmed = false;
-            for (let attempt = 0; attempt < 20 && !confirmed; attempt++) {
-              try { await confirmAutomationModel(modelId, { conversationId: snapshot.conversationId }); confirmed = true; }
-              catch (_) { await cancellableWait(150, isCancelled); }
-            }
-            if (!confirmed) throw new Error('消息已发送但新会话模型未确认 请检查客户端 不会自动重发');
-          }
-          lastReceipt = {ok:true,accountUid,accountNickname:String((currentAccount() || {}).nickname || ''),conversationId:snapshot.conversationId,userMessageId:snapshot.userMessageId,requestId:snapshot.requestId,baselineAssistantId:before && before.conversationId===snapshot.conversationId ? before.assistantId : ''};
-          if (modelId) lastReceipt.model = modelId;
-          // 记下这次自动化新建的会话，运行结束后按面板档位只保留最近几次。
-          // 记录失败不影响任务本身：最坏是这条会话不被自动清理。
-          if (op === 'session.create' && snapshot.conversationId) {
-            try {
-              const tracked = automationSessionRetention.recordSession(DATA_DIR, {
-                taskId: task.id,
-                runId: id,
-                sessionId: snapshot.conversationId,
-                accountUid,
-                status: 'running',
-                at: Date.now(),
-              });
-              if (tracked && tracked.ok === false) appendRunLog('session:tracked-skipped');
-              else appendRunLog('session:tracked');
-            } catch (error) {
-              appendRunLog('session:tracked-failed:' + String(error && error.message || error).slice(0, 100));
-            }
-          }
-          // 指定工作目录的新会话：发送回执确认后，用 sessions 表的 cwd 复核落点
-          // （选择器缺失的降级路径只能靠这一步把关，不一致直接报错）。
-          if (op === 'session.create' && !isCodeBuddyProfile() && (detail.cwd || detail.workspace)) {
-            const expectedCwd = (ensuredSurface && ensuredSurface.expectedWorkspaceCwd) || normalizeAutomationWorkspaceCwd(detail.cwd || '');
-            const deferredReason = (ensuredSurface && ensuredSurface.deferredWorkspace && ensuredSurface.deferredWorkspace.reason) || '';
-            const verified = await verifyAutomationSessionWorkspaceCwd({
-              conversationId: snapshot.conversationId,
-              expectedCwd: expectedCwd,
-              deferredReason: deferredReason,
-              guard: () => { if (isCancelled()) throw new Error('用户停止任务'); },
-            });
-            if (verified && verified.cwd) lastReceipt.workspaceCwd = verified.cwd;
-            // 无法复核（只给了工作区名且选择器不可用等）时明确标记未校验，避免调用方误判。
-            lastReceipt.workspaceVerified = !!(verified && verified.ok && !verified.skipped);
-            if (!lastReceipt.workspaceVerified) appendRunLog('session:workspace:unverified');
-          }
-          return lastReceipt;
-        }
-        await cancellableWait(100,isCancelled);
-      }
-      throw new Error('未确认会话发送回执 请检查客户端 不会自动重发');
-    } finally {
-      if (op === 'session.create' && modelSelection && modelSelection.changed) {
-        try {
-          const surface = await readAutomationAgentSurface(false).catch(() => null);
-          if (surface && surface.newTaskReady && (currentAccount() || {}).uid === accountUid) {
-            await withInput(async () => {
-              try {
-                await confirmAutomationModel(modelId, { accountUid, displayName: modelSelection.displayName });
-                await selectAutomationModelById(modelSelection.previousModel, { accountUid });
-              } catch (_) { /* A changed surface or user selection must not be overwritten. */ }
-            }, true);
-          }
-          const restored = await restoreAutomationNewTaskPreference(modelSelection);
-          if (!restored.restored) appendRunLog('session:model:preference-restore-skipped');
-        } catch (error) {
-          appendRunLog('session:model:preference-restore-failed:' + String(error && error.message || error).slice(0, 120));
-        }
-      }
-    }
-  };
-  // Compatibility aliases retain the historical New Task send behavior.
-  const sessionSendCurrent = async message => sessionAction('session.create',{message});
-  const sessionWaitReply = async detail => sessionAction('session.wait',{...detail,receipt:lastReceipt});
-  const completionReport = async ({ timeoutMs }) => {
-    if (PROFILE.id !== 'workbuddy-cn') throw new Error('主账号云端汇报目前仅支持 WorkBuddy 国内版');
-    if (completionReportRunning) throw new Error('已有主账号完成汇报任务正在监听');
-    completionReportRunning = true;
-    try {
-      const result = await runCompletionReport({ timeoutMs, currentAccount, primaryUid: () => primaryAccountStore.get(), isCancelled, log: appendRunLog,
-        snapshot: async (uid) => {
-          if (!cdp.connected) throw new Error('客户端未连接 未发送汇报');
-          const response = await cdpSend('Runtime.evaluate', { expression: '(' + probeAccountCompletion.toString() + ')(' + JSON.stringify(uid) + ')', awaitPromise: true, returnByValue: true });
-          return response && response.result && response.result.value;
-        },
-        send: async (uid, message) => {
-          if (isCancelled()) throw new Error('用户停止任务');
-          const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(accountBackupFile(uid), 'utf8'))); // [wd-compat]
-          const auth = raw.auth || {};
-          const token = wdCompatAuthToken(auth);
-          if (!token) throw new Error('主账号凭据不可用');
-          try { return await activateGrowthAccount(token, { apiHost: typeof apiHostForToken === 'function' ? apiHostForToken(token, PROFILE.apiHost) : PROFILE.apiHost, prompt: message, purpose: 'completion-report', timeoutMs: 60000 }); }
-          catch (_) { throw new Error('云端汇报未确认成功 请检查主账号云端会话 不会自动重试 避免重复发送'); }
-        },
-      });
-      appendRunLog(result.skipped ? result.reason : '已向主账号发送云端汇报会话');
-      return result;
-    } finally { completionReportRunning = false; }
-  };
-  const runNotifier = createAutomationNotifier(automationNotifyToast, automationNotificationNamespace(task, id));
-  run.cleanupNotifications = runNotifier.cleanup;
   const publicAccounts = () => listAccounts(DATA_DIR).map(a => ({uid:a.uid,nickname:a.nickname,isPrimary:primaryAccountStore.get()===a.uid}));
   const publicCurrent = () => { const a = currentAccount(); return a ? {uid:a.uid,nickname:a.nickname,isPrimary:primaryAccountStore.get()===a.uid} : null; };
-  const runDeps = { runId: id, sessionAction, primaryAccount: async () => publicAccounts().find(a=>a.isPrimary) || null, dismissToast: runNotifier.dismiss, completionReport, event, orderCheckinAccounts: (accounts) => accountCreditCache.order(accounts), listAccounts: async () => publicAccounts(), currentAccount: publicCurrent, accountSwitch: (account, detail) => withInput(() => automationSwitchAccount(account, {
-    restore: !!(detail && detail.restore),
-    isCancelled: detail && detail.restore ? () => false : isCancelled,
-    onProgress: progress => {
-      if (run.phase !== progress.phase || (run.sync && run.sync.jobId) !== (progress.sync && progress.sync.jobId)) appendRunLog('account:switch:' + progress.phase + (progress.sync ? ':' + progress.sync.jobId : ''));
-      run.phase = progress.phase;
-      run.sync = progress.sync;
+  const runDeps = {
+    runId: id,
+    primaryAccount: async () => publicAccounts().find(a => a.isPrimary) || null,
+    event,
+    orderCheckinAccounts: (accounts) => accountCreditCache.order(accounts),
+    listAccounts: async () => publicAccounts(),
+    currentAccount: publicCurrent,
+    accountCheckin: async (account) => {
+      if (!account || !account.uid) throw new Error('没有可用账号');
+      const result = await claimDailyForUid(account.uid);
+      appendRunLog('account:checkin:' + (result.skipped ? 'skipped' : result.ok ? 'success' : 'failed'));
+      notifyAccountsUpdated();
+      return result;
     },
-  }), !!(detail && detail.restore)), accountStatus: automationAccountStatus, accountCheckin: async (account) => {
-    if (!account || !account.uid) throw new Error('没有可用账号');
-    const result = await claimDailyForUid(account.uid);
-    appendRunLog('account:checkin:' + (result.skipped ? 'skipped' : result.ok ? 'success' : 'failed'));
-    notifyAccountsUpdated();
-    return result;
-  }, httpRequest: automationHttpRequest, domAction: (op, locator, detail) => ['dom.click','dom.type','dom.clear','dom.press'].includes(op) ? withInput(() => automationDomAction(op, locator, { ...detail, isCancelled })) : automationDomAction(op, locator, { ...detail, isCancelled }), sessionSendCurrent, sessionWaitReply, getState: runScopedState, setState: setRunState, isCancelled, notifyToast: async (level, message, detail) => { const result = await runNotifier.show(level, message, detail); appendRunLog('notify:toast:' + level); return result; }, notifySession: async () => { throw new Error('主账号会话通知尚未启用 请先验证客户端会话 API'); }, log: appendRunLog };
-  // 等「收起面板」完成后才开始执行任务（executeTask 内部第一步就点新建任务/聚焦 composer，
-  // 若面板还没收会抢焦点）。结束按 run.wasPanelOpen 恢复展开，若运行前本就收起则保持收起。
-  run.completion = panelPrepare
-    .then(() => executeTask(task, { ...runDeps, profileId: PROFILE.id }))
-    .then(async (result) => { if (isCancelled()) throw new Error('任务已停止'); if (run.wasPanelOpen) await automationPanelSetOpen(true); if (run.status === 'running') { run.status = 'success'; run.result = result; run.finishedAt = Date.now(); } log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error })); })
+    httpRequest: automationHttpRequest,
+    getState: runScopedState,
+    setState: setRunState,
+    isCancelled,
+    notifyToast: async (level, message) => {
+      appendRunLog('notify:toast:' + level + (message ? ':' + String(message).slice(0, 80) : ''));
+      return { ok: true, skipped: true };
+    },
+    log: appendRunLog,
+  };
+  run.completion = executeTask(task, { ...runDeps, profileId: PROFILE.id })
+    .then(async (result) => {
+      if (isCancelled()) throw new Error('任务已停止');
+      if (run.status === 'running') { run.status = 'success'; run.result = result; run.finishedAt = Date.now(); }
+      log('[automation] finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error }));
+    })
     .catch(async (error) => {
-      if (run.wasPanelOpen && !run.superseded && (!task.trigger.restartOnNavigation || !event || event.navigationSerial === mainFrameNavigationSerial && event.pageSessionId === cdpPageSessionId)) await automationPanelSetOpen(true);
       run.status = isCancelled() ? 'cancelled' : 'failed';
-      run.error = run.superseded ? '页面已切换 重新检测新页面' : String(error && error.message || error);
+      run.error = String(error && error.message || error);
       if (run.status === 'failed') {
-        const reasonSource = run.superseded ? automationFailure.tagFailureStage(new Error(run.error), 'execute_task') : error;
-        run.failureStage = automationFailure.failureStageOf(reasonSource, 'execute_task');
-        run.failureReason = automationFailure.readableFailureReason(reasonSource, { stage: run.failureStage });
+        run.failureStage = automationFailure.failureStageOf(error, 'execute_task');
+        run.failureReason = automationFailure.readableFailureReason(error, { stage: run.failureStage });
       } else {
         run.failureStage = '';
         run.failureReason = '';
       }
       run.finishedAt = Date.now();
       appendRunLog(run.error);
-      log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error, stage: run.failureStage }));
+      log('[automation] finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error, stage: run.failureStage }));
     })
     .finally(async () => {
       // Include cached/skipped results and refresh once after the whole run so an
@@ -9932,17 +7957,8 @@ function startAutomationRun(task, event = null) {
       } catch (error) {
         log('[automation-retention] 运行结束清理失败: ' + error.message);
       }
-      try { await runNotifier.cleanup(); } finally { releaseRenderer(); resumeAutomationAfterNavigation(run); }
     });
   return run;
-}
-
-function resumeAutomationAfterNavigation(run) {
-  const next = run.pendingEvent;
-  run.pendingEvent = null;
-  if (!next || next.navigationSerial !== mainFrameNavigationSerial || next.pageSessionId !== cdpPageSessionId) return;
-  const task = (typeof readCurrentAutomations === 'function' ? readCurrentAutomations() : readAutomations(DATA_DIR)).find((item) => item.id === run.taskId && item.enabled && item.trigger.restartOnNavigation);
-  if (task) startAutomationRun(task, next);
 }
 
 function todayStr(d) {
@@ -10089,9 +8105,50 @@ function accountBackupCredentialKey(file) {
     return accountCredentialKeyFromAuth(auth);
   } catch (_) { return ''; }
 }
+
+/* 旧版无感登录由 WorkDaddy 代为换票入库的凭据（issue #141）。
+ * 当年的入库函数会给 auth 写入 notBeforePolicy，客户端自己从不写这个字段；令牌一旦被客户端
+ * 换发，auth 会被客户端写回的结构整体替换。所以字段还在、且 access token 的签发时间等于
+ * 认证时间，就说明这条链由 WorkDaddy 签发、此后从未被客户端换发过。这种会话缺少设备绑定，
+ * 载入客户端后会被服务端拒绝并连带整条刷新链作废：一律按已吊销展示与拦截，不换发、不签到、
+ * 不允许切入客户端，等用户重新登录。结论只从备份内容推导、不落记录，重新登录后即自动恢复。 */
+const UNBOUND_SEAMLESS_REASON = 'seamless-unbound';
+const unboundSeamlessMemo = new Map();
+function isUnboundSeamlessAuth(auth) {
+  if (!auth || typeof auth !== 'object' || !Object.prototype.hasOwnProperty.call(auth, 'notBeforePolicy')) return false;
+  try {
+    const payload = String(auth.accessToken || auth.access_token || '').split('.')[1];
+    if (!payload) return false;
+    const claims = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
+    return claims.iat === claims.auth_time;
+  } catch (_) {
+    return false;
+  }
+}
+function unboundSeamlessAccountRejection(uid, signature) {
+  if (!signature) return null;
+  const key = String(uid || '');
+  try {
+    const memo = unboundSeamlessMemo.get(key);
+    if (memo && memo.signature === signature) return memo.result;
+    const cached = typeof backupAuthRuntimeCache !== 'undefined' ? backupAuthRuntimeCache.get(key) : null;
+    let auth = cached && cached.signature === signature && cached.root && cached.root.auth ? cached.root.auth : null;
+    if (!auth) {
+      const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(accountBackupFile(key), 'utf8')));
+      auth = raw && raw.auth && typeof raw.auth === 'object' ? raw.auth : null;
+    }
+    const result = isUnboundSeamlessAuth(auth)
+      ? { signature, credentialsPersisted: false, authRejected: true, rejectedAt: null, rejectedReason: UNBOUND_SEAMLESS_REASON }
+      : null;
+    unboundSeamlessMemo.set(key, { signature, result });
+    return result;
+  } catch (_) {
+    return null;
+  }
+}
 function persistedAccountRejection(uid, signature) {
   const record = loadTokenRefreshState().accounts[String(uid || '')];
-  if (!record || record.authRejected !== true || !signature) return null;
+  if (!record || record.authRejected !== true || !signature) return unboundSeamlessAccountRejection(uid, signature);
   if (record.signature === signature) return record;
   // 签名变了先看是不是同一份凭据（仅 mtime/size 被宿主重写）：同指纹继续按已拒绝处理。
   if (record.credentialKey) {
@@ -10099,7 +8156,8 @@ function persistedAccountRejection(uid, signature) {
       const currentKey = accountBackupCredentialKey(accountBackupFile(uid));
       // 读不出指纹（取钥失败/文件写盘瞬间）时保守保留拒绝结论，不能当作新链放行。
       if (!currentKey || currentKey === record.credentialKey) return record;
-      return null;
+      // 已换成新链：旧拒绝记录不再适用，再看新链本身是否旧版无感登录签发的未换发凭据。
+      return unboundSeamlessAccountRejection(uid, signature);
     } catch (_) { return record; }
   }
   // 旧版本拒绝记录没有凭据指纹：签名变化无法证明已经换成新链，保守保持拒绝；
@@ -10526,13 +8584,7 @@ function ownLiveSessionUnreadable() {
     // 官方宿主已写入退出标记：当前是未登录而不是「登录位读不出」，不能按被持有处理。
     if (typeof isLogoutMarkerActive === 'function' ? isLogoutMarkerActive(ownFile) : fs.existsSync(ownFile + '.logged-out')) return false;
     if (!fs.existsSync(ownFile)) {
-      // 宿主仍在运行且刚刚还持有登录态：文件暂时消失可能只是宿主正在写盘或迁移，
-      // 不能当成「没人持有」去抢跑换发（会和宿主并发轮换同一条链触发吊销）。
-      try {
-        if (typeof lastSeenLiveAt !== 'undefined' && lastSeenLiveUid
-          && Date.now() - Number(lastSeenLiveAt || 0) < 10 * 60 * 1000
-          && typeof cdp !== 'undefined' && cdp && (cdp.connected || cdp.endpointReachable)) return true;
-      } catch (_) {}
+      // 独立应用不连接宿主页面，无法据此判断宿主仍持有登录态，按「没人持有」处理。
       return false;
     }
     if (!(fs.statSync(ownFile).size > 0)) return true;
@@ -11511,6 +9563,15 @@ async function performAccountTokenRefresh(uid, options) {
       reason: 'live-unreadable',
     };
   }
+  // 宿主刚完成退出（.logged-out 生效且登录文件已删除，含宿主因 401 主动登出）：备份里的
+  // refresh token 可能已随登出被服务端作废。此时再发换发就是重放死 token，会触发账号级
+  // 复用检测把同账号仍在其它会话/产品里使用的链一起吊销（issue #141）；自动入口一律等
+  // 用户重新登录或切号再恢复，不再抢跑。
+  const ownLiveFile = typeof liveSessionPath === 'function' ? liveSessionPath(PROFILE) : '';
+  if (ownLiveFile && typeof isLogoutMarkerActive === 'function' && isLogoutMarkerActive(ownLiveFile)
+    && !fs.existsSync(ownLiveFile)) {
+    return { root, skipped: true, rejected: false, hostLoggedOut: true, reason: 'host-logged-out' };
+  }
   // 同账号的官方 CLI / 扩展共享登录文件里若有比本产品备份更新的凭据（CLI 或共享登录位
   // 自己刷新过），先采用回备份再决定是否换发：拿已经被轮换掉的旧 refresh token 去换发
   // 会触发服务端复用检测，把整条链（含对方手里刚换到的那份）一起吊销。
@@ -11949,163 +10010,14 @@ async function performAccountCheckin(uid) {
   return { uid, ...(refreshError ? { refreshError } : {}), ...rec };
 }
 
-async function readCurrentInjectionTarget(executionContextId) {
-  if (!cdp.connected || !cdp.ws || cdp.ws.readyState !== 1) {
-    throw new Error('CDP 未连接 无法校验注入目标');
-  }
-  const context = executionContextId == null ? {} : { contextId: executionContextId };
-  let response;
-  try {
-    response = await cdpSend('Runtime.evaluate', {
-      expression: '(function(){try{return {url:location.href,isTop:window.top===window};}catch(e){return {error:String(e)};}})()',
-      returnByValue: true,
-      ...context,
-    });
-  } catch (e) {
-    throw new Error('无法读取当前 frame URL 拒绝注入: ' + e.message);
-  }
-  const current = response && response.result && response.result.value;
-  if (!current || current.error || typeof current.url !== 'string' || current.isTop !== true) {
-    throw new Error('当前 frame 不是可信主框架或 URL 不可读 拒绝注入');
-  }
-  // Never authorize from cdp.targetUrl: this read is the injection boundary.
-  cdp.targetUrl = current.url;
-  if (!isTrustedInjectionUrl(current.url, injectionTrustProfile())) {
-    throw new Error('当前页面不属于可信的注入目标 拒绝注入');
-  }
-  return current;
-}
-
-/** 通过 CDP 把右下角组件注入到 WorkBuddy 渲染进程（幂等，可反复调用） */
-async function injectWidget(reason, executionContextId) {
-  // CodeBuddy replaces its bootstrap body while loading agentManager. Mounting
-  // at executionContextCreated leaves a live widget guard without any DOM.
-  // The existing page-load path owns injection for this client.
-  if (PROFILE.kind === 'codebuddy' && reason === 'reload-context') return {mounted:false};
-  if (!cdp.connected) {
-    return Promise.reject(new Error('CDP 未连接 无法注入组件'));
-  }
-  // 每次注入都读取实际主 frame/location.href；缓存仅用于诊断，不能作为授权依据。
-  try {
-    await readCurrentInjectionTarget(executionContextId);
-  } catch (e) {
-    log(`[cdp] 注入目标校验失败(${reason}): ${e.message}`);
-    return Promise.reject(e);
-  }
-  // 节流：仅抑制 connect 与 page-load 在 <1s 内连发的重复注入（避免闪烁）。
-  // 关键：manual（launcher/用户显式 /api/inject）恒不等候、必须无条件注入——
-  // 否则 WorkBuddy 重启后仅有的注入机会会被节流吞掉（多台机器 FAB 缺失的根因：
-  // launcher 检测到 CDP 就调用 manual，但被 1.5s 节流跳过，页面又不会再触发补种）。
-  var now = Date.now();
-  if (reason !== 'manual' && !String(reason).startsWith('reload-') && now - lastInjectTs < 1000) {
-    log(`[cdp] 注入节流跳过 (${reason})`);
-    // 兜底：被跳过的自动注入可能是页面刚就绪的唯一一次机会，1.5s 后补种一次（脚本幂等，安全）
-    if (!injectRetryTimer) {
-      injectRetryTimer = setTimeout(function () {
-        injectRetryTimer = null;
-        if (cdp.connected) injectWidget('retry').catch(function () {});
-      }, 1500);
-    }
-    return Promise.resolve();
-  }
-  if (injectRetryTimer) clearTimeout(injectRetryTimer);
-  injectRetryTimer = null;
-  lastInjectTs = now;
-  let script;
-  try {
-    if (PROFILE.kind === 'codebuddy') await cdpSend('Runtime.addBinding', {name: BINDING});
-    script = buildInjectScript();
-  } catch (e) {
-    return Promise.reject(new Error('读取注入脚本失败: ' + e.message));
-  }
-  updateDebug('inject-version', { reason, injectedVersion: DAEMON_VERSION, profile: PROFILE.id });
-  // 注入策略：不使用 addScriptToEvaluateOnNewDocument（它会在浏览器里持久化注册，
-  // 多次重启会叠加旧版本；旧注册先执行并占住 window.__wbsWidget 守卫，导致新代码被拦截）。
-  // 改为：先用 Runtime.evaluate 暴力清理任何历史残留（不依赖旧版本的 destroy，避免清不干净），
-  // 再 Runtime.evaluate 跑最新文件。脚本顶部自带同样的暴力清理 + 幂等守卫，所以可安全反复注入。
-  log(`[cdp] 注入右下角组件 (${reason})`);
-  const injectStartedAt = Date.now();
-  const cleanupExpr =
-    'try{if(window.__wbsWidget&&typeof window.__wbsWidget.destroy==="function"){window.__wbsWidget.destroy();}}catch(e){}';
-  const runtimeContext = executionContextId == null ? {} : { contextId: executionContextId };
-  return cdpSend('Runtime.evaluate', { expression: cleanupExpr, returnByValue: false, ...runtimeContext })
-    .catch(() => {})
-    .then(() =>
-      cdpSend('Runtime.evaluate', {
-        expression: script,
-        returnByValue: false,
-        ...runtimeContext,
-      })
-    )
-    // Reinjection and daemon replacement must reflect the current input lease,
-    // including a reset after an interrupted run. Reply-waiting never locks UI.
-    .then(async (r) => {
-      const elapsed = Date.now() - injectStartedAt;
-      if (elapsed >= 120) log('[cdp] inject ms=' + elapsed + ' reason=' + reason + ' bytes=' + script.length);
-      await automationPanelSetInputActive(automationInputActive); return r;
-    })
-    .then(async (r) => { if (!r?.exceptionDetails) await flushSessionPins(); return r; })
-    // 注入脚本若在页面抛错，CDP 协议不报错（无 protocol error），会被误判为"已注入"；
-    // 显式检查 exceptionDetails 让失败可见、留痕，便于定位 WorkBuddy 版本差异导致的挂载失败。
-    .then((r) => {
-      if (r && r.exceptionDetails) {
-        const ex = r.exceptionDetails.exception;
-        const desc = (ex && (ex.description || ex.value)) || r.exceptionDetails.text || '注入脚本页面抛错';
-        log(`[cdp] 注入脚本页面抛错(${reason}): ${redactDiagnosticText(desc, 500)}`);
-        return writeDiagnosticsSnapshot('inject-exception').then(() => r);
-      }
-      return r;
-    })
-    .then(async (r) => {
-      // Runtime.evaluate 本身成功不代表脚本完成挂载；回读 DOM/全局守卫，区分“协议成功”与“用户可见”。
-      // 手动注入是 launcher 的成功判据，给页面首屏最多约 1.3 秒完成挂载，避免把正常加载延迟误报为失败。
-      let state = null;
-      const checks = reason === 'manual' || String(reason).startsWith('reload-') ? 5 : 1;
-      for (let attempt = 0; attempt < checks; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 120 : 300));
-        try {
-          const check = await cdpSend('Runtime.evaluate', {
-            expression: '({ url: location.href, readyState: document.readyState, body: !!document.body, root: !!document.querySelector(".wbs-root"), widget: !!window.__wbsWidget })',
-            returnByValue: true,
-            ...runtimeContext,
-          });
-          state = check && check.result && check.result.value;
-        } catch (e) {
-          log(`[cdp] 注入结果校验失败(${reason}): ${e.message}`);
-        }
-        if (state && state.root && state.widget) break;
-      }
-      if (!state || !state.root || !state.widget) {
-        log(`[cdp] 注入后未检测到组件(${reason}): ${JSON.stringify(state || {})}`);
-        writeDiagnosticsSnapshot('inject-not-mounted').catch(() => {});
-        // 页面首屏尚未完成时偶发 body 已存在但应用仍在替换根节点，延迟补试一次。
-        if (!String(reason).endsWith('-retry') && !String(reason).startsWith('reload-')) {
-          setTimeout(() => { if (cdp.connected) injectWidget(String(reason) + '-retry').catch(() => {}); }, 700);
-        }
-        if (reason === 'manual') throw new Error('注入后未检测到 WorkDaddy 组件 请检查 WorkBuddy 页面是否正常加载');
-      } else {
-        log(`[cdp] 注入结果确认(${reason}): root=true widget=true url=${state.url}`);
-        if (wallpaperRotation.status().mode === 'random') wallpaperRotation.restore().catch(() => {});
-      }
-      return { result: r, mounted: Boolean(state && state.root && state.widget), state };
-    })
-    .catch((e) => {
-      log(`[cdp] 注入失败: ${e.message}`);
-      if (reason === 'manual') throw e;
-      return { result: null, mounted: false, error: e.message };
-    });
-}
-
-// 注入脚本由多个源码/资源文件拼接而成；页面每次导航都会重新注入，
-// 缓存拼接结果，只有输入文件或端口/令牌/版本变化时才重新读取 1.7MB+ 源码。
+// 面板脚本只加载到守护进程自己的 /panel 页面，不再向宿主客户端注入。
+// 面板脚本由多个源码/资源文件拼接而成；缓存拼接结果，只有输入文件或端口/令牌/版本变化时才重新读取源码。
 const INJECT_SOURCE_FILES = [
   'markdown-preview.js',
   'toast-runtime.js',
   'workbuddy-compat.js',
-  // CodeDaddy 分支会把它拼进注入脚本，漏登记会让改动后的进程继续返回旧缓存。
-  'renderer-api-bridge.js',
   'inject.js',
-  // daddy 小窗的独立视觉层；漏登记会让 CSS 改动后继续命中旧注入缓存。
+  // daddy 小窗的独立视觉层；漏登记会让 CSS 改动后继续命中旧缓存。
   'daddy-ui.css',
   'automation-picker.js',
   'picker-internal.js',
@@ -12113,12 +10025,12 @@ const INJECT_SOURCE_FILES = [
   'assets/workdaddy-logo.svg',
   'assets/workbuddy-buddy-mark.svg',
 ];
-let injectScriptCache = { key: '', source: '' };
-// 面板「图标」卡里的出厂缩略图必须是被注入产品自己的图标：构建把出厂 ico 落成
+const injectScriptCaches = { key: '', source: '' };
+// 面板「图标」卡里的出厂缩略图必须是当前产品自己的图标：构建把出厂 ico 落成
 // scripts/<fileBase>.ico。只读不写，缺失时退回仓库内置 SVG，绝不把某个产品的
 // 机器头挂到另一个产品的图标卡上。
 // 最后一级是内联默认图标：预览必须永远有图（用户随时可以改成自己的），任何一级
-// 读失败都不能让注入脚本整体构建失败。显式填色，不靠 currentColor——当 <img>
+// 读失败都不能让面板脚本整体构建失败。显式填色，不靠 currentColor——当 <img>
 // 加载时它会退回初始黑。
 const DEFAULT_PROGRAM_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">' +
   '<rect width="64" height="64" rx="14" fill="#1f1f1f"/>' +
@@ -12152,90 +10064,54 @@ function injectSourceSignature() {
 }
 
 function buildInjectScript() {
-  // 安装根参与缓存键：客户端换盘/换版本后注入脚本里的 INJECTION_TARGET 必须同步更新，
-  // 否则页面内的可信守卫会拿旧安装根否掉自己的面板接口。
-  const trustProfile = injectionTrustProfile();
+  // 独立应用页面 /panel 加载的面板脚本：只做占位替换与本地脚本/样式拼接。
   const cacheKey = [
     ACTUAL_PORT, API_TOKEN, DAEMON_VERSION, PROFILE.id, PROFILE.kind, PROFILE.appName,
     diagnosticsEnabled() ? '1' : '0', process.platform, injectSourceSignature(),
-    injectionInstallationRoot(trustProfile),
   ].join('|');
-  if (injectScriptCache.key === cacheKey) return injectScriptCache.source;
+  if (injectScriptCaches.key === cacheKey) return injectScriptCaches.source;
   const markdownScript = fs.readFileSync(path.join(__dirname, 'markdown-preview.js'), 'utf8');
   const toastScript = fs.readFileSync(path.join(__dirname, 'toast-runtime.js'), 'utf8');
   const compatScript = fs.readFileSync(path.join(__dirname, 'workbuddy-compat.js'), 'utf8');
   const daddyUiCss = fs.readFileSync(path.join(__dirname, 'daddy-ui.css'), 'utf8');
   let injectScript = fs.readFileSync(path.join(__dirname, 'inject.js'), 'utf8');
-  // 用一份 JSON 字符串替换整段兜底表达式，CSS 只进入注入脚本一次；
+  // 用一份 JSON 字符串替换整段兜底表达式，CSS 只进入面板脚本一次；
   // inject.js 单独读取时仍保留 typeof 兜底，不会因未定义变量报错。
   const daddyUiPlaceholder = "(typeof __WBS_DADDY_UI_CSS__ === 'string' ? __WBS_DADDY_UI_CSS__ : '')";
   if (!injectScript.includes(daddyUiPlaceholder)) {
-    throw new Error('daddy UI 样式注入锚点不存在');
+    throw new Error('daddy UI 样式锚点不存在');
   }
   injectScript = injectScript.replace(daddyUiPlaceholder, () => JSON.stringify(daddyUiCss));
   const anchor = 'return { destroy: lifecycle.destroy, alive: lifecycle.alive };';
   if (!injectScript.includes(anchor)) {
-    throw new Error('自动化拾取器注入锚点不存在');
+    throw new Error('自动化拾取器锚点不存在');
   }
   const automationPickerCode = fs.readFileSync(path.join(__dirname, 'automation-picker.js'), 'utf8');
   injectScript = injectScript.replace(anchor, automationPickerCode + '\n' + anchor);
-  // 内部调试模块（元素检查/DevTools）：picker-internal.js 存在才注入（git 不跟踪，
-  // 他人环境无此文件 → 隐藏入口的拾取按钮点击会报错，符合预期，不影响面板其他功能）。
-  // 注入位置：放进 build() 函数体末尾（与面板共享闭包作用域：root/toast/esc 等），
-  // 这样拾取实现与原版稳定版 debug 模块完全同域，不被 IIFE 边界隔开。
+  // 内部调试模块（元素检查/DevTools）：picker-internal.js 存在才拼入（git 不跟踪）。
   const pickerPath = path.join(__dirname, 'picker-internal.js');
   if (fs.existsSync(pickerPath)) {
     const pickerCode = fs.readFileSync(pickerPath, 'utf8');
     if (!injectScript.includes(anchor)) {
-      throw new Error('picker-internal.js 注入锚点不存在');
+      throw new Error('picker-internal.js 锚点不存在');
     }
     injectScript = injectScript.replace(anchor, pickerCode + '\n' + anchor);
   }
-  // 组件内通过 fetch 调用本机 API，注入时写入实际端口
-  // Only WorkDaddy's source uses this private HTML sink. Never replace the
-  // host's innerHTML setter: official DOM keeps its Trusted Types enforcement.
-  const trustedTypesBootstrap = PROFILE.kind === 'codebuddy' ? `(function(){
-    // 重复注入只复用首个闭包里的策略实例 createPolicy 同名会抛错 但策略对象本身
-    // 绝不能挂到 window 上 那等于把任意字符串即合法 HTML交给页面内任何脚本 
-    if(typeof window.__wbsHtmlSinkInstaller==='function'){window.__wbsHtmlSinkInstaller();return;}
-    var p=null;
-    if(typeof trustedTypes!=='undefined') {
-      p=trustedTypes.createPolicy('notebookChatEditController',{createHTML:function(v){return String(v);}});
-    }
-    function html(v){return p?p.createHTML(v):v;}
-    window.__wbsHtmlSinkInstaller=function(){
-      var d=Object.getOwnPropertyDescriptor(Element.prototype,'innerHTML');
-      Object.defineProperty(Element.prototype,'__wbsHTML',{configurable:true,get:d.get,
-        set:function(v){return d.set.call(this,html(v));}});
-      var outer=Object.getOwnPropertyDescriptor(Element.prototype,'outerHTML');
-      Object.defineProperty(Element.prototype,'__wbsOuterHTML',{configurable:true,get:outer.get,
-        set:function(v){return outer.set.call(this,html(v));}});
-      var adjacent=Element.prototype.insertAdjacentHTML;
-      Object.defineProperty(Element.prototype,'__wbsInsertAdjacentHTML',{configurable:true,
-        value:function(position,v){return adjacent.call(this,position,html(v));}});
-    };
-    window.__wbsHtmlSinkInstaller();
-  })();\n` : '';
-  let source = (PROFILE.kind === 'codebuddy' ? rendererBridgeSource() : '') + toastScript + '\n' + compatScript + '\n' + injectScript;
-  if (PROFILE.kind === 'codebuddy') source = source.replace(/\.innerHTML\b/g, '.__wbsHTML').replace(/\binnerHTML\s*:/g, '__wbsHTML:').replace(/\.outerHTML\b/g, '.__wbsOuterHTML').replace(/\.insertAdjacentHTML\b/g, '.__wbsInsertAdjacentHTML');
-  // Keep the sanitizer outside the legacy innerHTML sink rewrite.
-  // token 只作为闭包实参注入一次：面板脚本里的 '__WBS_API_TOKEN__' 占位替换成该形参名，
+  const source = toastScript + '\n' + compatScript + '\n' + injectScript;
+  // token 只作为闭包实参传入一次：面板脚本里的 '__WBS_API_TOKEN__' 占位替换成该形参名，
   // token 不再拼进面板自己的字符串字面量，也不落成页面全局变量（页面内其它脚本读不到）。
   const tokenBinding = '__wbsApiToken';
-  const built = (trustedTypesBootstrap + markdownScript + '\n' +
+  const built = (markdownScript + '\n' +
     '(function (' + tokenBinding + ') {\n' + source + '\n})(' + JSON.stringify(API_TOKEN) + ');')
     .replace(/__WBS_API__/g, `http://${HOST}:${ACTUAL_PORT}`)
     .replace(/__WBS_VERSION__/g, DAEMON_VERSION)
-    // 注入本地 API 能力凭证；旧版面板不会携带该 header，但新版 daemon 会在启动时重新注入新版面板。
     .replace(/'__WBS_API_TOKEN__'/g, tokenBinding)
     .replace(/__WBS_API_TOKEN__/g, tokenBinding)
-    .replace(/__WBS_INJECTION_TARGET__/g, () => JSON.stringify(injectionTargetConfig(trustProfile)).replace(/</g, '\\u003c'))
     .replace(/__WBS_DIAGNOSTICS_ENABLED__/g, diagnosticsEnabled() ? 'true' : 'false')
     .replace(/__WBS_PROFILE__/g, PROFILE.id)
     .replace(/__WBS_CAPS__/g, () => JSON.stringify({
       // 能力项（含 clientName / poolDbName / poolDedupe）只在 profiles.js 的
-      // CAPABILITY_MATRIX 里定义一次，这里不再按 PROFILE.kind 二次重算，
-      // 否则矩阵同名项会变成死代码，两边迟早漂移。
+      // CAPABILITY_MATRIX 里定义一次，这里不再按 PROFILE.kind 二次重算。
       ...PROFILE.capabilities,
       appName: PROFILE.appName,
     }))
@@ -12243,27 +10119,9 @@ function buildInjectScript() {
     .replace(/__WBS_LOGO__/g, 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'workdaddy-logo.svg')).toString('base64'))
     .replace(/__WBS_BUDDY_MARK__/g, 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'workbuddy-buddy-mark.svg')).toString('base64'))
     .replace(/__WBS_PLATFORM__/g, JSON.stringify(process.platform));
-  injectScriptCache = { key: cacheKey, source: built };
+  injectScriptCaches.key = cacheKey;
+  injectScriptCaches.source = built;
   return built;
-}
-
-function injectWidgetManual() {
-  if (manualInjectPromise) return manualInjectPromise;
-  manualInjectPromise = injectWidget('manual').finally(() => {
-    manualInjectPromise = null;
-  });
-  return manualInjectPromise;
-}
-
-async function readCdpTargets() {
-  if (!cdp.port) return [];
-  try {
-    const r = await fetch(`http://127.0.0.1:${cdp.port}/json/list`, { signal: AbortSignal.timeout(1500) });
-    const list = await r.json();
-    return (Array.isArray(list) ? list : []).map((t) => ({ id: t.id, type: t.type, title: t.title, url: t.url }));
-  } catch (e) {
-    return [{ error: e.message }];
-  }
 }
 
 function readLogTail(maxLines = 120) {
@@ -12278,33 +10136,14 @@ function readLogTail(maxLines = 120) {
 }
 
 async function collectDiagnostics(reason) {
-  const targets = (await readCdpTargets()).map((target) => ({
-    ...target,
-    url: target && target.url ? redactDiagnosticText(target.url, 2000) : target && target.url,
-  }));
-  const result = {
+  return {
     schema: 1,
     generatedAt: new Date().toISOString(),
     reason: reason || 'manual',
     daemon: { version: DAEMON_VERSION, buildId: DAEMON_BUILD_ID, pid: process.pid, platform: process.platform, arch: process.arch, node: process.version },
     paths: { dataDir: DATA_DIR, logFile: logFile(DATA_DIR), rendererLogFile: rendererLogFile(DATA_DIR), diagnosticsFile: DIAGNOSTICS_FILE, authFile: currentAuthFile(), authFiles: listAuthRecords().map((item) => item.file) },
-    cdp: { connected: cdp.connected, port: cdp.port, targetUrl: redactDiagnosticText(cdp.targetUrl || '', 2000), error: redactDiagnosticText(cdp.error || '', 2000), targets },
-    injection: null,
     logTail: readLogTail(),
   };
-  if (cdp.connected) {
-    try {
-      const r = await cdpSend('Runtime.evaluate', {
-        expression: '({ url: location.href, title: document.title, readyState: document.readyState, body: !!document.body, root: !!document.querySelector(".wbs-root"), widget: !!window.__wbsWidget, diag: !!window.__wbsDiag })',
-        returnByValue: true,
-      });
-      result.injection = r && r.result && r.result.value;
-      if (result.injection && result.injection.url) result.injection.url = redactDiagnosticText(result.injection.url, 2000);
-    } catch (e) {
-      result.injection = { error: e.message };
-    }
-  }
-  return result;
 }
 
 async function writeDiagnosticsSnapshot(reason) {
@@ -12939,11 +10778,12 @@ async function yieldAutoCopyToRenderer(options = {}) {
   if (options && options.waitForInjection === false) return;
   const reloadPriority = rendererReloadPriorityPromise;
   if (reloadPriority) await reloadPriority;
-  const pending = pendingReloadInjection;
-  if (pending && !pending.settled) await pending.ready;
 }
 
-const MAX_SESSION_EXPORT_FILES = 20000;
+// 手动导出配套 1GB 上限放宽文件数；仍超限时降级为仅会话记录而不是拒绝。
+const MAX_SESSION_EXPORT_FILES_ENV = Number(process.env.WORKDADDY_SESSION_EXPORT_MAX_FILES);
+const MAX_SESSION_EXPORT_FILES = Number.isFinite(MAX_SESSION_EXPORT_FILES_ENV) && MAX_SESSION_EXPORT_FILES_ENV > 0
+  ? Math.floor(MAX_SESSION_EXPORT_FILES_ENV) : 100000;
 const MAX_SESSION_IMPORT_ERRORS = 20;
 const MAX_SESSION_IMPORT_ERROR_LENGTH = 240;
 
@@ -13080,8 +10920,8 @@ const SESSION_COPY_COLUMNS = [
   'expert_id', 'expert_locale', 'expert_runtime_identity', 'expert_marketplace', 'permission_mode',
   'use_sandbox_cli', 'project_id',
 ];
-// Full-mirror auto-copy must not duplicate multi-hundred-MB attachment trees into
-// every account. The active conversation and manual copies remain exempt.
+// 自动同步保持 100MB：全量镜像不应把大附件树复制到每个账号。
+// 当前会话、手动同步与手动导出/导入豁免，手动上限 1GB（session-transfer.js）。
 const AUTO_COPY_MAX_MB = Number(process.env.WORKDADDY_AUTO_COPY_MAX_MB);
 const AUTO_COPY_MAX_BYTES = Number.isFinite(AUTO_COPY_MAX_MB) && AUTO_COPY_MAX_MB > 0
   ? AUTO_COPY_MAX_MB * 1024 * 1024 : 100 * 1024 * 1024;
@@ -13318,11 +11158,21 @@ async function prepareSessionExport(ids, options = {}) {
   );
   const byId = new Map(rows.map((row) => [String(row.id), row]));
   const wbHome = PROFILE.dataRoot;
+  let warning = '';
   const sessions = selectedIds.filter((id) => byId.has(id)).map((id) => {
     const record = byId.get(id);
-    return { record, files: collectSessionArchiveFiles(wbHome, id, options) };
+    let files;
+    try {
+      files = collectSessionArchiveFiles(wbHome, id, options);
+    } catch (error) {
+      if (!/会话附件文件过多 无法导出|会话归档附件文件过多/.test(String(error && error.message || ''))) throw error;
+      files = collectSessionArchiveFiles(wbHome, id, { ...options, withoutAttachments: true });
+      warning = '附件文件超过 ' + MAX_SESSION_EXPORT_FILES + ' 个 已改为仅导出会话记录';
+    }
+    return { record, files };
   });
   if (!sessions.length) throw new Error('没有可导出的会话');
+  if (warning) sessions.warning = warning;
   return sessions;
 }
 
@@ -14143,8 +11993,8 @@ async function copySessionRecord(src, targetUid, options = {}) {
       }
       const sourceBytes = Number(mapping.sourceBytes);
       const totalBytes = Number(mapping.totalBytes);
-      const warning = (Number.isFinite(sourceBytes) ? sourceBytes : 0) > 100 * 1024 * 1024
-        ? '会话超过 100 MB 同步可能较慢' : '';
+      const warning = (Number.isFinite(sourceBytes) ? sourceBytes : 0) > 1024 * 1024 * 1024
+        ? '会话超过 1 GB 同步可能较慢' : '';
       finishAutoDirty(existingMappingTarget.id);
       return {
         status: 'skipped', sourceId: sourceRow.id, targetId: existingMappingTarget.id,
@@ -14244,14 +12094,14 @@ async function copySessionRecord(src, targetUid, options = {}) {
           sourceBytes: left.totalBytes, totalBytes: left.totalBytes,
         });
       });
-      const warning = left.totalBytes > 100 * 1024 * 1024 ? '会话超过 100 MB 同步可能较慢' : '';
+      const warning = left.totalBytes > 1024 * 1024 * 1024 ? '会话超过 1 GB 同步可能较慢' : '';
       finishAutoDirty(targetId, titleChanged || runtimeRepairBytes > 0);
       return { status: titleChanged || runtimeRepairBytes ? 'copied' : 'skipped', sourceId: src.id, targetId, branched: false, failedFiles: 0, warning, sourceBytes: left.totalBytes, totalBytes: left.totalBytes, copiedBytes: runtimeRepairBytes };
     }
     let right = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, targetId, aliases, syncCache);
     // Size is advisory only; both manual and automatic sync keep all files.
-    const warning = Math.max(left.totalBytes, right.totalBytes) > 100 * 1024 * 1024
-      ? '会话超过 100 MB 同步可能较慢' : '';
+    const warning = Math.max(left.totalBytes, right.totalBytes) > 1024 * 1024 * 1024
+      ? '会话超过 1 GB 同步可能较慢' : '';
     // Selection may have yielded while inspecting other legacy copies.
     // Require the chosen complete snapshot to remain the same before writing.
     if (!branched && selection.snapshot.records && sessionSync.compareSnapshots(selection.snapshot, right).kind !== 'equal') {
@@ -14762,39 +12612,52 @@ function sessionPinAccountReady(uid) {
   return !!(account && String(account.uid || '') === String(uid || '') && !sessionAccountAmbiguous(uid));
 }
 
-async function evaluateSessionPins(fn, uid, payload) {
-  if (!cdp.connected || !sessionPinAccountReady(uid)) return null;
-  const account = currentAccount();
-  const expected = { uid: String(account.rawUid || account.uid), type: account.type || '', enterpriseId: account.enterpriseId || '' };
-  let timer;
+// 独立应用没有调试端口：官方 5.14 起会话置顶的权威已在 sessions.pin_order
+// （0=未置顶，>0=置顶且值越大越靠前），工作区置顶在 spaces.pinned；直接读写 SQLite。
+async function readStandalonePinSnapshotForAccount(who) {
   try {
-    const result = await Promise.race([
-      cdpSend('Runtime.evaluate', {
-        expression: '(' + fn.toString() + ')(' + JSON.stringify(expected) + ',' + JSON.stringify(payload === undefined ? null : payload) + ')',
-        awaitPromise: true, returnByValue: true,
-      }),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('同步会话置顶超时')), 3000); }),
-    ]);
-    if (result?.exceptionDetails) return null;
-    return result?.result?.value;
-  } finally { clearTimeout(timer); }
+    if (typeof sessionHasColumn === 'function' && !(await sessionHasColumn('pin_order'))) return null;
+    const sessions = await sqliteQuery(
+      'SELECT id FROM sessions WHERE user_id = ? AND pin_order > 0 AND (deleted_at IS NULL OR deleted_at < 0) ORDER BY pin_order DESC, id ASC;',
+      [who]
+    );
+    const spaces = await sqliteQuery(
+      'SELECT id FROM spaces WHERE user_id = ? AND pinned <> 0 AND (deleted_at IS NULL OR deleted_at < 0);',
+      [who]
+    );
+    return {
+      sessions: sessions.map((row) => String(row.id || '')).filter(Boolean),
+      spaces: spaces.map((row) => String(row.id || '')).filter(Boolean),
+    };
+  } catch (_) { return null; }
+}
+
+async function applyStandalonePinActions(uid, pinSessions, unpinSessions) {
+  if (typeof sessionHasColumn === 'function' && !(await sessionHasColumn('pin_order'))) return false;
+  try {
+    for (const id of unpinSessions) {
+      await sqliteRun('UPDATE sessions SET pin_order = 0 WHERE id = ? AND user_id = ?;', [id, uid]);
+    }
+    // 与官方一致按 MAX(pin_order)+1 递增；逆序投递以还原源列表的前后顺序。
+    for (const id of pinSessions.slice().reverse()) {
+      const rows = await sqliteQuery('SELECT COALESCE(MAX(pin_order), 0) AS maxPin FROM sessions WHERE user_id = ?;', [uid]);
+      const nextPin = Number(rows && rows[0] && rows[0].maxPin || 0) + 1;
+      await sqliteRun('UPDATE sessions SET pin_order = ? WHERE id = ? AND user_id = ? AND (deleted_at IS NULL OR deleted_at < 0);', [nextPin, id, uid]);
+    }
+    const check = async (ids, expected) => {
+      if (!ids.length) return true;
+      const rows = await sqliteQuery('SELECT id, pin_order FROM sessions WHERE id IN (' + sqlPlaceholders(ids) + ') AND user_id = ?;', [...ids, uid]);
+      const actual = new Map(rows.map((row) => [String(row.id || ''), Number(row.pin_order || 0)]));
+      return ids.every((id) => expected === 0 ? actual.get(id) === 0 : actual.get(id) > 0);
+    };
+    return (await check(pinSessions, 1)) && (await check(unpinSessions, 0));
+  } catch (_) { return false; }
 }
 
 async function readPinSnapshotForAccount(uid) {
   const who = String(uid || '');
   if (!who || !sessionPinAccountReady(who)) return null;
-  if (PROFILE.kind === 'workbuddy') {
-    // 会话置顶在渲染进程的官方置顶列表里；工作区置顶在官方 spaces.pinned。
-    const sessions = await evaluateSessionPins(readPinsInRenderer, who, null);
-    if (!Array.isArray(sessions)) return null;
-    try {
-      const spaces = await sqliteQuery(
-        'SELECT id FROM spaces WHERE user_id = ? AND pinned <> 0 AND (deleted_at IS NULL OR deleted_at < 0);',
-        [who]
-      );
-      return { sessions, spaces: spaces.map((row) => String(row.id || '')).filter(Boolean) };
-    } catch (_) { return null; }
-  }
+  if (PROFILE.kind === 'workbuddy') return readStandalonePinSnapshotForAccount(who);
   if (PROFILE.kind === 'codebuddy') {
     // CodeDaddy 的置顶存在 catalog 的 conversations.pinned；没有工作区置顶字段。
     try {
@@ -14916,7 +12779,7 @@ async function applyPinActions(uid, actions) {
   const unpinSpaces = (actions && Array.isArray(actions.unpinSpaces) ? actions.unpinSpaces : []).map(String).filter(Boolean);
   if (PROFILE.kind === 'workbuddy') {
     if (pinSessions.length || unpinSessions.length) {
-      const ok = await evaluateSessionPins(applyPinsInRenderer, who, { pinSessions, unpinSessions });
+      const ok = await applyStandalonePinActions(who, pinSessions, unpinSessions);
       if (ok !== true) return false;
     }
     if (pinSpaces.length || unpinSpaces.length) {
@@ -15499,42 +13362,10 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
 }
 
 async function refreshWorkBuddySessionList(targetUid, reason = 'sessions') {
-  // WorkBuddy writes session SQLite directly, bypassing its list-change bus.
-  // Its first snapshot can therefore predate a migration, account switch, or
-  // copy batch. Use the official collection refresh (including grouped
-  // folders), never navigation or a second renderer reload. CodeBuddy already
-  // publishes native upserts; it has a different store and must not enter this
-  // SDK path.
+  // 独立应用直接读写 SQLite，面板按页面轮询刷新，不需要通知宿主渲染进程重取列表。
   if (PROFILE.kind !== 'workbuddy') return false;
-  if (!cdp.connected || String((currentAccount() || {}).uid || '') !== String(targetUid || '')) return false;
-  let timer;
-  try {
-    const response = await Promise.race([
-      cdpSend('Runtime.evaluate', {
-        expression: `(async function () {
-          var conversations = window.wb && window.wb.conversations;
-          if (!conversations || typeof conversations.ensureList !== 'function') return false;
-          await conversations.ensureList('local', { view: 'active', page: 1, size: 100000 });
-          return true;
-        })()`,
-        awaitPromise: true,
-        returnByValue: true,
-      }),
-      // The official SDK publishes local rows first, then optionally waits for
-      // cloud folders. A slow cloud response must not hold the copy queue or
-      // delay restoring the selected conversation indefinitely.
-      new Promise(resolve => { timer = setTimeout(() => resolve(null), 2000); }),
-    ]);
-    const confirmed = response && response.result && response.result.value === true;
-    log('[' + reason + '] 列表刷新' + (confirmed ? '已完成' : '未确认 已保留本地会话数据'));
-    return confirmed;
-  } catch (_) {
-    // A disconnected renderer cannot invalidate already committed files/rows.
-    log('[' + reason + '] 列表刷新暂不可用 已保留本地会话数据');
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
+  log('[' + reason + '] 独立应用直接读写 SQLite 无需宿主刷新列表');
+  return false;
 }
 
 // ===== 共享会话池：单份会话 + 切换账号时转移所有权 =====
@@ -17146,7 +14977,6 @@ async function restoreSharedPoolBackup(backupDir, options = {}) {
       if (options.restart === true && clientQuit) {
         try {
           await relaunchWorkBuddy();
-          resetClientDebugState();
           log('[shared-pool] 恢复失败后已重新启动 ' + PROFILE.name);
         } catch (relaunchError) {
           log('[shared-pool] 恢复失败且无法重新启动 ' + PROFILE.name + ': ' + relaunchError.message);
@@ -17157,7 +14987,6 @@ async function restoreSharedPoolBackup(backupDir, options = {}) {
     if (options.restart === true) {
       try {
         await relaunchWorkBuddy();
-        resetClientDebugState();
         log('[shared-pool] 恢复完成 已重新启动 ' + PROFILE.name);
       } catch (error) {
         log('[shared-pool] 恢复完成 但重新启动 ' + PROFILE.name + ' 失败: ' + error.message);
@@ -17400,6 +15229,10 @@ function json(res, code, obj) {
     code = 400;
     obj = { ok: false, error: '请求体不是合法的 JSON' };
   }
+  // 匿名功能统计：只记录白名单里的成功操作，预览类响应与失败请求不计入。
+  if (code >= 200 && code < 400 && obj && obj.ok !== false && res.__wbsTrackRoute) {
+    noteUsageRouteSuccess(res.__wbsTrackMethod, res.__wbsTrackRoute, obj);
+  }
   const body = JSON.stringify(obj);
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
@@ -17467,7 +15300,6 @@ function isApiRequestAuthorized(req, p) {
   // ACAO，这里再叠一层凭证要求：null 来源必须带当前 profile 的 token 才放行。
   if (origin === 'null') return hasApiToken(req);
   if (PUBLIC_API_PATHS.has(p)) return true;
-  // /api/inject 不再按「无 Origin」免 token：本机任意进程都必须带凭证才能触发注入。
   return hasApiToken(req);
 }
 
@@ -17498,28 +15330,14 @@ function publicRateLimitRetryAfter(req, p) {
   return Math.max(1, Math.ceil((bucket.windowStart + PUBLIC_RATE_LIMIT_WINDOW_MS - now) / 1000));
 }
 
-function isAllowedDevtoolsOrigin(origin, upstreamPort) {
-  if (!origin) return true; // 仅允许无浏览器来源的本地调试客户端
-  try {
-    const u = new URL(origin);
-    const host = String(u.hostname || '').toLowerCase();
-    const port = String(u.port || (u.protocol === 'https:' ? 443 : 80));
-    return (host === '127.0.0.1' || host === 'localhost' || host === '[::1]') && port === String(upstreamPort);
-  } catch (_) {
-    return false;
-  }
-}
-
-const MAX_READ_BODY_BYTES = 256 * 1024 * 1024;
+const MAX_READ_BODY_BYTES = 1024 * 1024 * 1024;
 const MAX_API_BODY_BYTES = 8 * 1024 * 1024;
 const WALLPAPER_BODY_BYTES = 16 * 1024 * 1024;
-// 按真实路由分别设定上限：会话导入的旧版 JSON 备份 256MB（新版 .wds 走二进制分片
-// 上传，上限在 session-transfer.js 的 1GB）、主题视频 128MB（与上传处理器同一常量）、
+// 按真实路由分别设定上限：会话导入 1GB（与 session-transfer.js 的手动上限一致）、
 // 自定义壁纸 16MB（10MB 图片 base64 膨胀的余量），其余 API 一律 8MB。
 // 只按完整路径匹配，避免任意 /api/* 把大上限带进来；不存在的备份路由不再占位。
 const LARGE_BODY_PATHS = new Map([
   ['/api/sessions/import', MAX_READ_BODY_BYTES],
-  ['/api/theme-video/upload', VIDEO_MAX_BYTES],
   ['/api/custom-wallpapers', WALLPAPER_BODY_BYTES],
 ]);
 function bodyLimitForPath(p) {
@@ -17543,7 +15361,7 @@ function oversizedBodyErrorText(req) {
   const raw = String((req && req.url) || '');
   const cut = raw.indexOf('?');
   const pathname = cut >= 0 ? raw.slice(0, cut) : raw;
-  if (pathname === '/api/sessions/import') return '旧版 JSON 备份不能超过 256MB 请用当前版本重新导出为 .wds 备份';
+  if (pathname === '/api/sessions/import') return '旧版 JSON 备份不能超过 1 GB 请用当前版本重新导出为 .wds 备份';
   return '请求体过大';
 }
 // 413 必须尽量把 JSON 响应写完再断开：直接 destroy 会让客户端只看到 ECONNRESET，
@@ -17946,37 +15764,6 @@ function refreshAutoContinueIfEnabled() {
     log('[auto-continue] 启动补写失败: ' + e.message);
   }
 }
-/** 通过 CDP 完成「聚焦 composer → 全选 → 真实输入「如果未完成，继续执行；已完成则回复"已完成"」→ 真实 Enter 发送」。
- *  Input.insertText / dispatchKeyEvent 均为 isTrusted 真实输入事件，Slate/React 必然响应，
- *  且内容非空时 Slate 自动隐藏占位符（解决 execCommand 模拟输入导致的占位符重叠/事件不生效）。 */
-async function acDispatchEnter() {
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  const r = await cdpSend('Runtime.evaluate', {
-    expression: `(()=>{const ce=document.querySelector('.chat-container [contenteditable="true"]')||document.querySelector('[contenteditable="true"]');if(!ce)return 'no-composer';ce.focus();var sel=window.getSelection();var r=document.createRange();r.selectNodeContents(ce);sel.removeAllRanges();sel.addRange(r);return 'ok'})()`,
-    returnByValue: true,
-  });
-  // cdpSend() 返回 CDP msg.result，Runtime.evaluate 的值位于 r.result.value。
-  // composer 不存在时后续输入事件全部空转，必须明确失败。
-  const state = r && r.result && r.result.value;
-  if (state !== 'ok') throw new Error('no-composer');
-  await cdpSend('Input.insertText', { text: '如果未完成 继续执行 已完成则回复"已完成"' });
-  await new Promise((r2) => setTimeout(r2, 260)); // 等待 React/Slate 状态同步（太短会导致 Enter 时内容未落定、首次发送无效）
-  await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
-  await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
-}
-
-/** 通过 CDP 直接发送「当前输入框已有内容」：仅聚焦 + 真实 Enter（不写入任何文字） */
-async function acSendCurrentInput() {
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  const r = await cdpSend('Runtime.evaluate', {
-    expression: `(()=>{const ce=document.querySelector('.chat-container [contenteditable="true"]')||document.querySelector('[contenteditable="true"]');if(!ce)return 'no-composer';ce.focus();return 'ok'})()`,
-    returnByValue: true,
-  });
-  if (!(r && r.result && r.result.value === 'ok')) throw new Error('no-composer');
-  await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
-  await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
-}
-
 /* ================= 会话模块（session）：暂存提示词 & 快捷短语 ================= */
 // 开关状态 + 短语列表持久化在 ~/.workbuddy/settings.json 的 wbs.session 域（与 noDisturb/autoContinue 同模式）。
 // 默认值：暂存提示词开、快捷短语开（属性缺省即按开处理，保证旧用户全新功能默认可用）。
@@ -18027,9 +15814,7 @@ function readSessionState() {
       }
     }
   }
-  const result = sessBuild(st, phrases);
-  if (PROFILE.capabilities.themeTakeover === false) result.themeTakeoverEnabled = false;
-  return result;
+  return sessBuild(st, phrases);
 }
 function writeSessionState(state) {
   const s = readWorkbuddySettings();
@@ -18043,7 +15828,6 @@ function writeSessionState(state) {
   writeWorkbuddySettings(s);
 }
 function setSessionSwitch(name, enabled) {
-  if (name === 'themeTakeoverEnabled' && enabled && PROFILE.capabilities.themeTakeover === false) throw new Error('CodeBuddy 暂不支持毛玻璃主题');
   if (SESS_SWITCHES.indexOf(name) === -1) throw new Error('未知开关: ' + name);
   const st = readSessionState();
   st[name] = !!enabled;
@@ -18095,14 +15879,6 @@ function reorderQuickPhrases(ids) {
   state.phrases = ordered;
   writeSessionState(state);
   return readSessionState();
-}
-async function insertQuickPhraseIntoComposer(text) {
-  const value = String(text || '');
-  if (!value.trim()) throw new Error('短语不能为空');
-  if (value.length > 10000) throw new Error('快捷短语过长');
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  await cdpSend('Input.insertText', { text: value });
-  return { inserted: true };
 }
 function normalizeQuickPhraseIds(ids) {
   if (!Array.isArray(ids)) throw new Error('快捷短语选择必须是数组');
@@ -18156,684 +15932,6 @@ function importQuickPhrases(content, password) {
   writeSessionState(state);
   return { state: readSessionState(), imported, skipped };
 }
-/** 通过 CDP 发送指定短语：聚焦 composer → 全选 → 真实输入短语 → 真实 Enter（replace 式发送，多行短语按段落插入） */
-async function acSendPhrase(text, options = {}) {
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  const message = String(text || '').trim();
-  if (!message) throw new Error('发送内容为空');
-  // 新版 toolbar 的 Enter 行为会受输入法/多行模式影响；复用快捷短语的完整
-  // Slate 输入链路，并在提交阶段优先点击官方 cr-send-button。
-  return sendStashToComposer({ content: { text: message, items: [] }, ...options });
-}
-
-async function selectAutomationModelById(model, options) {
-  const response = await cdpSend('Runtime.evaluate', {
-    expression: '(' + selectAutomationModel.toString() + ')(' + JSON.stringify({ model, ...options }) + ')',
-    awaitPromise: true, returnByValue: true,
-  });
-  if (response && response.exceptionDetails) {
-    const description = response.exceptionDetails.exception && response.exceptionDetails.exception.description || response.exceptionDetails.text || '未知错误';
-    throw new Error('选择会话模型失败 ' + String(description).split('\n')[0].slice(0, 240));
-  }
-  if (!response || !response.result || !response.result.value) throw new Error('选择会话模型未返回确认');
-  return response.result.value;
-}
-
-async function confirmAutomationModel(model, options) {
-  const response = await cdpSend('Runtime.evaluate', {
-    expression: '(' + verifyAutomationModel.toString() + ')(' + JSON.stringify({ model, ...options }) + ')',
-    returnByValue: true,
-  });
-  if (!response || !response.result || response.result.value !== true) throw new Error('会话模型已变化 停止发送');
-}
-
-async function restoreAutomationNewTaskPreference(selection) {
-  const response = await cdpSend('Runtime.evaluate', {
-    expression: '(' + restoreNewTaskModelPreference.toString() + ')(' + JSON.stringify(selection) + ')',
-    returnByValue: true,
-  });
-  return response && response.result && response.result.value || { restored: false };
-}
-
-function automationAgentSurfaceExpression(focusComposer) {
-  return `(function(){
-    function visible(el){if(!el||el.closest('.wbs-root'))return false;var r=el.getBoundingClientRect();var s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}
-    function isNewTask(el){var aria=(el.getAttribute('aria-label')||'').trim();var text=(el.innerText||el.textContent||'').trim();return /^(新建任务|New Task)$/i.test(aria)||/^(新建任务|New Task)$/i.test(text)}
-    function composerText(el){
-      if(!el)return '';
-      if(el.tagName==='TEXTAREA')return String(el.value||'').replace(/[\\uFEFF\\u200B]/g,'').trim();
-      var clone=el.cloneNode(true);
-      clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(node){node.remove()});
-      return String(clone.innerText||clone.textContent||'').replace(/[\\uFEFF\\u200B]/g,'').trim();
-    }
-    function centerOf(el){var r=el.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}}
-    function hitTest(el,pt){try{var t=document.elementFromPoint(pt.x,pt.y);return !!(t&&(t===el||el.contains(t)||t.contains(el)))}catch(_){return false}}
-    function fiberOf(el){
-      try{
-        var key=Object.keys(el).find(function(k){return k.indexOf('__reactFiber$')===0||k.indexOf('__reactInternalInstance$')===0});
-        return key?el[key]:null;
-      }catch(_){return null}
-    }
-    // 新建任务页输入框底部选择分组下拉里的工作区候选 DOM 提供坐标与可点性 
-    // React fiber 上 DropdownMenuList.items 提供每项的完整 cwd tooltip 顺序用
-    // aria-posinset 对齐 对不上再按 label 兜底 底部新建分组 选择本地文件夹 /
-    // 不使用分组不是 .cr-workspace-picker-popover__item 不会混进来 
-    function pickerItems(){
-      var out=[];
-      Array.from(document.querySelectorAll('li.cr-workspace-picker-popover__item')).forEach(function(li){
-        if(!visible(li))return;
-        var label=String(li.innerText||li.textContent||'').trim();
-        var cwd='';
-        for(var node=fiberOf(li),depth=0;node&&depth<14;depth++,node=node.return){
-          var props=node.memoizedProps;
-          var items=props&&props.items;
-          if(!Array.isArray(items))continue;
-          var pos=parseInt(String(li.getAttribute('aria-posinset')||''),10);
-          var item=(pos>=1&&pos<=items.length)?items[pos-1]:null;
-          if(!item||String(item.label||'').trim()!==label){
-            item=null;
-            for(var i=0;i<items.length;i++){if(items[i]&&String(items[i].label||'').trim()===label){item=items[i];break}}
-          }
-          if(item){label=String(item.label||label).trim()||label;cwd=String(item.tooltip||'').trim()}
-          break;
-        }
-        var point=centerOf(li);
-        out.push({
-          label:label,
-          cwd:cwd,
-          selected:String(li.getAttribute('aria-checked')||'')==='true'||/\\bselected\\b/.test(String(li.className||'')),
-          x:point.x,
-          y:point.y,
-          clickable:visible(li)&&hitTest(li,point)
-        });
-      });
-      return out;
-    }
-    // 旧版 5.13.1 之前 侧栏仍是折叠分组 分组祖先 fiber 上有 props.cwd 分组自带
-    // hover-only新建任务按钮 新版这些字段都不存在 所以这里只作为选择分组下拉
-    // 不可用时的兜底来源 主路径仍然是 pickerTrigger / pickerItems 
-    function fiberPropsCwd(el){
-      try{
-        for(var node=fiberOf(el),depth=0;node&&depth<12;depth++,node=node.return){
-          var props=node.memoizedProps;
-          if(props&&typeof props.cwd==='string'&&props.cwd.trim())return props;
-        }
-      }catch(_){}
-      return null;
-    }
-    function legacyWorkspaces(){
-      var out=[];
-      Array.from(document.querySelectorAll('.collapsible-section')).forEach(function(section){
-        var btn=section.querySelector('button.workspace-new-task-button');
-        if(!btn)return;
-        var props=fiberPropsCwd(section);
-        if(!props)return;
-        var header=section.querySelector('.collapsible-section-header');
-        var btnPoint=centerOf(btn);
-        out.push({
-          cwd:props.cwd,
-          displayName:String(props.displayName||'').trim(),
-          groupKey:String(props.groupKey||''),
-          header:header?centerOf(header):null,
-          button:btnPoint,
-          clickable:visible(btn)&&hitTest(btn,btnPoint)
-        });
-      });
-      return out;
-    }
-    // 新建任务页输入框底部的工作区选择器 即 WorkBuddy 当前绑定的 cwd 显示名 
-    // 显示名可能被宽度截断 加省略号 data-text 一般是未截断的原文 两者都带上 
-    var pickerEl=document.querySelector('.cr-workspace-picker');
-    var pickerLabel=pickerEl?pickerEl.querySelector('.cr-input-footer-item__label'):null;
-    var pickerTrigger=pickerEl&&visible(pickerEl)?centerOf(pickerEl):null;
-    var pickerItemsList=pickerItems();
-    var legacyWorkspaceList=legacyWorkspaces();
-    var boundWorkspace=null,boundWorkspaceFull=null,boundWorkspaceCwd=null;
-    if(pickerEl){
-      var labelText=String((pickerLabel&&pickerLabel.textContent)||'').trim();
-      var labelData=String((pickerLabel&&pickerLabel.getAttribute('data-text'))||'').trim();
-      boundWorkspace=labelText||labelData||null;
-      boundWorkspaceFull=labelData||labelText||null;
-      var pickerCwd=(pickerEl.getAttribute('data-cwd')||pickerEl.getAttribute('data-workspace-cwd')||'').trim();
-      var labelCwd=pickerLabel&&(pickerLabel.getAttribute('data-cwd')||pickerLabel.getAttribute('data-workspace-cwd')||'');
-      if(pickerCwd||String(labelCwd||'').trim()) boundWorkspaceCwd=pickerCwd||String(labelCwd).trim();
-    }
-    var activeNewTask=Array.from(document.querySelectorAll('button.conversation-list-tab-button.active,button.conversation-list-tab-button.conversation-list-tab-button-box')).some(function(el){return visible(el)&&isNewTask(el)&&(/\\bactive\\b/.test(typeof el.className==='string'?el.className:'')||el.getAttribute('aria-selected')==='true')});
-    var composers=Array.from(document.querySelectorAll('[contenteditable="true"],textarea')).filter(visible);
-    var composer=composers.find(function(el){return !!el.closest('.wb-home-composer')})||(activeNewTask?composers[0]:null);
-    var ready=!!composer&&(activeNewTask||!!composer.closest('.wb-home-composer'));
-    var newTaskReady=!!composer&&activeNewTask;
-    var button=null;
-    // 普通项目页也可能有 composer 自动化发送必须以 newTaskReady 为准 不能被 ready 短路 
-    if(!newTaskReady){
-      // 只认常驻可见入口 侧栏分组里的新建任务按钮是 hover-only 页面隐藏 最小化时
-      // 永远不会显形 不再作为候选 
-      var candidates=Array.from(document.querySelectorAll('button.conversation-list-tab-button.conversation-list-tab-button-box,button.conversation-list-tab-button,button[aria-label="新建任务"],button[aria-label="New Task"]'));
-      var target=candidates.find(function(el){return visible(el)&&isNewTask(el)});
-      if(target){button=centerOf(target)}
-    }
-    if(ready&&composer&&${focusComposer ? 'true' : 'false'}){
-      composer.focus();
-      if(composer.tagName!=='TEXTAREA'){var selection=window.getSelection();var range=document.createRange();range.selectNodeContents(composer);selection.removeAllRanges();selection.addRange(range)}
-    }
-    return {ready:ready,newTaskReady:newTaskReady,activeNewTask:activeNewTask,hasComposer:!!composer,composerText:composerText(composer),button:button,boundWorkspace:boundWorkspace,boundWorkspaceFull:boundWorkspaceFull,boundWorkspaceCwd:boundWorkspaceCwd,pickerTrigger:pickerTrigger,pickerItems:pickerItemsList,legacyWorkspaces:legacyWorkspaceList};
-  })()`;
-}
-
-// CodeDaddy 的 Agents 页面没有 WorkBuddy 的侧栏工作区分组、Home composer 或
-// 模型选择器。新建入口是侧栏顶部的 button.agents-new-task-button（选中时带
-// is-selected），输入区是 [data-cb-composer-main] 内的 Slate 编辑器。返回字段
-// 与 automationAgentSurfaceExpression 保持同形，供 ensure/session 复用。
-function automationCodeBuddySurfaceExpression(focusComposer) {
-  return `(function(){
-    function visible(el){if(!el)return false;var r=el.getBoundingClientRect();var s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}
-    function centerOf(el){var r=el.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}}
-    function composerText(el){
-      if(!el)return '';
-      if(el.tagName==='TEXTAREA')return String(el.value||'').replace(/[\\uFEFF\\u200B]/g,'').trim();
-      var clone=el.cloneNode(true);
-      clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(node){node.remove()});
-      return String(clone.innerText||clone.textContent||'').replace(/[\\uFEFF\\u200B]/g,'').trim();
-    }
-    var root=document.querySelector('#codebuddy-agents-container')||document;
-    var newTaskButton=root.querySelector('button.agents-new-task-button');
-    var newTaskReady=!!newTaskButton&&/(?:^|\\s)is-selected(?:\\s|$)/.test(String(newTaskButton.className||''));
-    var main=root.querySelector('[data-cb-composer-main]');
-    var composer=main?main.querySelector('[contenteditable="true"],textarea'):null;
-    var hasComposer=!!composer&&visible(composer);
-    if(hasComposer&&${focusComposer ? 'true' : 'false'}){
-      composer.focus();
-      if(composer.tagName!=='TEXTAREA'){var selection=window.getSelection();var range=document.createRange();range.selectNodeContents(composer);selection.removeAllRanges();selection.addRange(range)}
-    }
-    var button=null;
-    if(!newTaskReady&&newTaskButton&&visible(newTaskButton))button=centerOf(newTaskButton);
-    var pane=document.querySelector('.agents-split-pane[data-conversation-id]')||document.querySelector('.agents-conversation-main[data-conversation-id]');
-    var selectedRow=document.querySelector('.agents-conversation-row.is-selected[data-conversation-id]');
-    return {
-      ready:hasComposer,
-      newTaskReady:newTaskReady,
-      activeNewTask:newTaskReady,
-      hasComposer:hasComposer,
-      composerText:composerText(composer),
-      button:button,
-      boundWorkspace:null,
-      boundWorkspaceFull:null,
-      boundWorkspaceCwd:null,
-      workspaces:[],
-      conversationId:String((pane&&pane.getAttribute('data-conversation-id'))||(selectedRow&&selectedRow.getAttribute('data-conversation-id'))||'')
-    };
-  })()`;
-}
-
-async function readAutomationAgentSurface(focusComposer = false) {
-  const response = await cdpSend('Runtime.evaluate', {
-    expression: isCodeBuddyProfile() ? automationCodeBuddySurfaceExpression(focusComposer) : automationAgentSurfaceExpression(focusComposer),
-    returnByValue: true,
-  });
-  return response && response.result && response.result.value;
-}
-
-// 归一化工作目录：统一分隔符、折叠重复分隔符（如 D:////Projects////foo）并去掉尾部分隔符，
-// 便于与下拉项的 tooltip 精确比对（tooltip 是 Windows 反斜杠路径，调用方通常传正斜杠 cwd）。
-// UNC 路径（\\server\share）保留开头的双斜杠。
-function normalizeAutomationWorkspaceCwd(value) {
-  const raw = String(value == null ? '' : value).trim();
-  if (!raw) return '';
-  let unified = raw.replace(/\\/g, '/');
-  unified = unified.startsWith('//')
-    ? '//' + unified.slice(2).replace(/\/{2,}/g, '/')
-    : unified.replace(/\/{2,}/g, '/');
-  unified = unified.replace(/\/+$/, '');
-  return unified || raw;
-}
-
-// 工作目录是否等价：归一化后精确比对；Windows 盘符路径大小写不敏感，其它平台保持大小写敏感。
-function automationWorkspaceCwdEquals(a, b) {
-  const left = normalizeAutomationWorkspaceCwd(a);
-  const right = normalizeAutomationWorkspaceCwd(b);
-  if (!left || !right) return false;
-  if (left === right) return true;
-  const windowsDrive = /^[A-Za-z]:(?:\/|$)/;
-  if (windowsDrive.test(left) && windowsDrive.test(right)) return left.toLowerCase() === right.toLowerCase();
-  // Windows UNC 路径（//server/share）同样大小写不敏感。
-  if (left.startsWith('//') && right.startsWith('//')) return left.toLowerCase() === right.toLowerCase();
-  return false;
-}
-
-// 分组选择器候选项（label + tooltip cwd）与目标 cwd / 工作区名的匹配规则。
-function automationPickerItemMatches(item, cwd, name) {
-  if (!item) return false;
-  const wantedCwd = normalizeAutomationWorkspaceCwd(cwd);
-  const wantedName = String(name || '').trim();
-  const itemCwd = normalizeAutomationWorkspaceCwd(item.cwd);
-  const itemName = String(item.label || '').trim();
-  if (wantedCwd && wantedName) return automationWorkspaceCwdEquals(itemCwd, wantedCwd) && itemName === wantedName;
-  if (wantedCwd) return automationWorkspaceCwdEquals(itemCwd, wantedCwd);
-  return !!wantedName && itemName === wantedName;
-}
-
-// 旧版侧栏兜底用的匹配：cwd 归一化等价、显示名全等；两者都给时必须同时满足。
-function automationLegacyWorkspaceMatches(entry, cwd, name) {
-  if (!entry) return false;
-  const wantedCwd = normalizeAutomationWorkspaceCwd(cwd);
-  const wantedName = String(name || '').trim();
-  if (!wantedCwd && !wantedName) return false;
-  if (wantedCwd && !automationWorkspaceCwdEquals(entry.cwd, wantedCwd)) return false;
-  if (wantedName && String(entry.displayName || '').trim() !== wantedName) return false;
-  return true;
-}
-
-// 工作区显示名可能被侧栏截断（尾随省略号），此时用前缀比对；未被截断的标签必须完全一致，
-// 否则「smartbox」和「smartbox-ui-vue3」这类互为前缀的工作区名会被误判成同一个。
-function automationWorkspaceLabelMatches(label, expected) {
-  const a = String(label || '').trim();
-  const b = String(expected || '').trim();
-  if (!a || !b) return false;
-  if (a === b) return true;
-  if (!/[\u2026]$|\.{3}$/.test(a)) return false;
-  const base = a.replace(/(?:[\u2026]|\.{3})$/, '').trim();
-  return !!base && b.startsWith(base);
-}
-
-// 新建任务页的绑定可能同时暴露「截断显示名」和「完整名」两种标签，任一匹配即算绑定成功。
-function automationWorkspaceBoundMatches(surface, expected, expectedCwd = '') {
-  if (!surface) return false;
-  const wantedCwd = normalizeAutomationWorkspaceCwd(expectedCwd);
-  const boundCwd = normalizeAutomationWorkspaceCwd(surface.boundWorkspaceCwd);
-  if (wantedCwd && boundCwd) return boundCwd === wantedCwd;
-  const labels = [surface.boundWorkspace, surface.boundWorkspaceFull];
-  return labels.some((label) => automationWorkspaceLabelMatches(label, expected));
-}
-
-// 旧版 WorkBuddy（侧栏仍是折叠分组、fiber 上有 props.cwd）的兜底：主路径的选择分组
-// 下拉不可用时，退回「悬停分组标题 → 点分组自己的新建任务 → 校验绑定」。5.13.x 没有
-// props.cwd，这里会找不到条目并返回 null，由调用方走 deferred（发送后落库复核）。
-async function navigateLegacyWorkspace({ surface, wantCwd, wantName, guard }) {
-  const entries = Array.isArray(surface && surface.legacyWorkspaces) ? surface.legacyWorkspaces : [];
-  if (!entries.length) return null;
-  const entry = entries.find((item) => automationLegacyWorkspaceMatches(item, wantCwd, wantName));
-  if (!entry || !entry.header) {
-    appendRunLog('session:workspace:legacy-miss');
-    return null;
-  }
-  const label = String(entry.displayName || '').trim() || wantName || wantCwd;
-  appendRunLog('session:workspace:legacy-fallback');
-  await cdpMouseMove('automation:workspaceHover', entry.header.x, entry.header.y);
-  const clickDeadline = Date.now() + 5000;
-  while (Date.now() < clickDeadline) {
-    if (guard) await guard();
-    await sleep(150);
-    const fresh = await readAutomationAgentSurface(false).catch(() => null);
-    const freshEntry = fresh && (fresh.legacyWorkspaces || []).find((item) => automationLegacyWorkspaceMatches(item, wantCwd, wantName));
-    if (!freshEntry || !freshEntry.clickable) continue;
-    await cdpMouseClick('automation:workspaceNewTask', freshEntry.button.x, freshEntry.button.y);
-    const bindDeadline = Date.now() + 15000;
-    while (Date.now() < bindDeadline) {
-      if (guard) await guard();
-      await sleep(200);
-      const after = await readAutomationAgentSurface(false).catch(() => null);
-      if (after && after.newTaskReady && automationWorkspaceBoundMatches(after, label)) {
-        return { ok: true, bound: after.boundWorkspace || label, label, cwd: entry.cwd };
-      }
-    }
-    appendRunLog('session:workspace:legacy-bind-timeout');
-    return null;
-  }
-  appendRunLog('session:workspace:legacy-unclickable');
-  return null;
-}
-
-// 把「新建任务」页切到指定工作区（cwd / 工作区名）。
-//
-// 为什么不能只靠下发提示词里的 `cd ...`：WorkBuddy 的「新建任务」默认工作目录是
-// `~/WorkBuddy/<时间戳>`，靠提示词事后找补既晚又不可靠。新建任务页输入框底部的
-// 「选择分组」下拉（.cr-workspace-picker）是常驻可见控件，点开后每一项都带 label 与
-// 完整 cwd（React fiber 上的 tooltip），选中即走 WorkBuddy 自己的绑定逻辑。
-// 侧栏分组上的 hover-only「新建任务」按钮在窗口最小化/页面隐藏时 :hover 不会更新、
-// 按钮永远不可点，所以这里只用选择器，不再有悬停路径。
-//
-// 选择器缺失（例如没有该下拉的入口/版本）时不硬失败：返回 { deferred:true }，
-// 由发送后查 sessions 表的 cwd 复核（verifyAutomationSessionWorkspaceCwd），不一致再报错。
-async function navigateAutomationWorkspace({ cwd, workspace, guard }) {
-  const wantCwd = normalizeAutomationWorkspaceCwd(cwd);
-  const wantName = String(workspace || '').trim();
-  if (!wantCwd && !wantName) return { ok: false, skipped: true };
-  const describe = wantCwd || wantName;
-  let lastLabels = '';
-  const deadline = Date.now() + 25000;
-  while (Date.now() < deadline) {
-    if (guard) await guard();
-    let surface = await readAutomationAgentSurface(false).catch(() => null);
-    if (!surface) { await sleep(200); continue; }
-    if (!surface.newTaskReady || !surface.hasComposer) {
-      // 默认的新建任务页由顶部常驻「新建任务」页签打开（不需要悬停任何分组）。
-      if (surface.button) await cdpMouseClick('automation:ensureNewTask', surface.button.x, surface.button.y);
-      await sleep(300);
-      continue;
-    }
-    // 名字模式且页面已经绑在目标分组上：不必再展开下拉。
-    if (!wantCwd && automationWorkspaceBoundMatches(surface, wantName)) {
-      return { ok: true, already: true, bound: surface.boundWorkspace, label: wantName, cwd: '' };
-    }
-    let items = Array.isArray(surface.pickerItems) ? surface.pickerItems : [];
-    if (!items.length) {
-      if (!surface.pickerTrigger) {
-        appendRunLog('session:workspace:picker-unavailable');
-        const legacy = await navigateLegacyWorkspace({ surface, wantCwd, wantName, guard });
-        if (legacy) return legacy;
-        return { ok: false, deferred: true, reason: 'picker-unavailable', cwd: wantCwd, name: wantName, label: wantName };
-      }
-      await cdpMouseClick('automation:openWorkspacePicker', surface.pickerTrigger.x, surface.pickerTrigger.y);
-      const openDeadline = Date.now() + 6000;
-      while (Date.now() < openDeadline) {
-        if (guard) await guard();
-        await sleep(150);
-        const fresh = await readAutomationAgentSurface(false).catch(() => null);
-        if (fresh && Array.isArray(fresh.pickerItems) && fresh.pickerItems.length) { surface = fresh; items = fresh.pickerItems; break; }
-      }
-      if (!items.length) {
-        appendRunLog('session:workspace:picker-not-open');
-        const legacy = await navigateLegacyWorkspace({ surface, wantCwd, wantName, guard });
-        if (legacy) return legacy;
-        return { ok: false, deferred: true, reason: 'picker-not-open', cwd: wantCwd, name: wantName, label: wantName };
-      }
-    }
-    lastLabels = items.map((item) => String(item.label || '').trim()).filter(Boolean).join(', ');
-    const matched = items.filter((item) => automationPickerItemMatches(item, wantCwd, wantName));
-    if (!matched.length) {
-      throw new Error('未在分组选择器中找到工作区 ' + describe + (lastLabels ? ' 可选 ' + lastLabels : ''));
-    }
-    if (matched.length > 1) {
-      const paths = matched.map((item) => item.cwd || item.label || '').filter(Boolean).join(' ; ');
-      throw new Error('分组选择器中有多个匹配的工作区 ' + describe + ' 请改用 cwd 精确指定 ' + paths);
-    }
-    const target = matched[0];
-    const expectedLabel = String(target.label || '').trim() || describe;
-    const targetCwd = String(target.cwd || '').trim() || wantCwd;
-    if (target.selected) {
-      await closeAutomationWorkspacePicker(guard);
-      return { ok: true, already: true, bound: expectedLabel, label: expectedLabel, cwd: targetCwd };
-    }
-    if (!target.clickable) throw new Error('分组选择器中的工作区 ' + expectedLabel + ' 不可点击');
-    await cdpMouseClick('automation:workspacePickerItem', target.x, target.y);
-    const bindDeadline = Date.now() + 8000;
-    while (Date.now() < bindDeadline) {
-      if (guard) await guard();
-      await sleep(150);
-      const after = await readAutomationAgentSurface(false).catch(() => null);
-      if (after && after.newTaskReady && automationWorkspaceBoundMatches(after, expectedLabel)) {
-        if (Array.isArray(after.pickerItems) && after.pickerItems.length) await closeAutomationWorkspacePicker(guard);
-        return { ok: true, bound: after.boundWorkspace, label: expectedLabel, cwd: targetCwd };
-      }
-    }
-    throw new Error('已点击分组选择器中的工作区 ' + expectedLabel + ' 但新建任务页未绑定到该目录');
-  }
-  throw new Error('未能在分组选择器中选择工作区 ' + describe + (lastLabels ? ' 可选 ' + lastLabels : ''));
-}
-
-// 收起「选择分组」下拉（已选中目标项或选中后弹层未自动关闭时）。
-async function closeAutomationWorkspacePicker(guard) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (guard) await guard();
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-    await sleep(200);
-    const surface = await readAutomationAgentSurface(false).catch(() => null);
-    if (!surface || !Array.isArray(surface.pickerItems) || !surface.pickerItems.length) return true;
-  }
-  return false;
-}
-
-// 发送后复核：等新会话落库，用 sessions 表的 cwd 比对目标目录；不一致直接报错。
-// 用于选择器缺失时的降级路径（发送前无法确认绑定），也用于正常路径的落库兜底校验。
-async function verifyAutomationSessionWorkspaceCwd({ conversationId, expectedCwd, deferredReason, guard, timeoutMs = 12000 }) {
-  const id = String(conversationId || '').trim();
-  const wanted = normalizeAutomationWorkspaceCwd(expectedCwd);
-  if (!id || !wanted) {
-    appendRunLog('session:workspace:db-verify-skipped' + (deferredReason ? ':' + String(deferredReason).slice(0, 40) : ''));
-    // 目标目录未知（例如只给了工作区名且选择器不可用）：无法复核，回执必须标成未校验。
-    return { ok: false, skipped: true };
-  }
-  const deadline = Date.now() + timeoutMs;
-  let lastError = '';
-  while (Date.now() < deadline) {
-    if (guard) await guard();
-    try {
-      const rows = await sqliteQuery('SELECT cwd FROM sessions WHERE id = ? LIMIT 1;', [id]);
-      if (rows && rows.length) {
-        const actual = String(rows[0].cwd || '').trim();
-        if (automationWorkspaceCwdEquals(actual, wanted)) {
-          appendRunLog('session:workspace:db-verify:ok' + (deferredReason ? ' deferred:' + String(deferredReason).slice(0, 40) : ''));
-          return { ok: true, cwd: actual };
-        }
-        appendRunLog('session:workspace:db-verify:mismatch');
-        throw new Error('会话已创建 但落库工作目录为 ' + (actual || '(空)') + ' 与目标 ' + wanted + ' 不一致');
-      }
-    } catch (error) {
-      if (String(error && error.message || '').includes('落库工作目录')) throw error;
-      lastError = String(error && error.message || error);
-    }
-    await sleep(250);
-  }
-  appendRunLog('session:workspace:db-verify-timeout' + (lastError ? ':' + lastError.slice(0, 80) : ''));
-  // 复核超时等于「不知道会话落在哪」：不能当成功返回，否则用户会以为任务在目标目录里跑。
-  throw new Error('未能在 ' + Math.round(timeoutMs / 1000) + ' 秒内确认会话落库的工作目录 目标 ' + wanted + ' 请手动核对'
-    + (lastError ? ' ' + lastError.slice(0, 120) : ''));
-}
-
-// 清空 CodeDaddy Agents 输入框：优先走 Slate 的 imperative ref（与发送链路的写入
-// 方式一致），拿不到 ref 时退回真实编辑命令。返回是否已确认为空。
-async function clearCodeBuddyComposer() {
-  const response = await cdpSend('Runtime.evaluate', {
-    expression: `(async function(){try{
-      var ed=document.querySelector('[data-cb-composer-main] [contenteditable="true"]')||document.querySelector('[data-slate-editor="true"]');
-      if(!ed)return {ok:false,error:'未找到 CodeDaddy 输入框'};
-      var f=ed[Object.keys(ed).find(function(k){return k.indexOf('__reactFiber')===0;})],ref=null;
-      for(var i=0;f&&i<40;i++,f=f.return){
-        if(f.ref&&f.ref.current&&typeof f.ref.current.replace==='function'&&typeof f.ref.current.prepareBeforeSubmit==='function'){ref=f.ref.current;break;}
-      }
-      if(ref){
-        ref.replace([{type:'text',text:''}]);
-        if(typeof ref.flushPendingContentChange==='function')ref.flushPendingContentChange();
-      } else {
-        ed.focus();
-        var sel=window.getSelection(),range=document.createRange();
-        range.selectNodeContents(ed);sel.removeAllRanges();sel.addRange(range);
-        document.execCommand('delete');
-      }
-      return {ok:true,mode:ref?'ref':'dom'};
-    }catch(e){return {ok:false,error:String(e&&e.message||e)}}})()`,
-    returnByValue: true, awaitPromise: true,
-  });
-  const value = response && response.result && response.result.value;
-  if (!value || !value.ok) throw new Error((value && value.error) || '无法清空 CodeDaddy 输入框');
-  const deadline = Date.now() + 3000;
-  while (Date.now() < deadline) {
-    await sleep(100);
-    const surface = await readAutomationAgentSurface(false).catch(() => null);
-    if (surface && !surface.composerText) return true;
-  }
-  return false;
-}
-
-// CodeDaddy 的「新建任务」页没有 WorkBuddy 的侧栏工作区 / Home composer / 草稿
-// stash 助手，入口与输入区都不同。草稿处理改为在 daemon 侧先落本地暂存，随后由
-// 发送链路用 Slate ref 整体替换内容（不会覆盖未保存的文字）。
-async function ensureCodeBuddyNewTask(options = {}) {
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  if (options.cwd || options.workspace) throw new Error('CodeDaddy 自动化暂不支持指定工作目录或工作区');
-  let surface = null;
-  let clicked = false;
-  let readySince = null;
-  const started = Date.now();
-  while (Date.now() - started < 15000) {
-    if (options.guard) await options.guard();
-    try {
-      surface = await readAutomationAgentSurface(false);
-    } catch (error) {
-      if (!/Execution context was destroyed|Cannot find (?:default execution context|context with specified id)/i.test(String(error && error.message || error))) throw error;
-      surface = null;
-    }
-    if (surface && surface.newTaskReady && surface.hasComposer) {
-      if (readySince === null) readySince = Date.now();
-      if (Date.now() - readySince >= 400) break;
-    } else {
-      readySince = null;
-      if (!clicked && surface && surface.button) {
-        await cdpMouseClick('automation:ensureNewTask', surface.button.x, surface.button.y);
-        clicked = true;
-      }
-    }
-    await sleep(200);
-  }
-  if (options.guard) await options.guard();
-  if (!surface || !surface.newTaskReady || !surface.hasComposer) throw new Error('未找到 CodeDaddy 的新建任务入口');
-  if (readySince === null) throw new Error('CodeDaddy 新建任务页面未准备完成 拒绝发送到当前会话');
-  // 先保存原草稿再聚焦：聚焦/激进的编辑命令会把未保存文字冲掉。
-  const originalDraftText = String(surface.composerText || '');
-  if (options.guard) await options.guard();
-  surface = await readAutomationAgentSurface(true);
-  if (!surface || !surface.newTaskReady || surface.composerText !== originalDraftText) {
-    throw new Error('页面或草稿已变化 已保留草稿并取消发送');
-  }
-  let draftPreserved = false;
-  let composerCleared = !originalDraftText;
-  if (originalDraftText) {
-    try {
-      writeAutomationDraftStash((currentAccount() || {}).uid, originalDraftText);
-      draftPreserved = true;
-      log('[automation-workspace] CodeDaddy 新建任务草稿已保存到暂存');
-    } catch (error) {
-      throw new Error('未能安全保存新建任务草稿 请重试');
-    }
-    if (options.guard) await options.guard();
-    composerCleared = await clearCodeBuddyComposer();
-  }
-  if (options.guard) await options.guard();
-  surface = await readAutomationAgentSurface(false).catch(() => null);
-  if (!surface || !surface.newTaskReady) throw new Error('页面已变化 已取消发送');
-  return Object.assign({}, surface, { draftPreserved: draftPreserved, composerCleared: composerCleared });
-}
-
-async function ensureAutomationNewTask(options = {}) {
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  if (isCodeBuddyProfile()) return ensureCodeBuddyNewTask(options);
-  // 不指定工作目录时沿用默认（~/WorkBuddy/<时间戳>）；指定时先打开新建任务页，
-  // 再用输入框底部常驻的「选择分组」下拉绑定目标目录（不依赖侧栏 hover 入口）。
-  const wantsWorkspace = !!(options.cwd || options.workspace);
-  let boundWorkspace = null;
-  let workspaceLabel = String(options.workspace || '').trim();
-  let surface = null;
-  let readySince = null;
-  let settled = false;
-  const started = Date.now();
-  // Injection can finish before WorkBuddy's account route mounts the sidebar.
-  // Wait for the always-visible top "新建任务" tab entry and the composer; never
-  // send into a project composer.
-  while (Date.now() - started < 30000) {
-    if (options.guard) await options.guard();
-    try {
-      surface = await readAutomationAgentSurface(false);
-    } catch (error) {
-      if (!/Execution context was destroyed|Cannot find (?:default execution context|context with specified id)/i.test(String(error && error.message || error))) throw error;
-      surface = null;
-    }
-    if (surface && surface.newTaskReady && surface.hasComposer) {
-      // Allow route initialization to settle before focusing a newly mounted editor.
-      if (readySince === null) readySince = Date.now();
-      if (Date.now() - readySince >= 400) { settled = true; break; }
-    } else {
-      readySince = null;
-      if (surface && surface.button) {
-        await cdpMouseClick('automation:ensureNewTask', surface.button.x, surface.button.y);
-      }
-    }
-    await sleep(200);
-  }
-  if (options.guard) await options.guard();
-  if (!settled) throw new Error('新建任务页面未准备完成 拒绝发送到当前会话');
-  let expectedWorkspaceCwd = '';
-  let deferredWorkspace = null;
-  if (wantsWorkspace) {
-    // 打开新建任务页只保证页面就绪；新会话落到哪个目录由分组选择器决定。
-    const navigated = await navigateAutomationWorkspace({ cwd: options.cwd, workspace: options.workspace, guard: options.guard });
-    if (navigated && navigated.deferred) {
-      // 选择器缺失：发送前无法确认绑定，先放行，等会话落库后由 sessions 表的 cwd 复核。
-      deferredWorkspace = { reason: navigated.reason || 'picker-unavailable', cwd: navigated.cwd || '', name: navigated.name || '' };
-      expectedWorkspaceCwd = normalizeAutomationWorkspaceCwd(options.cwd || deferredWorkspace.cwd || '');
-      workspaceLabel = workspaceLabel || deferredWorkspace.name || '';
-      appendRunLog('session:workspace:deferred:' + String(deferredWorkspace.reason).slice(0, 40));
-    } else {
-      boundWorkspace = navigated && navigated.bound || null;
-      expectedWorkspaceCwd = normalizeAutomationWorkspaceCwd(navigated && navigated.cwd || options.cwd || '');
-      workspaceLabel = navigated && navigated.label || workspaceLabel
-        || normalizeAutomationWorkspaceCwd(options.cwd).split('/').filter(Boolean).pop() || '';
-      if (boundWorkspace) log('[automation-workspace] bound=' + String(boundWorkspace).slice(0, 60));
-      surface = await readAutomationAgentSurface(false);
-      // 落草稿之前再核一次绑定：中途任何变化都可能把新建任务页切到别的工作区，
-      // 此时宁可失败也不能把消息发进错误的目录。
-      const expected = workspaceLabel || boundWorkspace || '';
-      if (!automationWorkspaceBoundMatches(surface, expected)) {
-        const shown = surface && (surface.boundWorkspace || surface.boundWorkspaceFull) || '(无)';
-        throw new Error('新建任务页当前绑定工作区为 ' + shown + ' 与目标 ' + expected + ' 不一致 已停止发送');
-      }
-      boundWorkspace = surface.boundWorkspace || surface.boundWorkspaceFull || boundWorkspace;
-    }
-  }
-  const originalDraftText = surface.composerText;
-  // WorkBuddy retains the home draft. Preserve it through the existing local
-  // stash before trusted editor commands replace it; never log the contents.
-  const backup = await cdpSend('Runtime.evaluate', {
-    expression: `(async function(){var s=${automationAgentSurfaceExpression(false)};if(!s.newTaskReady||typeof window.__wbsSaveAutomationDraft!=='function')return {saved:false};return window.__wbsSaveAutomationDraft()})()`,
-    returnByValue: true, awaitPromise: true,
-  });
-  const saved = backup && backup.result && backup.result.value;
-  if (!saved || !saved.saved) throw new Error('未能安全保存新建任务草稿 请重试');
-  if (options.guard) await options.guard();
-  surface = await readAutomationAgentSurface(true);
-  if (!surface || !surface.newTaskReady || surface.composerText !== originalDraftText) throw new Error('页面或草稿已变化 已保留草稿并取消发送');
-  // The renderer helper already verified the saved draft. These
-  // commands go to the editor directly, avoiding native macOS menu shortcuts.
-  if (surface.composerText) {
-    await cdpSend('Input.dispatchKeyEvent', { type: 'rawKeyDown', commands: ['selectAll'] });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp' });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
-    const clearDeadline = Date.now() + 3000;
-    do {
-      await sleep(100);
-      if (options.guard) await options.guard();
-      surface = await readAutomationAgentSurface(false);
-      if (surface && surface.newTaskReady && !surface.composerText) break;
-    } while (Date.now() < clearDeadline);
-  }
-  if (!surface || surface.composerText) surface = await readAutomationAgentSurface(false);
-  if (!surface || !surface.newTaskReady || surface.composerText) throw new Error('新建任务输入框尚未清空 原草稿已保留在暂存');
-  return boundWorkspace || deferredWorkspace
-    ? Object.assign({}, surface, { boundWorkspace, expectedWorkspaceCwd, deferredWorkspace })
-    : surface;
-}
-
-let automationAgentCreating = false;
-async function openNewAutomationAgentTask(prompt, options = {}) {
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  if (automationAgentCreating) throw new Error('正在创建 Agent 任务 请稍候');
-  const text = String(prompt || '').trim();
-  if (!text || text.length > 50000) throw new Error('Agent 提示词为空或过长');
-  automationAgentCreating = true;
-  try {
-    await ensureAutomationNewTask({ cwd: options.cwd, workspace: options.workspace });
-    // Reuse the tested Slate multiline input and official send-button path.
-    await sendStashToComposer({ content: { text, items: [] } });
-    for (let attempt = 0; attempt < 25; attempt++) {
-      await sleep(200);
-      const after = await readAutomationAgentSurface(false);
-      if (after && (!after.newTaskReady || !after.composerText)) return { sent: true };
-    }
-    throw new Error('Agent 提示词未发送 请重试');
-  } finally { automationAgentCreating = false; }
-}
-
 // 当前账号缓存：auth 文件变化由 fs.watch/scheduleBackup 触发失效；
 // 5 分钟兜底 TTL 防止极端情况下事件丢失导致长期使用旧身份。
 const CURRENT_ACCOUNT_CACHE_MS = 5 * 60 * 1000;
@@ -19190,32 +16288,9 @@ function stashRecordByKey(key) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-/** 通过 CDP 抓取侧边栏会话列表，返回 conversationId -> 会话名 映射（用于筛选下拉展示会话名而非 id） */
+/** 独立应用没有宿主侧边栏可抓取：会话名映射为空，前端回退展示会话 id。 */
 async function fetchConvNames() {
-  if (!cdp.connected) return {};
-  const expr = `(function(){
-    try {
-      var map = {};
-      var els = document.querySelectorAll('.conversation-item[data-conversation-id],[data-conversation-id]');
-      for (var i = 0; i < els.length; i++) {
-        var el = els[i];
-        var id = el.getAttribute('data-conversation-id');
-        if (!id || map[id]) continue;
-        var txt = (el.innerText || el.textContent || '') || '';
-        // 第一行是会话标题 后续行是时间等 如 "11小时前" 
-        var line = (txt.split('\\n')[0] || '').trim().replace(/\s+/g, ' ').slice(0, 60);
-        if (!line) continue;
-        map[id] = line;
-      }
-      return map;
-    } catch (e) { return {}; }
-  })()`;
-  try {
-    const r = await cdpSend('Runtime.evaluate', { expression: expr, returnByValue: true });
-    return (r.result && r.result.value) || {};
-  } catch (_) {
-    return {};
-  }
+  return {};
 }
 
 /** 删除单条暂存记录（删文件 + 同步 stash-index.json） */
@@ -19375,61 +16450,6 @@ function displayInspirationContent(record) {
   return record.original || null;
 }
 
-/**
- * 检测 WorkBuddy 当前是否在回复中（AI 生成消息）。
- * 回复中输入框状态异常，回填图片/文字容易失败，且此时发送会进入 WorkBuddy 的消息队列等回复完成后自动发送——
- * 因此发送暂存提示词前必须先等 AI 空闲。
- */
-function buildBusyExpr() {
-  return `(function(){
-    try {
-      var sels = [
-        '.assistant-message[class*="loading"]',
-        '[class*="_loadingMessage_"]',
-        '[class*="_loadingText_"]',
-        '[class*="typing"]',
-        '[class*="generating"]',
-        '[title*="停止"],[aria-label*="停止"]'
-      ];
-      for (var i = 0; i < sels.length; i++) {
-        var els = document.querySelectorAll(sels[i]);
-        for (var j = 0; j < els.length; j++) {
-          if (els[j].closest && els[j].closest('.wbs-root')) continue;
-          var r = els[j].getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) return true;
-        }
-      }
-      return false;
-    } catch (e) { return false; }
-  })()`;
-}
-
-/** 等待 AI 空闲；超时返回 false */
-async function waitAiIdle(maxMs = 60000, pollMs = 500, isCancelled = () => false) {
-  if (!cdp.connected) return true; // CDP 未连接时不等待（后续会报错）
-  log('[quick-phrase-diagnostics] wait-idle:start ' + JSON.stringify({ maxMs, pollMs, targetUrl: cdp.targetUrl }));
-  const expr = buildBusyExpr();
-  const t0 = Date.now();
-  let probes = 0;
-  if (isCancelled()) throw new Error('任务已停止');
-  while (Date.now() - t0 < maxMs) {
-    if (isCancelled()) throw new Error('任务已停止');
-    try {
-      const r = await cdpSend('Runtime.evaluate', { expression: expr, returnByValue: true });
-      const busy = (r.result && r.result.value) === true;
-      probes++;
-      log('[quick-phrase-diagnostics] wait-idle:probe ' + JSON.stringify({ probe: probes, elapsedMs: Date.now() - t0, busy, active: await cdpFocusDiagnostics('wait-idle:probe', { probe: probes, busy }) }));
-      if (!busy) { log('[quick-phrase-diagnostics] wait-idle:finish ' + JSON.stringify({ ok: true, probes, elapsedMs: Date.now() - t0 })); return true; }
-    } catch (error) {
-      log('[quick-phrase-diagnostics] wait-idle:finish ' + JSON.stringify({ ok: true, reason: 'evaluate-error', error: error.message, probes, elapsedMs: Date.now() - t0 }));
-      return true; // evaluate 异常按空闲处理
-    }
-    await new Promise((res) => setTimeout(res, pollMs));
-  }
-  log('[quick-phrase-diagnostics] wait-idle:finish ' + JSON.stringify({ ok: false, reason: 'timeout', probes, elapsedMs: Date.now() - t0 }));
-  return false;
-}
-
 /* ================= 主题系统（WorkBuddy 换肤，VSCode theme 同构） =================
  * 原理：WorkBuddy 界面全部通过 CSS 变量（--wb-* / --wb-color-* / --dc-*）取色，
  * 主题 = 一组「变量 → 颜色」覆盖，注入为 :root 上的 <style> 即可全局换肤。
@@ -19453,21 +16473,25 @@ function sniffWallpaperImage(buf) {
 }
 const wallpaperRotation = createWallpaperRotation({
   configFile: path.join(DATA_DIR, 'wallpaper-rotation.json'),
-  isActive: () => !!(PROFILE.capabilities.theme && PROFILE.capabilities.themeTakeover !== false &&
-    cdp.connected && readSessionState().themeTakeoverEnabled !== false && readSavedThemeId() === 'nebula'),
-  invalidate: async () => {
-    if (!cdp.connected) return;
-    try { await cdpSend('Runtime.evaluate', { expression: "if(window.__wbsWallpaperRuntime)window.__wbsWallpaperRuntime.dispose()" }); } catch (_) {}
-  },
+  isActive: () => !!(PROFILE.capabilities.theme && STANDALONE_WINDOW && readSavedThemeId() === 'nebula'),
+  invalidate: async () => {},
   apply: async (image) => {
-    if (!cdp.connected) return false;
-    const r = await cdpSend('Runtime.evaluate', {
-      expression: '(' + updateWallpaperInRenderer.toString() + ')(' + JSON.stringify({
-        url: `http://${HOST}:${ACTUAL_PORT}/api/wallpaper-rotation/image?key=${image.key}`,
-        token: API_TOKEN,
-      }) + ')', awaitPromise: true, returnByValue: true, timeout: 10000,
-    });
-    return !!(r && r.result && r.result.value === true);
+    // 独立应用没有渲染进程可注入：把轮换到的壁纸直接写进主题背景文件，页面轮询 /panel/theme 自动切换
+    try {
+      const opened = await wallpaperRotation.openImage(image.key);
+      try {
+        const chunks = [];
+        for await (const chunk of opened.handle.createReadStream({ start: 0 })) chunks.push(chunk);
+        const buf = Buffer.concat(chunks);
+        const dir = path.join(THEMES_DIR, readSavedThemeId() || 'nebula');
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'background.webp'), buf);
+        return true;
+      } finally { try { await opened.handle.close(); } catch (_) {} }
+    } catch (e) {
+      log('[theme] 独立应用轮换壁纸写入失败: ' + ((e && e.message) || e));
+      return false;
+    }
   },
 });
 
@@ -19502,7 +16526,7 @@ function builtinWallpaperSource(baseDir, fileName) {
  * nebula 主题和背景仅在缺失时安装，避免覆盖用户后来选择的主题配色或背景。
  */
 function initBuiltinAssets() {
-  if (!PROFILE.capabilities.theme || PROFILE.capabilities.themeTakeover === false) return;
+  if (!PROFILE.capabilities.theme) return;
   try {
     const src = builtinAssetsDir();
     if (!src) {
@@ -19570,7 +16594,104 @@ function initBuiltinAssets() {
   }
 }
 
-/** 内置主题（默认 + 3 套示例） */
+function themeHexToRgb(hex) {
+  const h = String(hex || '').replace('#', '');
+  const n = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
+  return [parseInt(n.slice(0, 2), 16) || 0, parseInt(n.slice(2, 4), 16) || 0, parseInt(n.slice(4, 6), 16) || 0];
+}
+function themeRgba(hex, alpha) {
+  return 'rgba(' + themeHexToRgb(hex).join(',') + ',' + alpha + ')';
+}
+/** 六套主题样式外观：同一套令牌生成器，只换底色、文字色与强调色，保证深浅与对比度一致。 */
+function buildTintedThemeColors(o) {
+  const dark = !!o.dark;
+  const bg = o.bg; const bg2 = o.bg2; const bg3 = o.bg3; const popover = o.popover;
+  const border = o.border; const borderStrong = o.borderStrong; const bgHover = o.bgHover;
+  const inputBg = o.inputBg; const text = o.text; const primary = o.primary;
+  const primaryHover = o.primaryHover; const onPrimary = o.onPrimary;
+  const aRgb = themeHexToRgb(primary).join(',');
+  const textRgb = themeHexToRgb(text).join(',');
+  const status = dark
+    ? { success: '#5ddfb0', warning: '#f2b94d', error: '#f27e9b', info: '#7fd0e8' }
+    : { success: '#2e8b57', warning: '#b8860b', error: '#c0392b', info: '#2e8b8b' };
+  const textAlpha = (v) => 'rgba(' + textRgb + ',' + v + ')';
+  return {
+    // ---- vscode 主题变量（body 层）----
+    '--vscode-editor-background': bg, '--vscode-editor-foreground': text,
+    '--vscode-sideBar-background': bg2, '--vscode-sideBar-foreground': dark ? textAlpha(0.8) : text, '--vscode-sideBar-border': border,
+    '--vscode-activityBar-background': bg2, '--vscode-activityBar-foreground': text,
+    '--vscode-activityBar-inactiveForeground': textAlpha(dark ? 0.45 : 0.5),
+    '--vscode-activityBarBadge-background': primary, '--vscode-activityBarBadge-foreground': onPrimary,
+    '--vscode-titleBar-activeBackground': bg, '--vscode-titleBar-activeForeground': text,
+    '--vscode-tab-activeBackground': bg, '--vscode-tab-activeForeground': text,
+    '--vscode-tab-inactiveBackground': bg2, '--vscode-tab-inactiveForeground': textAlpha(0.5),
+    '--vscode-tab-border': border,
+    '--vscode-input-background': inputBg, '--vscode-input-foreground': text,
+    '--vscode-input-border': borderStrong, '--vscode-input-placeholderForeground': textAlpha(dark ? 0.4 : 0.45),
+    '--vscode-button-background': primary, '--vscode-button-foreground': onPrimary,
+    '--vscode-button-hoverBackground': primaryHover,
+    '--vscode-list-activeSelectionBackground': 'rgba(' + aRgb + ',' + (dark ? 0.28 : 0.12) + ')', '--vscode-list-activeSelectionForeground': text,
+    '--vscode-list-hoverBackground': 'rgba(' + aRgb + ',' + (dark ? 0.14 : 0.07) + ')',
+    '--vscode-list-inactiveSelectionBackground': 'rgba(' + aRgb + ',' + (dark ? 0.18 : 0.08) + ')',
+    '--vscode-menu-background': popover, '--vscode-menu-foreground': text,
+    '--vscode-dropdown-background': popover, '--vscode-dropdown-foreground': text, '--vscode-dropdown-border': borderStrong,
+    '--vscode-panel-background': bg, '--vscode-panel-border': border,
+    '--vscode-badge-background': primary, '--vscode-badge-foreground': onPrimary,
+    '--vscode-foreground': text, '--vscode-descriptionForeground': textAlpha(0.7),
+    '--vscode-focusBorder': 'rgba(' + aRgb + ',0.5)',
+    '--vscode-scrollbarSlider-background': textAlpha(dark ? 0.25 : 0.2), '--vscode-scrollbarSlider-hoverBackground': textAlpha(dark ? 0.4 : 0.3),
+    '--vscode-editorGroupHeader-tabsBackground': bg2, '--vscode-editorGroupHeader-tabsBorder': border,
+    '--vscode-editorGroup-border': border, '--vscode-statusBar-background': bg2, '--vscode-statusBar-foreground': text,
+    '--vscode-checkbox-background': inputBg, '--vscode-checkbox-border': borderStrong, '--vscode-checkbox-foreground': text,
+    '--vscode-editorWidget-background': popover, '--vscode-editorWidget-border': borderStrong,
+    // ---- wb 组件 token（:root 层）----
+    '--wb-bg-primary': bg, '--wb-bg-secondary': bg2, '--wb-bg-tertiary': bg3,
+    '--wb-bg-popover': popover, '--wb-bg-hover': 'color-mix(in srgb,' + primary + ' ' + (dark ? 10 : 6) + '%,transparent)',
+    '--wb-bg-active': 'color-mix(in srgb,' + primary + ' ' + (dark ? 16 : 10) + '%,transparent)',
+    '--wb-text-strong': text, '--wb-text-medium': textAlpha(dark ? 0.75 : 0.72),
+    '--wb-text-muted': textAlpha(dark ? 0.45 : 0.42), '--wb-text-weak': textAlpha(dark ? 0.58 : 0.55),
+    '--wb-color-text-primary': text, '--wb-color-text-secondary': textAlpha(dark ? 0.75 : 0.72),
+    '--wb-color-text-tertiary': textAlpha(dark ? 0.58 : 0.55), '--wb-color-text-disabled': textAlpha(dark ? 0.45 : 0.42),
+    '--wb-border-default': 'color-mix(in srgb,' + primary + ' ' + (dark ? 20 : 14) + '%,transparent)', '--wb-border-subtle': border,
+    '--wb-border-strong': borderStrong, '--wb-border-hover': 'color-mix(in srgb,' + primary + ' ' + (dark ? 30 : 24) + '%,transparent)',
+    '--wb-button-primary-bg': primary, '--wb-button-primary-fg': onPrimary,
+    '--wb-button-primary-bg-hover': primaryHover,
+    // 品牌强调色随主题主色走：独立应用标题栏置顶图钉等入口都用它，不能停留在默认青色。
+    '--wb-color-text-brand-default': primary, '--wb-brand-primary': primary,
+    '--wb-status-success': status.success, '--wb-status-warning': status.warning,
+    '--wb-status-error': status.error, '--wb-status-info': status.info,
+    '--wb-card-bg': popover, '--wb-kb-tabs-container-bg': dark ? bg2 : bg3, '--wb-kb-tabs-container-border': border,
+    '--dc-bg-primary': bg, '--dc-bg-secondary': bg2, '--dc-bg-tertiary': bg3,
+    '--dc-bg-hover': bgHover, '--dc-text-primary': textAlpha(0.88),
+    '--dc-text-secondary': textAlpha(0.62), '--dc-text-tertiary': textAlpha(0.42),
+    '--dc-border': 'rgba(' + aRgb + ',' + (dark ? 0.28 : 0.15) + ')', '--dc-border-light': 'rgba(' + aRgb + ',' + (dark ? 0.16 : 0.09) + ')',
+    '--dc-card-bg': popover, '--dc-primary': primary, '--dc-primary-hover': primaryHover,
+    '--dc-btn-text': onPrimary,
+  };
+}
+const LEGACY_THEME_ALIASES = {
+  'eye-care': 'codex-light',
+  'cyber-purple': 'gemini-dark',
+  'codex': 'codex-light',
+  'claude': 'claude-light',
+  'kimi': 'kimi-light',
+  'gemini': 'gemini-dark',
+  'deepseek': 'deepseek-dark',
+  'minimax': 'minimax-dark',
+};
+function normalizeThemeId(id) { return LEGACY_THEME_ALIASES[id] || id; }
+const THEME_STYLE_IDS = ['codex', 'gemini', 'claude', 'deepseek', 'kimi', 'minimax'];
+function isSystemThemeId(id) {
+  if (id === 'system') return true;
+  const m = /^([a-z0-9-]+)-system$/.exec(String(id || ''));
+  return !!(m && THEME_STYLE_IDS.indexOf(m[1]) >= 0);
+}
+function isKnownThemeId(id) {
+  const normalized = normalizeThemeId(id);
+  return normalized === 'default' || isSystemThemeId(normalized) || !!getTheme(normalized);
+}
+
+/** 内置主题（默认 + 六套主题样式外观） */
 const BUILTIN_THEMES = {
   default: { id: 'default', name: '浅色', author: 'WorkBuddy', dark: false, colors: {} },
   dark: { id: 'dark', name: '深色', author: 'WorkBuddy', dark: true, colors: {} },
@@ -19628,110 +16749,53 @@ const BUILTIN_THEMES = {
       '--dc-primary-active': '#ffffff', '--dc-btn-text': '#0a0a0c',
     },
   },
-  'eye-care': {
-    id: 'eye-care', name: '护眼绿', author: 'wbs', dark: false,
-    colors: {
-      // ---- vscode 主题变量（body 层）----
-      '--vscode-editor-background': '#f0f5ec', '--vscode-editor-foreground': '#2b3a26',
-      '--vscode-sideBar-background': '#e7efe0', '--vscode-sideBar-foreground': '#3b4a36', '--vscode-sideBar-border': '#d9e3cf',
-      '--vscode-activityBar-background': '#e7efe0', '--vscode-activityBar-foreground': '#2b3a26',
-      '--vscode-activityBar-inactiveForeground': 'rgba(43,58,38,0.5)',
-      '--vscode-activityBarBadge-background': '#3b6d11', '--vscode-activityBarBadge-foreground': '#ffffff',
-      '--vscode-titleBar-activeBackground': '#f0f5ec', '--vscode-titleBar-activeForeground': '#2b3a26',
-      '--vscode-tab-activeBackground': '#f0f5ec', '--vscode-tab-activeForeground': '#2b3a26',
-      '--vscode-tab-inactiveBackground': '#e7efe0', '--vscode-tab-inactiveForeground': 'rgba(43,58,38,0.5)',
-      '--vscode-tab-border': '#d9e3cf',
-      '--vscode-input-background': '#ffffff', '--vscode-input-foreground': '#2b3a26',
-      '--vscode-input-border': '#c3d2b5', '--vscode-input-placeholderForeground': 'rgba(43,58,38,0.45)',
-      '--vscode-button-background': '#3b6d11', '--vscode-button-foreground': '#ffffff',
-      '--vscode-button-hoverBackground': '#4a8517',
-      '--vscode-list-activeSelectionBackground': 'rgba(59,109,17,0.12)', '--vscode-list-activeSelectionForeground': '#2b3a26',
-      '--vscode-list-hoverBackground': 'rgba(59,109,17,0.07)', '--vscode-list-inactiveSelectionBackground': 'rgba(59,109,17,0.08)',
-      '--vscode-menu-background': '#ffffff', '--vscode-menu-foreground': '#2b3a26',
-      '--vscode-dropdown-background': '#ffffff', '--vscode-dropdown-foreground': '#2b3a26', '--vscode-dropdown-border': '#c3d2b5',
-      '--vscode-panel-background': '#f0f5ec', '--vscode-panel-border': '#d9e3cf',
-      '--vscode-badge-background': '#3b6d11', '--vscode-badge-foreground': '#ffffff',
-      '--vscode-foreground': '#2b3a26', '--vscode-descriptionForeground': 'rgba(43,58,38,0.7)',
-      '--vscode-focusBorder': 'rgba(59,109,17,0.5)',
-      '--vscode-scrollbarSlider-background': 'rgba(43,58,38,0.2)', '--vscode-scrollbarSlider-hoverBackground': 'rgba(43,58,38,0.3)',
-      '--vscode-editorGroupHeader-tabsBackground': '#e7efe0', '--vscode-editorGroupHeader-tabsBorder': '#d9e3cf',
-      '--vscode-editorGroup-border': '#d9e3cf', '--vscode-statusBar-background': '#e7efe0', '--vscode-statusBar-foreground': '#2b3a26',
-      '--vscode-checkbox-background': '#ffffff', '--vscode-checkbox-border': '#c3d2b5', '--vscode-checkbox-foreground': '#2b3a26',
-      '--vscode-editorWidget-background': '#ffffff', '--vscode-editorWidget-border': '#c3d2b5',
-      // ---- wb 组件 token（:root 层）----
-      '--wb-bg-primary': '#f0f5ec', '--wb-bg-secondary': '#e7efe0', '--wb-bg-tertiary': '#dce7d3',
-      '--wb-bg-popover': '#f5f9f1', '--wb-bg-hover': 'color-mix(in srgb,#3b6d11 6%,transparent)',
-      '--wb-bg-active': 'color-mix(in srgb,#3b6d11 10%,transparent)',
-      '--wb-text-strong': '#2b3a26', '--wb-text-medium': 'rgba(43,58,38,0.72)',
-      '--wb-text-muted': 'rgba(43,58,38,0.42)', '--wb-text-weak': 'rgba(43,58,38,0.55)',
-      '--wb-color-text-primary': '#2b3a26', '--wb-color-text-secondary': 'rgba(43,58,38,0.72)',
-      '--wb-color-text-tertiary': 'rgba(43,58,38,0.55)', '--wb-color-text-disabled': 'rgba(43,58,38,0.42)',
-      '--wb-border-default': 'color-mix(in srgb,#3b6d11 14%,transparent)', '--wb-border-subtle': '#d9e3cf',
-      '--wb-border-strong': '#c3d2b5', '--wb-border-hover': 'color-mix(in srgb,#3b6d11 24%,transparent)',
-      '--wb-button-primary-bg': '#3b6d11', '--wb-button-primary-fg': '#ffffff',
-      '--wb-button-primary-bg-hover': '#4a8517',
-      '--wb-status-success': '#3b8c2e', '--wb-status-warning': '#b8860b',
-      '--wb-status-error': '#c0392b', '--wb-status-info': '#2e8b8b',
-      '--wb-card-bg': '#f5f9f1', '--wb-kb-tabs-container-bg': '#e3ebda', '--wb-kb-tabs-container-border': '#d2dec6',
-      '--dc-bg-primary': '#f0f5ec', '--dc-bg-secondary': '#e7efe0', '--dc-bg-tertiary': '#dce7d3',
-      '--dc-bg-hover': '#dfe9d5', '--dc-text-primary': 'rgba(43,58,38,0.88)',
-      '--dc-text-secondary': 'rgba(43,58,38,0.62)', '--dc-border': 'rgba(59,109,17,0.15)',
-      '--dc-border-light': 'rgba(59,109,17,0.09)', '--dc-card-bg': '#f5f9f1',
-      '--dc-primary': '#3b6d11', '--dc-primary-hover': '#4a8517', '--dc-btn-text': '#ffffff',
-    },
+  'codex-light': {
+    id: 'codex-light', name: '翡翠绿 浅色', author: 'wbs', dark: false,
+    colors: buildTintedThemeColors({"dark":false,"bg":"#f3faf6","bg2":"#eaf4ef","bg3":"#deede5","popover":"#f8fcfa","inputBg":"#ffffff","border":"#d2e3da","borderStrong":"#b4cfc2","bgHover":"#e2f1e9","text":"#10231c","primary":"#0a8468","primaryHover":"#08745b","onPrimary":"#ffffff"}),
   },
-  'cyber-purple': {
-    id: 'cyber-purple', name: '赛博紫', author: 'wbs', dark: true,
-    colors: {
-      // ---- vscode 主题变量（body 层）----
-      '--vscode-editor-background': '#12101e', '--vscode-editor-foreground': '#e8e5ff',
-      '--vscode-sideBar-background': '#151227', '--vscode-sideBar-foreground': '#c8c2ea', '--vscode-sideBar-border': '#2a2450',
-      '--vscode-activityBar-background': '#151227', '--vscode-activityBar-foreground': '#e8e5ff',
-      '--vscode-activityBar-inactiveForeground': 'rgba(232,229,255,0.45)',
-      '--vscode-activityBarBadge-background': '#7f77dd', '--vscode-activityBarBadge-foreground': '#ffffff',
-      '--vscode-titleBar-activeBackground': '#12101e', '--vscode-titleBar-activeForeground': '#e8e5ff',
-      '--vscode-tab-activeBackground': '#12101e', '--vscode-tab-activeForeground': '#e8e5ff',
-      '--vscode-tab-inactiveBackground': '#1a1729', '--vscode-tab-inactiveForeground': 'rgba(232,229,255,0.5)',
-      '--vscode-tab-border': '#2a2450',
-      '--vscode-input-background': '#1a1729', '--vscode-input-foreground': '#e8e5ff',
-      '--vscode-input-border': '#3a3160', '--vscode-input-placeholderForeground': 'rgba(232,229,255,0.4)',
-      '--vscode-button-background': '#7f77dd', '--vscode-button-foreground': '#ffffff',
-      '--vscode-button-hoverBackground': '#938ce6',
-      '--vscode-list-activeSelectionBackground': 'rgba(127,119,221,0.28)', '--vscode-list-activeSelectionForeground': '#ffffff',
-      '--vscode-list-hoverBackground': 'rgba(127,119,221,0.14)', '--vscode-list-inactiveSelectionBackground': 'rgba(127,119,221,0.18)',
-      '--vscode-menu-background': '#1a1729', '--vscode-menu-foreground': '#e8e5ff',
-      '--vscode-dropdown-background': '#1a1729', '--vscode-dropdown-foreground': '#e8e5ff', '--vscode-dropdown-border': '#3a3160',
-      '--vscode-panel-background': '#12101e', '--vscode-panel-border': '#2a2450',
-      '--vscode-badge-background': '#7f77dd', '--vscode-badge-foreground': '#ffffff',
-      '--vscode-foreground': '#e8e5ff', '--vscode-descriptionForeground': 'rgba(232,229,255,0.7)',
-      '--vscode-focusBorder': 'rgba(159,148,235,0.5)',
-      '--vscode-scrollbarSlider-background': 'rgba(159,148,235,0.25)', '--vscode-scrollbarSlider-hoverBackground': 'rgba(159,148,235,0.4)',
-      '--vscode-editorGroupHeader-tabsBackground': '#151227', '--vscode-editorGroupHeader-tabsBorder': '#2a2450',
-      '--vscode-editorGroup-border': '#2a2450', '--vscode-statusBar-background': '#151227', '--vscode-statusBar-foreground': '#e8e5ff',
-      '--vscode-checkbox-background': '#1a1729', '--vscode-checkbox-border': '#3a3160', '--vscode-checkbox-foreground': '#e8e5ff',
-      '--vscode-editorWidget-background': '#1a1729', '--vscode-editorWidget-border': '#3a3160',
-      // ---- wb 组件 token（:root 层）----
-      '--wb-bg-primary': '#12101e', '--wb-bg-secondary': '#1a1729', '--wb-bg-tertiary': '#221d35',
-      '--wb-bg-popover': '#1a1729', '--wb-bg-hover': 'color-mix(in srgb,#7f77dd 10%,transparent)',
-      '--wb-bg-active': 'color-mix(in srgb,#7f77dd 16%,transparent)',
-      '--wb-text-strong': '#e8e5ff', '--wb-text-medium': 'rgba(232,229,255,0.75)',
-      '--wb-text-muted': 'rgba(232,229,255,0.45)', '--wb-text-weak': 'rgba(232,229,255,0.58)',
-      '--wb-color-text-primary': '#e8e5ff', '--wb-color-text-secondary': 'rgba(232,229,255,0.75)',
-      '--wb-color-text-tertiary': 'rgba(232,229,255,0.58)', '--wb-color-text-disabled': 'rgba(232,229,255,0.45)',
-      '--wb-border-default': 'color-mix(in srgb,#7f77dd 20%,transparent)', '--wb-border-subtle': '#262140',
-      '--wb-border-strong': '#3a3160', '--wb-border-hover': 'color-mix(in srgb,#a99ff0 30%,transparent)',
-      '--wb-button-primary-bg': '#7f77dd', '--wb-button-primary-fg': '#ffffff',
-      '--wb-button-primary-bg-hover': '#938ce6',
-      '--wb-status-success': '#5ddfb0', '--wb-status-warning': '#f2b94d',
-      '--wb-status-error': '#f27e9b', '--wb-status-info': '#7fd0e8',
-      '--wb-card-bg': '#1a1729', '--wb-kb-tabs-container-bg': '#151227', '--wb-kb-tabs-container-border': '#2a2450',
-      '--dc-bg-primary': '#12101e', '--dc-bg-secondary': '#1a1729', '--dc-bg-tertiary': '#221d35',
-      '--dc-bg-hover': '#241f3c', '--dc-text-primary': 'rgba(255,255,255,0.88)',
-      '--dc-text-secondary': 'rgba(255,255,255,0.62)', '--dc-text-tertiary': 'rgba(255,255,255,0.42)',
-      '--dc-border': 'rgba(127,119,221,0.28)', '--dc-border-light': 'rgba(127,119,221,0.16)',
-      '--dc-card-bg': '#1a1729', '--dc-primary': '#7f77dd', '--dc-primary-hover': '#938ce6',
-      '--dc-btn-text': '#ffffff',
-    },
+  'codex-dark': {
+    id: 'codex-dark', name: '翡翠绿 深色', author: 'wbs', dark: true,
+    colors: buildTintedThemeColors({"dark":true,"bg":"#0e1512","bg2":"#131d19","bg3":"#1a2823","popover":"#15201b","inputBg":"#16231d","border":"#23342d","borderStrong":"#31473d","bgHover":"#1b2a24","text":"#e4efe9","primary":"#66b99c","primaryHover":"#7cc9ad","onPrimary":"#0b2018"}),
+  },
+  'gemini-light': {
+    id: 'gemini-light', name: '紫色 浅色', author: 'wbs', dark: false,
+    colors: buildTintedThemeColors({"dark":false,"bg":"#f8f6f9","bg2":"#f2edf5","bg3":"#e9e1ee","popover":"#fcfafd","inputBg":"#ffffff","border":"#e3d9e8","borderStrong":"#cfc0d6","bgHover":"#efe8f3","text":"#2a2230","primary":"#81509e","primaryHover":"#6d4188","onPrimary":"#ffffff"}),
+  },
+  'gemini-dark': {
+    id: 'gemini-dark', name: '紫色 深色', author: 'wbs', dark: true,
+    colors: buildTintedThemeColors({"dark":true,"bg":"#14111a","bg2":"#1a1622","bg3":"#241e2e","popover":"#1d1827","inputBg":"#1d1827","border":"#2e263b","borderStrong":"#403550","bgHover":"#261f33","text":"#ece6f2","primary":"#b49acc","primaryHover":"#c6aedb","onPrimary":"#1c1327"}),
+  },
+  'claude-light': {
+    id: 'claude-light', name: '暖陶 浅色', author: 'wbs', dark: false,
+    colors: buildTintedThemeColors({"dark":false,"bg":"#faf5ef","bg2":"#f2eae1","bg3":"#e8dccf","popover":"#fdf9f4","inputBg":"#ffffff","border":"#e2d5c6","borderStrong":"#cdbba7","bgHover":"#efe5d9","text":"#33251c","primary":"#b4532f","primaryHover":"#9c4526","onPrimary":"#ffffff"}),
+  },
+  'claude-dark': {
+    id: 'claude-dark', name: '暖陶 深色', author: 'wbs', dark: true,
+    colors: buildTintedThemeColors({"dark":true,"bg":"#17110e","bg2":"#1f1713","bg3":"#2a1f19","popover":"#211814","inputBg":"#211814","border":"#34271f","borderStrong":"#49362b","bgHover":"#2b1f18","text":"#f5ebe3","primary":"#e0a984","primaryHover":"#ebba99","onPrimary":"#2a160c"}),
+  },
+  'deepseek-light': {
+    id: 'deepseek-light', name: '鲸蓝 浅色', author: 'wbs', dark: false,
+    colors: buildTintedThemeColors({"dark":false,"bg":"#f6f8fb","bg2":"#edf1f7","bg3":"#e1e8f1","popover":"#fbfcfe","inputBg":"#ffffff","border":"#d6e0ec","borderStrong":"#bccbdd","bgHover":"#e9eff7","text":"#1a2638","primary":"#4a6b9c","primaryHover":"#3c5a87","onPrimary":"#ffffff"}),
+  },
+  'deepseek-dark': {
+    id: 'deepseek-dark', name: '鲸蓝 深色', author: 'wbs', dark: true,
+    colors: buildTintedThemeColors({"dark":true,"bg":"#10161f","bg2":"#151d29","bg3":"#1c2736","popover":"#161f2b","inputBg":"#17212e","border":"#253348","borderStrong":"#344762","bgHover":"#1d293b","text":"#e4edf7","primary":"#8fa9cf","primaryHover":"#a3badd","onPrimary":"#101a28"}),
+  },
+  'kimi-light': {
+    id: 'kimi-light', name: '银灰 浅色', author: 'wbs', dark: false,
+    colors: buildTintedThemeColors({"dark":false,"bg":"#f7f7f8","bg2":"#efeff1","bg3":"#e4e4e8","popover":"#fbfbfc","inputBg":"#ffffff","border":"#dcdce1","borderStrong":"#c4c4cc","bgHover":"#e9e9ec","text":"#18181b","primary":"#3f3f46","primaryHover":"#2e2e34","onPrimary":"#ffffff"}),
+  },
+  'kimi-dark': {
+    id: 'kimi-dark', name: '银灰 深色', author: 'wbs', dark: true,
+    colors: buildTintedThemeColors({"dark":true,"bg":"#121214","bg2":"#18181b","bg3":"#222227","popover":"#19191d","inputBg":"#1c1c20","border":"#2a2a30","borderStrong":"#3d3d46","bgHover":"#232328","text":"#ededf0","primary":"#d4d4d8","primaryHover":"#e8e8ec","onPrimary":"#18181b"}),
+  },
+  'minimax-light': {
+    id: 'minimax-light', name: '绯橙 浅色', author: 'wbs', dark: false,
+    colors: buildTintedThemeColors({"dark":false,"bg":"#faf5f6","bg2":"#f4eaec","bg3":"#ebdcdf","popover":"#fdfafb","inputBg":"#ffffff","border":"#e6d3d7","borderStrong":"#d5b9c0","bgHover":"#f1e4e7","text":"#2e1d22","primary":"#a85664","primaryHover":"#8f4653","onPrimary":"#ffffff"}),
+  },
+  'minimax-dark': {
+    id: 'minimax-dark', name: '绯橙 深色', author: 'wbs', dark: true,
+    colors: buildTintedThemeColors({"dark":true,"bg":"#171113","bg2":"#1e1619","bg3":"#291d21","popover":"#20171b","inputBg":"#20171b","border":"#33242a","borderStrong":"#48323a","bgHover":"#291c21","text":"#f5e9ec","primary":"#d99aa4","primaryHover":"#e5aeb7","onPrimary":"#2b1117"}),
   },
 };
 
@@ -19764,6 +16828,7 @@ function listThemes() {
 
 /** 取主题完整定义（含 colors）。优先读 themes/ 目录的自定义文件（可覆盖内置同名主题），否则回退内置 */
 function getTheme(id) {
+  id = normalizeThemeId(id);
   // 浅色/深色始终对应官方外观，不允许同名自定义文件改变其语义。
   if (id === 'default' || id === 'dark') return BUILTIN_THEMES[id];
   // 先查文件（用户自定义或覆盖内置的完整版）——支持 themes/<id>.json 与 themes/<id>/theme.json 两种布局
@@ -19790,228 +16855,6 @@ function getTheme(id) {
   return null;
 }
 
-// 在官方加载目标账号前迁移当前外观。WorkBuddy syncCloudTheme 优先消费
-// currentTheme + pendingSync.theme，再由官方队列同步云端；只写 currentTheme
-// 会被启动时的旧云端选择覆盖。这里不安装 hook，也不改其他账号或皮肤 CSS。
-function accountSwitchThemeExpression(targetUid) {
-  return `(async function () {
-    var uid = ${JSON.stringify(targetUid)};
-    if (typeof uid !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(uid)) return { prepared: false };
-    var theme;
-    try { theme = JSON.parse(localStorage.getItem('workbuddy.appearance.lastApplied') || 'null'); } catch (_) {}
-    if (!theme || typeof theme.resourceKey !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(theme.resourceKey)) return { prepared: false };
-    // 官方跨窗口初始化会把 appearanceTheme 写回当前账号并清掉 pendingSync 
-    // 仅清这个旧的跨窗口缓存 让账号状态与待同步选择成为启动依据 后续手动
-    // 换肤仍会由官方 setPreference 写入新的值 不需要拦截或替换任何函数 
-    if (typeof globalThis.wb?.config?.setPreference === 'function') {
-      await globalThis.wb.config.setPreference('appearanceTheme', null);
-    }
-    var resource = theme.resourceKey;
-    var mode = theme.appearance === 'dark' || resource === 'dark' ? 'dark' : 'light';
-    var statePrefix = 'workbuddy.appearance.state::';
-    var lastPrefix = 'workbuddy.appearance.lastApplied::';
-    var modePrefix = 'workbuddy.appearance.mode::';
-    var suffix = '::' + uid;
-    var scopes = new Set(['personal']);
-    var modeKeys = new Set([modePrefix + 'personal::personal' + suffix]);
-    for (var i = 0; i < localStorage.length; i++) {
-      var key = localStorage.key(i);
-      if (!key || !key.endsWith(suffix)) continue;
-      if (key.indexOf(statePrefix) === 0) scopes.add(key.slice(statePrefix.length, -suffix.length));
-      else if (key.indexOf(lastPrefix) === 0) scopes.add(key.slice(lastPrefix.length, -suffix.length));
-      else if (key.indexOf(modePrefix) === 0) {
-        modeKeys.add(key);
-        var namespace = key.slice(modePrefix.length, -suffix.length).split('::');
-        if (namespace.length === 2 && namespace[1]) scopes.add(namespace[1]);
-      }
-    }
-    scopes.forEach(function (scope) {
-      var key = statePrefix + scope + suffix, previous = {};
-      try { previous = JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch (_) {}
-      var state = Object.assign({}, previous, { currentTheme: resource,
-        pendingSync: Object.assign({}, previous.pendingSync, { theme: resource }) });
-      localStorage.setItem(key, JSON.stringify(state));
-      localStorage.setItem(lastPrefix + scope + suffix, JSON.stringify(theme));
-    });
-    modeKeys.forEach(function (key) { localStorage.setItem(key, mode); });
-    return { prepared: true };
-  })()`;
-}
-
-async function preserveAccountSwitchTheme(targetUid) {
-  if (!PROFILE.capabilities.theme || PROFILE.capabilities.themeTakeover === false || !cdp.connected) return false;
-  try {
-    const result = await cdpSend('Runtime.evaluate', {
-      expression: accountSwitchThemeExpression(targetUid), returnByValue: true, awaitPromise: true, timeout: 1500,
-    });
-    return !!(result && !result.exceptionDetails && result.result && result.result.value && result.result.value.prepared);
-  } catch (_) {
-    // 外观迁移失败不阻断登录文件切换；不输出账号配置、皮肤资源或 CDP 异常内容。
-    log('[theme] 切换前外观同步未完成');
-    return false;
-  }
-}
-
-// WorkBuddy 的外观设置在独立窗口中运行。关闭接管后，主会话窗口不会
-// 自动收到特殊皮肤的 adoptedStyleSheet，因此只同步 WorkBuddy 自己保存
-// 的 CSS 资源；浅色/深色仍由 WorkBuddy 原生状态负责。
-function nativeAppearanceSyncExpression() {
-  return `(function () {
-    var h = null, b = null;
-    function removeNativeSheet() {
-      try {
-        var own = window.__wbsNativeAppearanceSheet;
-        if (!own || !document.adoptedStyleSheets) return;
-        document.adoptedStyleSheets = Array.from(document.adoptedStyleSheets).filter(function (sheet) { return sheet !== own; });
-      } catch (_) {}
-      try { delete window.__wbsNativeAppearanceSheet; delete window.__wbsNativeAppearanceKey; } catch (_) {}
-    }
-    function setAttr(el, name, value) {
-      // 同值 setAttribute 也会触发 MutationObserver WorkBuddy ThemeManager 据此重应用主题 
-      // 幂等写入避免与官方主题机制互相惊动形成无限回写 
-      if (el.getAttribute(name) !== value) el.setAttribute(name, value);
-    }
-    function setMode(mode) {
-      var dark = mode === 'dark';
-      setAttr(h, 'data-theme', mode);
-      h.classList.toggle('cb-dark', dark); h.classList.toggle('cb-light', !dark);
-      h.classList.toggle('dark', dark); h.classList.toggle('light', !dark);
-      setAttr(b, 'data-vscode-theme-kind', dark ? 'vscode-dark' : 'vscode-light');
-      setAttr(b, 'data-vscode-theme-name', dark ? 'IDE Night' : 'IDE Light');
-      b.classList.toggle('vscode-dark', dark); b.classList.toggle('vscode-light', !dark);
-      b.classList.toggle('cb-dark', dark); b.classList.toggle('cb-light', !dark);
-      b.classList.toggle('dark', dark); b.classList.toggle('light', !dark);
-    }
-    function sync() {
-      h = document.documentElement; b = document.body;
-      if (!h || !b) return;
-      var applied = null, cssState = null, native = null;
-      try { applied = JSON.parse(localStorage.getItem('workbuddy.appearance.lastApplied') || 'null'); } catch (_) {}
-      try { cssState = JSON.parse(localStorage.getItem('workbuddy.appearance.lastApplied.css') || 'null'); } catch (_) {}
-      // WorkBuddy AI 的原生浅色 深色设置由 ThemeManager 写入 agent-ui-theme 
-      // appearance.lastApplied 只在外观面板 皮肤流程中更新 若优先读取后者 
-      // 关闭 WorkDaddy 接管后官方刚选的浅色 深色会被旧快照每 500ms 改回 
-      try { native = JSON.parse(localStorage.getItem('agent-ui-theme') || 'null'); } catch (_) {}
-      var resource = String((cssState && cssState.resourceKey) || (applied && applied.resourceKey) || '');
-      var css = String((cssState && cssState.css) || '');
-      var special = resource && resource !== 'light' && resource !== 'dark' && css;
-      var nativeMode = native && (native.theme === 'light' || native.theme === 'dark') ? native.theme : null;
-      if (special && typeof CSSStyleSheet !== 'undefined' && document.adoptedStyleSheets) {
-        var key = resource + ':' + css.length;
-        var currentSheets = Array.from(document.adoptedStyleSheets || []);
-        var ownSheetPresent = window.__wbsNativeAppearanceSheet && currentSheets.indexOf(window.__wbsNativeAppearanceSheet) >= 0;
-        if (window.__wbsNativeAppearanceKey !== key || !ownSheetPresent) {
-          removeNativeSheet();
-          try {
-            var sheet = new CSSStyleSheet();
-            sheet.replaceSync(css);
-            document.adoptedStyleSheets = Array.from(document.adoptedStyleSheets || []).concat([sheet]);
-            window.__wbsNativeAppearanceSheet = sheet;
-            window.__wbsNativeAppearanceKey = key;
-          } catch (_) {}
-        }
-        setMode(applied && applied.appearance === 'dark' ? 'dark' : 'light');
-        return;
-      }
-      removeNativeSheet();
-      setMode(nativeMode || (resource === 'dark' || (applied && applied.appearance === 'dark') ? 'dark' : 'light'));
-    }
-    sync();
-    try {
-      // 释放接管后可能仍有旧版 并发应用泄漏的 250ms 外观守护在跑 bump token
-      // 让它们下一次 fire 时自杀 避免用陈旧 wantedMode 与原生外观无限拉扯 
-      window.__wbsThemeAppearanceGuardToken = (window.__wbsThemeAppearanceGuardToken || 0) + 1;
-      if (window.__wbsNativeAppearanceSync) clearInterval(window.__wbsNativeAppearanceSync);
-      window.__wbsNativeAppearanceSync = setInterval(sync, 500);
-    } catch (_) {}
-  })()`;
-}
-
-async function startNativeAppearanceSyncByCdp() {
-  if (!cdp.connected || readSessionState().themeTakeoverEnabled !== false) return;
-  await cdpSend('Runtime.evaluate', { expression: nativeAppearanceSyncExpression(), returnByValue: true });
-}
-
-async function releaseThemeByCdp() {
-  themeApplyGeneration++;
-  if (!cdp.connected) return;
-  const releaseGeneration = themeApplyGeneration;
-  // 先释放 WorkDaddy 注入，再恢复接管前保存的 WorkBuddy 外观；没有快照时
-  // 才由官方同步流程决定当前主题。
-  const result = await applyThemeByCdp('default', { release: true });
-  if (releaseGeneration === themeApplyGeneration) {
-    await restoreNativeAppearanceByCdp();
-    if (releaseGeneration === themeApplyGeneration) await startNativeAppearanceSyncByCdp();
-  }
-  return result;
-}
-
-async function restoreNativeAppearanceByCdp() {
-  if (!cdp.connected) return;
-  let _accUid = null;
-  try { const _a = currentAccount(); _accUid = _a ? (_a.rawUid || _a.uid) : null; } catch (_) {}
-  const uid = (typeof _accUid === 'string' && _accUid) ? _accUid : null;
-  if (!uid) return;
-  try {
-    await cdpSend('Runtime.evaluate', {
-      expression: `(async function () {
-        var WBS_UID = ${JSON.stringify(uid)};
-        var snapshotKey = 'workdaddy.theme.native-snapshot::' + WBS_UID;
-        var rawSnapshot = localStorage.getItem(snapshotKey);
-        if (!rawSnapshot) return { restored: false };
-        var snapshot = JSON.parse(rawSnapshot);
-        var suffix = '::' + WBS_UID;
-        var removeKeys = [];
-        for (var i = 0; i < localStorage.length; i++) {
-          var k = localStorage.key(i);
-          if (!k) continue;
-          if ((k.indexOf('workbuddy.appearance.mode::') === 0 ||
-               k.indexOf('workbuddy.appearance.state::') === 0 ||
-               k.indexOf('workbuddy.appearance.lastApplied::') === 0) && k.endsWith(suffix)) removeKeys.push(k);
-        }
-        for (var r = 0; r < removeKeys.length; r++) localStorage.removeItem(removeKeys[r]);
-        var globalKeys = ['agent-ui-theme', 'workbuddy.appearance.lastApplied', 'workbuddy.appearance.lastApplied.css', 'workbuddy.appearance.lastApplied::__identity'];
-        for (var g = 0; g < globalKeys.length; g++) localStorage.removeItem(globalKeys[g]);
-        var saved = Array.isArray(snapshot.keys) ? snapshot.keys : [];
-        var savedMap = {};
-        for (var s = 0; s < saved.length; s++) if (Array.isArray(saved[s]) && saved[s].length >= 2) { savedMap[saved[s][0]] = saved[s][1]; localStorage.setItem(saved[s][0], saved[s][1]); }
-        // WorkBuddy's official cross-window appearance sync consumes a resource
-        // key through config.setPreference. Restoring localStorage alone leaves
-        // the renderer's ThemeManager on the temporary light/dark base theme,
-        // so special themes such as "有风" never rebuild their real variables.
-        // Prefer the global snapshot, then fall back to the current account's
-        // scoped lastApplied entry when older snapshots lack the global key.
-        var savedTheme = null;
-        try { savedTheme = JSON.parse(savedMap['workbuddy.appearance.lastApplied'] || 'null'); } catch (_) {}
-        if (!savedTheme || typeof savedTheme.resourceKey !== 'string') {
-          for (var savedKey in savedMap) {
-            if (savedKey.indexOf('workbuddy.appearance.lastApplied::') !== 0 || !savedKey.endsWith(suffix)) continue;
-            try {
-              var scopedTheme = JSON.parse(savedMap[savedKey] || 'null');
-              if (scopedTheme && typeof scopedTheme.resourceKey === 'string') { savedTheme = scopedTheme; break; }
-            } catch (_) {}
-          }
-        }
-        var reapplied = false;
-        if (savedTheme && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(savedTheme.resourceKey) &&
-            typeof globalThis.wb?.config?.setPreference === 'function') {
-          try {
-            await globalThis.wb.config.setPreference('appearanceTheme', savedTheme.resourceKey);
-            reapplied = true;
-          } catch (_) {}
-        }
-        // Preserve the saved WorkBuddy resource key and CSS payload verbatim;
-        // special appearances must remain selectable after takeover is off.
-        localStorage.removeItem(snapshotKey);
-        return { restored: true, reapplied: reapplied,
-          resourceKey: savedTheme && savedTheme.resourceKey || null };
-      })()`,
-      returnByValue: true, awaitPromise: true,
-    });
-    await startNativeAppearanceSyncByCdp();
-  } catch (_) {}
-}
-
 // 系统设置优先于 renderer matchMedia（官方 nativeTheme 可能已锁定后者）。
 function execCaptureText(cmd, args, timeoutMs = 4000) {
   return new Promise((resolve, reject) => {
@@ -20019,17 +16862,6 @@ function execCaptureText(cmd, args, timeoutMs = 4000) {
       if (err) { err.stderr = stderr; reject(err); } else resolve(String(stdout || ''));
     });
   });
-}
-async function resolveSystemThemeByRenderer() {
-  try {
-    const reply = await cdpSend('Runtime.evaluate', {
-      expression: `(function(){try{var m=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)');return m&&m.matches?'dark':'default';}catch(e){return 'default';}})()`,
-      returnByValue: true,
-    });
-    return reply && reply.result && reply.result.value === 'dark' ? 'dark' : 'default';
-  } catch (_) {
-    return 'default';
-  }
 }
 async function resolveSystemTheme() {
   try {
@@ -20045,7 +16877,7 @@ async function resolveSystemTheme() {
         const out = await execCaptureText('powershell', ['-NoProfile', '-Command', "(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize').AppsUseLightTheme"], 8000);
         if (/^[01]$/.test(String(out).trim())) return String(out).trim() === '0' ? 'dark' : 'default';
       } catch (_) {}
-      return resolveSystemThemeByRenderer();
+      return 'default';
     }
     if (process.platform === 'darwin') {
       try {
@@ -20056,195 +16888,84 @@ async function resolveSystemTheme() {
         // 浅色时键不存在；权限、超时和命令不可用必须继续降级。
         if (error.code === 1 && /AppleInterfaceStyle[\s\S]*does not exist/i.test(error.stderr || '')) return 'default';
       }
-      return resolveSystemThemeByRenderer();
+      return 'default';
     }
     const out = (await execCaptureText('gsettings', ['get', 'org.gnome.desktop.interface', 'color-scheme'])).trim();
     if (/^['"]?prefer-dark['"]?$/.test(out)) return 'dark';
     if (/^['"]?prefer-light['"]?$/.test(out)) return 'default';
-    return resolveSystemThemeByRenderer();
+    return 'default';
   } catch (_) {
-    return resolveSystemThemeByRenderer();
+    return 'default';
   }
-}
-
-// 只在 system 模式轮询 OS，不在 renderer 安装会跨 reinjection 残留的监听器。
-let systemThemeTimer = null;
-let systemThemePollInFlight = false;
-let lastResolvedSystemTheme = null;
-function stopSystemThemePolling() {
-  if (systemThemeTimer) { clearInterval(systemThemeTimer); systemThemeTimer = null; }
-}
-function startSystemThemePolling() {
-  if (PROFILE.capabilities.nativeComposer) return;
-  if (systemThemeTimer) return;
-  systemThemeTimer = setInterval(async () => {
-    if (systemThemePollInFlight) return;
-    if (!cdp.connected || readSavedThemeId() !== 'system') { stopSystemThemePolling(); return; }
-    const nativeOnly = PROFILE.capabilities.nativeComposer === true;
-    if (!nativeOnly && readSessionState().themeTakeoverEnabled === false) return;
-    systemThemePollInFlight = true;
-    try {
-      await applyThemeByCdp('system', { automatic: true, systemPoll: true, ...(nativeOnly ? { nativeOnly: true } : {}) });
-    } catch (_) {
-      // 不推进基线：下轮重试同一个系统外观。
-    } finally {
-      systemThemePollInFlight = false;
-    }
-  }, 5000);
-  if (typeof systemThemeTimer.unref === 'function') systemThemeTimer.unref();
 }
 
 function readSavedThemeId() {
   try {
-    const id = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'current-theme.json'), 'utf8')).id;
-    if (typeof id === 'string' && (id === 'default' || id === 'system' || getTheme(id))) return id;
+    let id = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'current-theme.json'), 'utf8')).id;
+    if (typeof id === 'string') id = normalizeThemeId(id);
+    if (typeof id === 'string' && (id === 'default' || isSystemThemeId(id) || getTheme(id))) return id;
   } catch (_) {}
   return 'default';
 }
 
+/** 独立应用主题背景图：优先使用主题目录下的 background.webp（毛玻璃等自定义主题）。 */
+function standaloneThemeBackground(id) {
+  try {
+    const safeId = String(id || '').replace(/[^A-Za-z0-9_-]/g, '_');
+    if (!safeId || safeId === 'default' || safeId === 'dark' || safeId === 'system') return '';
+    const file = path.join(THEMES_DIR, safeId, 'background.webp');
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) return '';
+    return '/panel/theme-background?v=' + Math.round(stat.mtimeMs);
+  } catch (_) { return ''; }
+}
+/** 独立应用背景蒙版透明度：读取 mask.json，默认 0.3，与宿主毛玻璃保持一致。 */
+function standaloneMaskOpacity() {
+  try {
+    const f = path.join(DATA_DIR, 'mask.json');
+    if (fs.existsSync(f)) {
+      const v = parseFloat(JSON.parse(fs.readFileSync(f, 'utf8')).opacity);
+      if (!Number.isNaN(v)) return Math.min(1, Math.max(0, v));
+    }
+  } catch (_) {}
+  return 0.3;
+}
+/** 独立应用主题：不依赖 CDP，直接给出当前保存主题的深浅与自定义色板，由独立页面自己应用。 */
+function standaloneThemePayload() {
+  const id = readSavedThemeId();
+  const mask = standaloneMaskOpacity();
+  const blur = readBackgroundBlur();
+  if (id === 'system') return { id, resolved: 'system', dark: null, colors: {}, background: '', mask, blur };
+  const styleSystem = /^([a-z0-9-]+)-system$/.exec(String(id || ''));
+  if (styleSystem && THEME_STYLE_IDS.indexOf(styleSystem[1]) >= 0) {
+    // 独立应用不提供跟随系统入口；其它端保存的「配色 + 跟随系统」把两套深浅色板都交给页面按系统偏好挑一套。
+    const light = getTheme(styleSystem[1] + '-light');
+    const dark = getTheme(styleSystem[1] + '-dark');
+    return {
+      id, resolved: 'system', style: styleSystem[1], dark: null, colors: {},
+      colorsLight: (light && light.colors) || {}, colorsDark: (dark && dark.colors) || {},
+      background: '', mask, blur,
+    };
+  }
+  // 内置深色 浅色与宿主保持同一套官方配色 独立页面与原生标题栏都按这套上色
+  if (id === 'dark') return { id, resolved: 'dark', dark: true, colors: HOST_DARK_COLORS, background: '', mask, blur };
+  if (id === 'default') return { id, resolved: 'default', dark: false, colors: HOST_LIGHT_COLORS, background: '', mask, blur };
+  const theme = getTheme(id);
+  if (!theme) return { id: 'default', resolved: 'default', dark: false, colors: HOST_LIGHT_COLORS, background: '', mask, blur };
+  const resolved = theme.id || id;
+  return {
+    id, resolved, dark: !!theme.dark,
+    colors: (theme.colors && typeof theme.colors === 'object') ? theme.colors : {},
+    background: standaloneThemeBackground(resolved),
+    mask, blur,
+  };
+}
+
 // /api/themes 的响应契约：面板同时消费 current/applied/appliedThemeId/state/retryable。
-// 只返回 current 时，面板刷新后无法区分「已生效」与「已保存待重试」，状态栏会空白。
-// 这里结合 CDP/IDE 连接状态与最近一次手动应用失败记录给出显式三态。
-let lastThemeApplyFailure = null; // { id, reason, at }
+// 独立应用自带页面主题应用能力 保存即已生效 不依赖宿主连接状态。
 function themeStatusSnapshot() {
   const current = readSavedThemeId();
-  const connected = !!(cdp.ws && cdp.ws.readyState === 1) || !!activeIdePage();
-  if (lastThemeApplyFailure && lastThemeApplyFailure.id === current) {
-    return {
-      current,
-      applied: false,
-      appliedThemeId: null,
-      state: 'saved',
-      retryable: false,
-      reason: lastThemeApplyFailure.reason || '',
-    };
-  }
-  if (!connected) {
-    return {
-      current,
-      applied: false,
-      appliedThemeId: null,
-      state: 'saved',
-      retryable: true,
-      reason: 'CDP 未连接',
-    };
-  }
   return { current, applied: true, appliedThemeId: current, state: 'applied', retryable: false };
-}
-
-/** 恢复已保存的主题（CDP 连接/页面刷新后调用）：读取 current-theme.json 重新应用，保证深浅色在重启/刷新后仍生效 */
-async function restoreSavedTheme() {
-  if (!PROFILE.capabilities.theme || !cdp.connected) return;
-  if (PROFILE.capabilities.nativeComposer) {
-    // CodeDaddy 的主题由官方 agents.settings 持久化，重连时不再写 class 伪装，
-    // 否则会把官方浅色/深色选择盖掉，出现「官方与 daddy 小窗不一致」。
-    return;
-  }
-  if (PROFILE.capabilities.themeTakeover === false) return;
-  if (readSessionState().themeTakeoverEnabled === false) {
-    // 重载/重连时保留官方选择，不能再次触发关闭开关的一次性浅色重置。
-    await startNativeAppearanceSyncByCdp();
-    return;
-  }
-  await applyThemeByCdp(readSavedThemeId(), { automatic: true });
-}
-
-/** 应用主题：通过 CDP 注入主题样式。
- * 原理（逆向 WorkBuddy 主题机制后确认）：
- * 1) 设计 token（--wb-*、--dc-*、--vscode-*）定义在 `:root, body[data-vscode-theme-name="IDE Light"]`
- *    联合选择器上，且部分组件（.teams-container 等）有**局部硬编码覆盖**（优先级更高）——
- *    只改 :root / body 无效，必须对这些局部容器追加同层覆盖。
- * 2) WorkBuddy 自带深色模式：`html[data-theme="dark"]`/`html.cb-dark`/`body[data-vscode-theme-name="IDE Night"]`
- *    分支下这些变量（含局部硬编码）都有官方深色值。
- * 因此正确做法：深色主题先切到官方深色模式（局部变量全部变深），再注入自定义色板
- * （body[data-vscode-theme-name] 同优先级后插入胜出 + 局部容器追加覆盖）；浅色主题只注入自定义色板。
- */
-// 已知有局部变量硬编码覆盖的容器（选择器 -> 主题 colors 里对应的变量名）
-const LOCAL_THEME_OVERRIDES = [
-  { sel: '.teams-container.is-mac', vars: ['--wb-home-bg-primary', '--wb-home-bg-secondary'] },
-  { sel: '.project-detail-view__chat-input', vars: ['--wb-bg-primary'] },
-  { sel: '.project-detail-view__chat-input--task', vars: ['--wb-bg-primary', '--wb-color-border-secondary'] },
-  { sel: '[class*="mainArea"]', vars: ['--wb-bg-hover'] },
-  { sel: '.workbuddy-collab', vars: ['--wb-border-info', '--wb-bg-info', '--wb-bg-action'] },
-];
-
-/** 生成 markdown 表格 + 输入框渐变的主题跟随样式（追加到主题 CSS 末尾）。
- * - markdown 表格：WorkBuddy 用 --cb-markdown-table-* 变量，但浅色分支（.light 类）会继承白底值，
- *   需在 .cb-markdown 元素上直接定义（直接定义 > 继承），颜色引用主题变量实现跟随。
- * - 输入框上方渐变：.input-area-container::before 用 var(--cb-colleagues-dashboard-bg, #FAFAFA)，
- *   浅色下变量未定义回退白色，深色下需定义为主题背景色。
- */
-// ===== 样式补丁热插拔 =====
-// 所有针对 WorkBuddy 界面的样式补丁集中在 scripts/theme-patches.js（独立模块，按 {id, desc, css} 组织）。
-// 热加载：修改 theme-patches.js 后重新 POST /api/theme-apply 即生效，无需重启 daemon。
-// WorkBuddy 升级导致样式失效时：面板 🔍/DevTools 定位失效组件 → 改 theme-patches.js 对应补丁 → 重应用。
-let _patchesCache = null;
-let _patchesMtime = 0;
-function loadThemePatches() {
-  try {
-    const f = path.join(__dirname, 'theme-patches.js');
-    const st = fs.statSync(f);
-    if (!_patchesCache || st.mtimeMs !== _patchesMtime) {
-      delete require.cache[require.resolve(f)];
-      _patchesCache = require(f);
-      _patchesMtime = st.mtimeMs;
-    }
-    return _patchesCache || [];
-  } catch (e) {
-    log('[theme] 样式补丁加载失败: ' + e.message);
-    return [];
-  }
-}
-/** 主题附加样式：从 theme-patches.js 热加载，不硬编码在此 */
-function themeExtrasCss(id) {
-  return loadThemePatches().filter((p) => p && (!p.themeId || p.themeId === id) &&
-    (p.setting !== 'textShadow' || themeTextShadow.read())).map((p) => p.css || '').join('');
-}
-
-/** 主题变量别名层：从 theme-vars.js 热加载（官方漏定义/深色值不对的 token 重定向到主题变量）。
- * body 级定义生成 `html[data-theme="dark"] body[data-vscode-theme-name]{...}`（darkOnly=true 时前缀深色条件），
- * 组件作用域定义生成 `html[data-theme="dark"] body[data-vscode-theme-name] <sel>{...}`。
- * 属「常量可搞定」的样式处理，不占 theme-patches.js（那里只保留必须针对元素写规则的魔改补丁）。
- */
-let _varsCache = null;
-let _varsMtime = 0;
-function loadThemeVars() {
-  try {
-    const f = path.join(__dirname, 'theme-vars.js');
-    const st = fs.statSync(f);
-    if (!_varsCache || st.mtimeMs !== _varsMtime) {
-      delete require.cache[require.resolve(f)];
-      _varsCache = require(f);
-      _varsMtime = st.mtimeMs;
-    }
-    return _varsCache || { body: [], scoped: [] };
-  } catch (e) {
-    log('[theme] 变量别名层加载失败: ' + e.message);
-    return { body: [], scoped: [] };
-  }
-}
-/** 生成变量别名 CSS：isDark 时 darkOnly 条目加 html[data-theme="dark"] 前缀；浅色主题跳过 darkOnly 条目 */
-function themeVarsCss(isDark, id) {
-  const mod = loadThemeVars();
-  const pre = isDark ? 'html[data-theme="dark"] ' : '';
-  let out = '';
-  const declOf = (vars) => Object.keys(vars || {}).map((k) => k + ':' + vars[k] + ';').join('');
-  for (const b of mod.body || []) {
-    if (b.themeId && b.themeId !== id) continue;
-    if (b.darkOnly && !isDark) continue;
-    const lead = b.darkOnly ? pre : '';
-    const d = declOf(b.vars);
-    if (d) out += (b.includeRoot ? 'html[data-wbs-theme-id],' : '') + lead + 'body[data-vscode-theme-name]{' + d + '}';
-  }
-  for (const s of mod.scoped || []) {
-    if (s.themeId && s.themeId !== id) continue;
-    if (s.darkOnly && !isDark) continue;
-    const lead = (s.darkOnly ? pre : '') + 'body[data-vscode-theme-name] ';
-    const sels = String(s.sel).split(',').map((seg) => lead + seg.trim()).join(',');
-    const d = declOf(s.vars);
-    if (d) out += sels + '{' + d + '}';
-  }
-  return out;
 }
 
 function readBackgroundBlur() {
@@ -20257,1858 +16978,11 @@ function readBackgroundBlur() {
   } catch (_) {}
   return blur;
 }
-
-/** 当前挂载在页面里的视频壁纸标识（主题 + 文件名 + 大小 + 修改时间）。
- *  空字符串表示「页面里没有视频层」，用来决定下一次应用要不要多跑一次清理。 */
-let lastVideoKey = '';
-
-/** 把视频壁纸装进渲染进程。key 命中时渲染进程直接复用已加载的 blob。 */
-async function applyVideoWallpaperByCdp(video, id) {
-  if (!cdp.connected) return false;
-  const key = [id, video.name, video.size, Math.round(video.mtime)].join(':');
-  try {
-    const r = await cdpSend('Runtime.evaluate', {
-      expression: '(' + updateVideoInRenderer.toString() + ')(' + JSON.stringify({
-        // v= 让 daemon 与浏览器缓存都以文件修改时间为准，换视频后不会放旧片
-        url: `http://${HOST}:${ACTUAL_PORT}/api/theme-video?id=${encodeURIComponent(id)}&v=${Math.round(video.mtime)}`,
-        token: API_TOKEN,
-        key,
-        // 视频层自带样式表，不随主题样式重写
-        css: VIDEO_LAYER_CSS,
-      }) + ')',
-      awaitPromise: true, returnByValue: true, timeout: 30000,
-    });
-    const ok = !!(r && r.result && r.result.value === true);
-    if (ok) lastVideoKey = key;
-    else log('[theme] 视频壁纸未能挂载: ' + key);
-    return ok;
-  } catch (e) {
-    log('[theme] 视频壁纸应用失败: ' + (e && e.message));
-    return false;
-  }
-}
-
-/** 摘掉视频层（切回图片壁纸 / 关闭接管 / 该主题没有视频）。 */
-async function disposeVideoWallpaperByCdp() {
-  lastVideoKey = '';
-  if (!cdp.connected) return false;
-  try {
-    await cdpSend('Runtime.evaluate', {
-      expression: '(' + disposeVideoInRenderer.toString() + ')()',
-      returnByValue: true, timeout: 5000,
-    });
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
-/** 主题元数据文件位置：兼容 themes/<id>.json（扁平）与 themes/<id>/theme.json 两种布局。 */
-function themeMetaFile(rawId) {
-  const safeId = String(rawId || '').replace(/[^A-Za-z0-9_-]/g, '_');
-  if (!safeId) return null;
-  const dir = path.join(THEMES_DIR, safeId);
-  const flat = path.join(THEMES_DIR, safeId + '.json');
-  return { id: safeId, dir, file: fs.existsSync(flat) ? flat : path.join(dir, 'theme.json') };
-}
-
-/** 把请求体流式落盘（不整段进内存：视频可以有几十上百 MB）。返回文件头用于格式校验。 */
-function streamBodyToFile(req, dest, maxBytes) {
-  return new Promise((resolve, reject) => {
-    const headChunks = [];
-    let headBytes = 0;
-    let size = 0;
-    let failure = null;
-    let settled = false;
-    const finish = (fn, arg) => { if (!settled) { settled = true; fn(arg); } };
-    const stream = fs.createWriteStream(dest, { mode: 0o600 });
-    stream.on('error', (e) => { failure = failure || e; });
-    req.on('data', (chunk) => {
-      size += chunk.length;
-      if (size > maxBytes) {
-        failure = failure || new Error('视频不能超过 ' + Math.round(maxBytes / 1048576) + 'MB');
-        req.destroy();
-        stream.destroy();
-        return;
-      }
-      if (headBytes < VIDEO_HEAD_BYTES) {
-        const take = chunk.subarray(0, VIDEO_HEAD_BYTES - headBytes);
-        headChunks.push(take);
-        headBytes += take.length;
-      }
-      if (failure) return;
-      stream.write(chunk);
-    });
-    req.on('aborted', () => {
-      failure = failure || new Error('视频上传已中断');
-      stream.destroy();
-    });
-    req.on('error', (e) => { failure = failure || e; stream.destroy(); });
-    req.on('end', () => {
-      stream.end(() => {
-        if (failure) { fs.promises.rm(dest, { force: true }).catch(() => {}); return finish(reject, failure); }
-        finish(resolve, { size, head: Buffer.concat(headChunks) });
-      });
-    });
-    // req.destroy() 之后 end 不一定触发，用它兜住超限/中断的分支
-    stream.on('close', () => {
-      if (failure) { fs.promises.rm(dest, { force: true }).catch(() => {}); finish(reject, failure); }
-    });
-  });
-}
-
-async function handleThemeVideoUpload(req, res, url) {
-  const meta = themeMetaFile(url.searchParams.get('id'));
-  if (!meta) return json(res, 400, { ok: false, error: '缺少主题 id' });
-  if (['default', 'dark', 'light', 'system'].includes(meta.id)) {
-    return json(res, 400, { ok: false, error: '官方浅色 深色主题不支持壁纸 请先切到毛玻璃主题' });
-  }
-  const existing = getTheme(meta.id);
-  if (!existing || !existing.colors) return json(res, 400, { ok: false, error: '主题不存在: ' + meta.id });
-  const declared = Number(req.headers['content-length'] || 0);
-  if (!Number.isFinite(declared) || declared <= 0) return json(res, 411, { ok: false, error: '缺少 Content-Length' });
-  if (declared > VIDEO_MAX_BYTES) return json(res, 413, { ok: false, error: '视频不能超过 ' + Math.round(VIDEO_MAX_BYTES / 1048576) + 'MB' });
-
-  fs.mkdirSync(meta.dir, { recursive: true });
-  const tmp = path.join(meta.dir, 'upload-' + Date.now().toString(36) + '.part');
-  const { size, head } = await streamBodyToFile(req, tmp, VIDEO_MAX_BYTES);
-  // 格式只认文件头：前端给的文件名/类型都可以伪造，落盘扩展名必须由魔数决定
-  const format = sniffVideo(head);
-  if (!format) {
-    await fs.promises.rm(tmp, { force: true }).catch(() => {});
-    return json(res, 400, { ok: false, error: '仅支持 MP4 / WebM 视频' });
-  }
-  const fileName = 'background.' + format.ext;
-  for (const ext of ['mp4', 'webm']) {
-    const old = path.join(meta.dir, 'background.' + ext);
-    try { if (fs.existsSync(old)) fs.rmSync(old, { force: true }); } catch (_) {}
-  }
-  fs.renameSync(tmp, path.join(meta.dir, fileName));
-  writeThemeMeta(meta, { video: fileName }, existing);
-  try {
-    fs.writeFileSync(path.join(DATA_DIR, 'current-theme.json'), JSON.stringify({ id: meta.id, at: new Date().toISOString() }, null, 2));
-  } catch (_) {}
-  // 视频与图片随机轮换互斥：抢的是同一层背景
-  await wallpaperRotation.configure({ mode: 'manual' }).catch(() => {});
-  log(`[theme] 上传视频壁纸 -> ${meta.id}/${fileName} (${size}B)`);
-  const info = await applyThemeByCdp(meta.id).catch(() => null);
-  // mounted 反映渲染进程是否真的把视频挂上了：解码失败或客户端未连接时为 false，
-  // 让面板能提示"存下了但没显示"，而不是一律报成功。
-  return json(res, 200, {
-    ok: true, video: fileName, size, mime: format.mime,
-    applied: !!info, mounted: !!(info && info.video), id: meta.id,
-  });
-}
-
-async function handleThemeVideoDelete(res, url) {
-  const meta = themeMetaFile(url.searchParams.get('id'));
-  if (!meta) return json(res, 400, { ok: false, error: '缺少主题 id' });
-  let removed = false;
-  for (const ext of ['mp4', 'webm']) {
-    const file = path.join(meta.dir, 'background.' + ext);
-    try { if (fs.existsSync(file)) { fs.rmSync(file, { force: true }); removed = true; } } catch (_) {}
-  }
-  try {
-    if (fs.existsSync(meta.file)) {
-      const theme = JSON.parse(fs.readFileSync(meta.file, 'utf8')) || {};
-      if (theme.video) { delete theme.video; fs.writeFileSync(meta.file, JSON.stringify(theme, null, 2)); removed = true; }
-    }
-  } catch (_) {}
-  if (removed) log('[theme] 移除视频壁纸 -> ' + meta.id);
-  const applied = await applyThemeByCdp(meta.id).then(() => true).catch(() => false);
-  return json(res, 200, { ok: true, removed, applied, id: meta.id });
-}
-
-function writeThemeMeta(meta, patch, fallback) {
-  let theme = null;
-  try { if (fs.existsSync(meta.file)) theme = JSON.parse(fs.readFileSync(meta.file, 'utf8')) || null; } catch (_) { theme = null; }
-  // 主题文件不存在时用 getTheme 的结果兜底（内置主题被显式改过的场景），
-  // 存在时只打补丁——不要把 getTheme 补出来的瞬态变量写回用户主题。
-  if (!theme) theme = { ...(fallback || {}) };
-  Object.assign(theme, patch);
-  fs.mkdirSync(path.dirname(meta.file), { recursive: true });
-  fs.writeFileSync(meta.file, JSON.stringify(theme, null, 2));
-  return theme;
-}
-
 async function applyThemeByCdp(id, options = {}) {
-  const nativeOnly = options.nativeOnly === true || PROFILE.capabilities.nativeComposer === true;
-  if (!PROFILE.capabilities.theme || (PROFILE.capabilities.themeTakeover === false && !nativeOnly)) throw new Error(`${PROFILE.name} 暂不支持毛玻璃主题`);
-  // WorkBuddy 的毛玻璃预置会先用 nativeOnly 切官方深色打底，这条内部调用不能被当成
-  // 「非原生宿主请求原生切换」拒绝，否则点毛玻璃会直接报错。
-  if (nativeOnly && !options.videoPreflight && PROFILE.capabilities.nativeComposer === false) throw new Error(`${PROFILE.name} 不支持原生主题切换`);
-  if (nativeOnly && id !== 'default' && id !== 'dark' && id !== 'system') throw new Error(`${PROFILE.name} 仅支持跟随系统 浅色和深色主题`);
-  if (options.release && readSessionState().themeTakeoverEnabled !== false) return { applied: false, takeover: true };
-  if (options.automatic && !nativeOnly && readSessionState().themeTakeoverEnabled === false) return { applied: false, takeover: false };
-  if (!options.automatic && (!options.nativeOnly || PROFILE.capabilities.nativeComposer) && !options.release) {
-    themeApplyGeneration++;
-    stopSystemThemePolling();
-  }
-  const applyGeneration = themeApplyGeneration;
-  if (!cdp.connected && !activeIdePage()) throw new Error('CDP 未连接');
-  const systemMode = id === 'system';
-  if (systemMode) {
-    id = await resolveSystemTheme();
-    // 在第一次 await 之前记录 generation，旧的自动恢复和手动请求均不能覆盖后续选择。
-    if (applyGeneration !== themeApplyGeneration || (!nativeOnly && readSessionState().themeTakeoverEnabled === false) ||
-        (options.systemPoll && readSavedThemeId() !== 'system')) return { applied: false, cancelled: true };
-    if (options.systemPoll && id === lastResolvedSystemTheme) return { applied: false, unchanged: true, system: true, resolved: id };
-  }
-  const takeoverEnabled = !nativeOnly && readSessionState().themeTakeoverEnabled !== false;
-  if (id === 'nebula' && takeoverEnabled) {
-    // 分开两个 CDP 回合：释放自定义 CSS/守护，让官方深色真正渲染，再接管毛玻璃。
-    // 不改持久化接管开关，避免中途失败或并发操作留下错误的用户设置。
-    await applyThemeByCdp('dark', { ...options, nativeOnly: true, videoPreflight: true });
-    if (applyGeneration !== themeApplyGeneration || readSessionState().themeTakeoverEnabled === false) return { applied: false, cancelled: true };
-    // Electron 后台窗口会节流 setTimeout/暂停 rAF；由 daemon 等待，
-    // 再同步检查官方底色，不能让开关响应依赖 renderer 的下一帧。
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    if (applyGeneration !== themeApplyGeneration || readSessionState().themeTakeoverEnabled === false) return { applied: false, cancelled: true };
-    const settled = await cdpSend('Runtime.evaluate', {
-      expression: `(function () {
-          var native = null;
-          try { native = JSON.parse(localStorage.getItem('agent-ui-theme') || 'null'); } catch (_) {}
-          return { ready: document.documentElement.getAttribute('data-theme') === 'dark' &&
-            document.body.getAttribute('data-vscode-theme-name') === 'IDE Night' &&
-            native && native.theme === 'dark' && !document.documentElement.hasAttribute('data-skin') &&
-            document.documentElement.style.colorScheme === 'dark' &&
-            !document.getElementById('wbs-theme-style') && !window.__wbsThemeGuard };
-      })()`,
-      returnByValue: true, timeout: 2000,
-    });
-    if (applyGeneration !== themeApplyGeneration || readSessionState().themeTakeoverEnabled === false) return { applied: false, cancelled: true };
-    if (!settled || settled.exceptionDetails || !settled.result || !settled.result.value || !settled.result.value.ready) throw new Error('官方深色主题尚未就绪 请重试毛玻璃主题');
-  }
-  let _accUid = null;
-  try { const _a = currentAccount(); _accUid = _a ? (_a.rawUid || _a.uid) : null; } catch (_) {}
-  const uid = (typeof _accUid === 'string' && _accUid) ? _accUid : null;
-  const theme = getTheme(id);
-  const colors = (theme && theme.colors) || {};
-  const allCssStr = Object.keys(colors).map((k) => k + ':' + colors[k] + ';').join('');
-  // 局部容器覆盖：对已知硬编码容器追加同层变量（body[data-vscode-theme-name] 提升优先级）
-  let localCssStr = '';
-  for (const loc of LOCAL_THEME_OVERRIDES) {
-    const parts = [];
-    for (const v of loc.vars) {
-      if (colors[v]) parts.push(v + ':' + colors[v] + ';');
-    }
-    if (parts.length) localCssStr += 'body[data-vscode-theme-name] ' + loc.sel + '{' + parts.join('') + '}';
-  }
-  const extrasCss = themeExtrasCss(id);
-  const isDark = !!(theme && theme.dark);
-  // 背景层：主题里带 video 且文件在时优先视频壁纸（#root 只留蒙版，画面交给 z-index:-1 的
-  // <video> 层，见 wallpaper-video.js）；否则沿用图片方案：#root 背景 = data URL + 容器透明化。
-  let bgCssStr = '';
-  let themeVideo = null;
-  if (theme && theme.video) {
-    try {
-      const videoPath = resolveVideoFile(THEMES_DIR, theme.id || id, theme.video);
-      if (videoPath) {
-        const stat = fs.statSync(videoPath);
-        themeVideo = { path: videoPath, name: String(theme.video), size: stat.size, mtime: stat.mtimeMs };
-      } else {
-        log('[theme] 视频壁纸文件缺失 回落到图片背景: ' + theme.video);
-      }
-    } catch (_) {}
-  }
-  if (themeVideo || (theme && theme.image)) {
-    try {
-      // 全局黑色蒙版（默认 0.3，面板主题页可调）：rgba(0,0,0,α) 压在最上层，让背景更沉、文字更可读
-      // 注意：opacity=0 是合法的「关闭蒙版」，不能用 || 兜底（0 会被当成 falsy 变成 0.1）
-      const maskFile = path.join(DATA_DIR, 'mask.json');
-      let mask = 0.3;
-      try {
-        if (fs.existsSync(maskFile)) {
-          const v = parseFloat(JSON.parse(fs.readFileSync(maskFile, 'utf8')).opacity);
-          if (!Number.isNaN(v)) mask = Math.min(1, Math.max(0, v));
-        }
-      } catch (_) {}
-      const blur = readBackgroundBlur();
-      const blurPx = Math.round(blur * MAX_BACKGROUND_BLUR_PX * 10) / 10;
-      const blurCss = blurPx > 0
-        ? 'backdrop-filter:blur(' + blurPx + 'px);-webkit-backdrop-filter:blur(' + blurPx + 'px);'
-        : 'backdrop-filter:none;-webkit-backdrop-filter:none;';
-      // 容器透明化对图片与视频完全一致：底层是什么都必须能透出来
-      const containerCss = [
-        'body[data-vscode-theme-name] .teams-container,body[data-vscode-theme-name] .teams-container.is-mac{background:transparent !important;' + blurCss + '}',
-        'body[data-vscode-theme-name] [data-view-id]{background:transparent !important}',
-        'body[data-vscode-theme-name] .main-content{background:transparent !important}',
-        // 左侧菜单（会话列表）透明（用户 08-30 00:46 要求去掉毛玻璃，连同子组件全透明，背景图直接透出）
-        'body[data-vscode-theme-name] .conversation-list,body[data-vscode-theme-name] [data-view-id=sidebar]{background:transparent !important;backdrop-filter:none !important;-webkit-backdrop-filter:none !important}',
-        // 输入框区域：毛玻璃背景（用户要求加回：半透明 + 模糊，背景图透出）
-        // 注意：聊天页 [class*="input-area-container"] 父容器改为透明（patch-40 处理），
-        // 主页 .wb-home-composer 也改为透明（patch-37），毛玻璃只保留在输入框主体 _mainArea（patch-40）。
-        'body[data-vscode-theme-name] [class*="chat-input"]{background:color-mix(in srgb,var(--wb-bg-primary) 40%,transparent) !important;backdrop-filter:blur(20px) saturate(1.15);-webkit-backdrop-filter:blur(20px) saturate(1.15)}',
-        // 主内容区底部渐变保证可读
-        'body[data-vscode-theme-name] [data-view-id=main-content]{background:linear-gradient(180deg,transparent 0 38%,color-mix(in srgb,var(--wb-bg-primary) 55%,transparent) 100%) !important}',
-      ].join('');
-      if (themeVideo) {
-        bgCssStr = videoRootBackground(mask) + containerCss;
-      } else {
-        const safeId = String(theme.id || id).replace(/[^A-Za-z0-9_-]/g, '_');
-        // 主题图片字段来自可导入的 JSON：只接受 THEMES_DIR 内的相对文件名，
-        // 不能通过 ../ 或嵌套路径读到安装目录之外的任意本地文件。
-        const themesRoot = path.resolve(THEMES_DIR);
-        const safeThemePath = (base, name) => {
-          const cleaned = String(name || '')
-            .replace(/^([.][.][/\\])+/, '')
-            .replace(/^[./\\]+/, '');
-          const resolved = path.resolve(base, cleaned);
-          return resolved === themesRoot || resolved.startsWith(themesRoot + path.sep) ? resolved : null;
-        };
-        const imageText = String(theme.image || '');
-        const candidates = [
-          safeThemePath(path.join(themesRoot, safeId), imageText),
-          safeThemePath(path.join(themesRoot, safeId), 'background.' + imageText.split('.').pop()),
-          safeThemePath(themesRoot, imageText),
-        ].filter(Boolean);
-        let imgPath = null;
-        for (const c of candidates) {
-          if (fs.existsSync(c)) { imgPath = c; break; }
-        }
-        // 兜底：按文件名在 themes 所有子目录里搜索（兼容旧 build 上传时目录 id 与主题 id 不一致的情况）
-        if (!imgPath) {
-          try {
-            const wanted = String(theme.image).split('/').pop().split('\\').pop();
-            for (const sub of fs.readdirSync(THEMES_DIR)) {
-              const p = path.join(THEMES_DIR, sub, wanted);
-              if (fs.existsSync(p)) { imgPath = p; break; }
-            }
-          } catch (_) {}
-        }
-        if (imgPath) {
-          const buf = fs.readFileSync(imgPath);
-          const ext = path.extname(imgPath).toLowerCase().replace('.jpeg', '.jpg');
-          const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
-          const dataUrl = 'data:' + mime + ';base64,' + buf.toString('base64');
-          // WBSS 背景图方案：背景图铺 #root，容器透明 + 半透明毛玻璃让底图透出
-          // 遮罩/半透明度调低（40%/34%/30%）：背景图偏暗时让图更透出，毛玻璃更可见
-          bgCssStr = [
-            '#root{background:',
-            'linear-gradient(rgba(0,0,0,' + mask + '),rgba(0,0,0,' + mask + ')),',
-            'linear-gradient(90deg,color-mix(in srgb,var(--wb-bg-primary) 40%,transparent) 0 18%,transparent 42%),',
-            'linear-gradient(180deg,transparent 0 58%,color-mix(in srgb,var(--wb-bg-primary) 50%,transparent) 100%),',
-            'var(--wbs-wallpaper-image,url(' + dataUrl + ')) right center / cover no-repeat fixed !important;}',
-            containerCss,
-          ].join('');
-        }
-      }
-    } catch (e) {
-      log('[theme] 背景图加载失败: ' + e.message);
-    }
-  }
-  const expr = `(function(){
-    if (window.__wbsWallpaperRuntime) window.__wbsWallpaperRuntime.dispose();
-    // 主题里没有视频就顺手摘掉视频层 daemon 重启后 lastVideoKey 是空的 
-    // 靠这一步兜住"页面里还挂着上一版视频"的情况 不必依赖 daemon 的内存状态 
-    // nebula 的官方深色预置 videoPreflight 不能摘 紧跟着就会重新挂载 
-    // 提前摘掉会让几十 MB 的视频重下一遍 
-    ${themeVideo || options.videoPreflight ? '' : 'if (window.__wbsVideoRuntime) window.__wbsVideoRuntime.dispose();'}
-    var h = document.documentElement, b = document.body;
-    if (!h || !b) return { pending: true };
-    try {
-      if (window.__wbsNativeAppearanceSync) clearInterval(window.__wbsNativeAppearanceSync);
-      var nativeSheet = window.__wbsNativeAppearanceSheet;
-      if (nativeSheet && document.adoptedStyleSheets) document.adoptedStyleSheets = Array.from(document.adoptedStyleSheets).filter(function (sheet) { return sheet !== nativeSheet; });
-      delete window.__wbsNativeAppearanceSync; delete window.__wbsNativeAppearanceSheet; delete window.__wbsNativeAppearanceKey;
-    } catch (_) {}
-    if (window.__wbsThemeGuard) window.__wbsThemeGuard.disconnect();
-    delete window.__wbsThemeGuard;
-    // 清理上一次应用遗留的 250ms 外观守护 历史上这里只覆盖 window 上的句柄 
-    // 并发 重复应用会泄漏旧 interval 10s 自停读的是共享 window 句柄 只有最后一个能被清 
-    // 泄漏的守护用陈旧 wantedMode 持续回写 DOM/localStorage 是关闭接管后主题无限来回切换的根因 
-    try { if (window.__wbsThemeAppearanceGuard) clearInterval(window.__wbsThemeAppearanceGuard); } catch (_) {}
-    try { if (window.__wbsThemeAppearanceGuardStop) clearTimeout(window.__wbsThemeAppearanceGuardStop); } catch (_) {}
-    try {
-      delete window.__wbsThemeAppearanceGuard; delete window.__wbsThemeAppearanceGuardStop;
-      window.__wbsThemeAppearanceGuardToken = (window.__wbsThemeAppearanceGuardToken || 0) + 1;
-    } catch (_) {}
-    var WBS_UID = ${JSON.stringify(uid || null)};
-    // WorkDaddy 自定义主题已应用标记 theme-patches 里部分规则用 html[data-wbs-theme] 限定
-    // 只在 WorkDaddy 内置自定义主题下生效 官方默认主题不激活 
-    try { h.setAttribute('data-wbs-theme', ${id === 'default' || id === 'dark' ? "'0'" : "'1'"}); } catch (e) {}
-    try { h.setAttribute('data-wbs-theme-id', ${JSON.stringify(id)}); } catch (e) {}
-    // 联动 WorkBuddy 原生主题 源码 theme.ts ThemeManager + legacy-appearance-mode-storage 
-    // 1) 写 localStorage 'agent-ui-theme' ThemeManager.saveTheme 同款结构 reload/重启后 WorkBuddy 自己恢复该主题 
-    // 2) 写 'workbuddy.appearance.lastApplied' getInitialTheme 优先读它 避免残留旧外观覆盖我们的配置 
-    // 3) 同步 'workbuddy.appearance.mode::*' 顶部浅色 深色开关存储 账号维度 与
-    //    'workbuddy.appearance.state::*' 外观面板 currentTheme 否则启动时 AppearanceMenuItem/useAppearance
-    //    会按账号原偏好 如 dark 恢复并覆盖我们的设置 —— 这是面板切主题被"弹回"的根因 
-    // 4) 设置 body[data-vscode-theme-kind] 触发 ThemeManager 的 MutationObserver syncThemeClassesFromAttribute 
-    //    让 WorkBuddy 内部 useTheme hook / 组件 theme prop 实时跟随 等价调用原生 setTheme() 
-    function wbsBuiltinAppearance(mode) {
-      return {
-        kind: 'theme',
-        resourceKey: mode,
-        nameZh: mode === 'dark' ? '深色' : '浅色',
-        nameEn: mode === 'dark' ? 'Dark' : 'Light',
-        vipLevel: 'free',
-        updatedAt: 0,
-        series: 'base',
-        appearance: mode,
-      };
-    }
-    function wbsSnapshotNativeAppearance() {
-      if (!WBS_UID || ${options.release ? 'true' : 'false'}) return;
-      try {
-        var snapshotKey = 'workdaddy.theme.native-snapshot::' + WBS_UID;
-        if (localStorage.getItem(snapshotKey)) return;
-        var keys = [];
-        var suffix = '::' + WBS_UID;
-        for (var i = 0; i < localStorage.length; i++) {
-          var k = localStorage.key(i);
-          if (!k) continue;
-          if ((k.indexOf('workbuddy.appearance.mode::') === 0 ||
-               k.indexOf('workbuddy.appearance.state::') === 0 ||
-               k.indexOf('workbuddy.appearance.lastApplied::') === 0) && k.endsWith(suffix)) {
-            keys.push([k, localStorage.getItem(k)]);
-          }
-        }
-        var globalKeys = ['agent-ui-theme', 'workbuddy.appearance.lastApplied', 'workbuddy.appearance.lastApplied.css', 'workbuddy.appearance.lastApplied::__identity'];
-        for (var g = 0; g < globalKeys.length; g++) {
-          var gv = localStorage.getItem(globalKeys[g]);
-          if (gv !== null) keys.push([globalKeys[g], gv]);
-        }
-        localStorage.setItem(snapshotKey, JSON.stringify({ keys: keys, at: Date.now() }));
-      } catch (_) {}
-    }
-    function wbsClearNativeCustomCss() {
-      // ThemeManager 遇到 data-skin 会直接跳过主题同步 即使皮肤 CSS 已清空 
-      // 也必须先解除这个标记 再发出 theme-kind 通知 才能更新官方组件状态 
-      var skinId = h.getAttribute('data-skin');
-      h.removeAttribute('data-skin');
-      try {
-        if (document.querySelectorAll) document.querySelectorAll('style[data-skin-sheet]').forEach(function (sheet) { sheet.textContent = ''; });
-        var raw = localStorage.getItem('workbuddy.appearance.lastApplied.css');
-        var cssState = null;
-        var applied = null;
-        try { cssState = JSON.parse(raw || 'null'); } catch (_) {}
-        try { applied = JSON.parse(localStorage.getItem('workbuddy.appearance.lastApplied') || 'null'); } catch (_) {}
-        var css = String((cssState || {}).css || '');
-        var resourceKey = String(skinId || (cssState || {}).resourceKey || (applied || {}).resourceKey || '');
-        var special = !!resourceKey && resourceKey !== 'light' && resourceKey !== 'dark';
-        if ((!css && !special) || !document.adoptedStyleSheets || !document.adoptedStyleSheets.length) return;
-        var kept = [];
-        for (var i = 0; i < document.adoptedStyleSheets.length; i++) {
-          var sheet = document.adoptedStyleSheets[i];
-          var text = '';
-          try { text = Array.from(sheet.cssRules || []).map(function (rule) { return rule.cssText; }).join('\\n'); } catch (_) {}
-          // CSSOM serialization may differ from the downloaded CSS. When the
-          // active resource is a special skin, WorkBuddy theme variables give
-          // us a stable marker for the adopted sheet.
-          var looksLikeCustomSkin = special && (
-            text.indexOf('--cb-bg-primary') !== -1 ||
-            text.indexOf('--wb-bg-primary') !== -1 ||
-            text.indexOf('--cb-color') !== -1
-          );
-          if (text !== css && !looksLikeCustomSkin) kept.push(sheet);
-          else if (typeof sheet.replaceSync === 'function') {
-            // 官方 SkinManager 持有这张 sheet 保留挂载 避免后续官方换肤写入
-            // 一张已被我们移除的 sheet 表现为怎么切都没有效果 
-            sheet.replaceSync(''); kept.push(sheet);
-          }
-        }
-        if (kept.length !== document.adoptedStyleSheets.length) document.adoptedStyleSheets = kept;
-      } catch (_) {}
-    }
-    function wbsWriteAppearanceState(key, mode) {
-      var state = {};
-      try { state = JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch (_) {}
-      state.currentTheme = mode;
-      // 切换账号前留下的官方待同步状态必须保留到云端初始化完成 
-      if (state.pendingSync && state.pendingSync.theme) state.pendingSync.theme = mode;
-      localStorage.setItem(key, JSON.stringify(state));
-    }
-    function wbsSyncAppearanceKeys(mode) {
-      try {
-        if (!WBS_UID) return;
-        wbsSnapshotNativeAppearance();
-        var builtin = wbsBuiltinAppearance(mode);
-        var accountLastAppliedFound = false;
-        for (var i = 0; i < localStorage.length; i++) {
-          var k = localStorage.key(i);
-          if (typeof k !== 'string' || !k.endsWith('::' + WBS_UID)) continue;
-          if (k.indexOf('workbuddy.appearance.mode::') === 0) {
-            localStorage.setItem(k, mode);
-          } else if (k.indexOf('workbuddy.appearance.state::') === 0) {
-            try { wbsWriteAppearanceState(k, mode); } catch (e3) {}
-          } else if (k.indexOf('workbuddy.appearance.lastApplied::') === 0) {
-            try { localStorage.setItem(k, JSON.stringify(builtin)); accountLastAppliedFound = true; } catch (e4) {}
-          }
-        }
-        // 当前账号兜底键 个人版默认 accountType=personal eid=personal 保证新账号也跟随
-        if (WBS_UID) {
-          localStorage.setItem('workbuddy.appearance.mode::personal::personal::' + WBS_UID, mode);
-          try { wbsWriteAppearanceState('workbuddy.appearance.state::personal::' + WBS_UID, mode); } catch (e5) {}
-          if (!accountLastAppliedFound) {
-            try { localStorage.setItem('workbuddy.appearance.lastApplied::personal::' + WBS_UID, JSON.stringify(builtin)); } catch (e6) {}
-          }
-        }
-      } catch (e7) {}
-    }
-    function wbsPrepareNativeAppearance(mode) {
-      // 先清理官方特殊皮肤 再切换官方底色 毛玻璃直接用深色打底 
-      wbsSnapshotNativeAppearance();
-      wbsClearNativeCustomCss();
-      wbsSyncNativeTheme(mode);
-      h.classList.toggle('cb-dark', mode === 'dark');
-      b.classList.toggle('vscode-dark', mode === 'dark');
-    }
-    function wbsSyncNativeTheme(mode) {
-      var isLight = mode === 'light';
-      var kind = isLight ? 'vscode-light' : 'vscode-dark';
-      var name = isLight ? 'IDE Light' : 'IDE Night';
-      try {
-        localStorage.setItem('agent-ui-theme', JSON.stringify({ theme: mode, followSystem: false, vsCodeThemeName: name, vsCodeThemeKind: kind }));
-        try { localStorage.setItem('workbuddy.appearance.lastApplied', JSON.stringify(wbsBuiltinAppearance(mode))); } catch (e2) {}
-        wbsSyncAppearanceKeys(mode);
-      } catch (e1) {}
-      b.setAttribute('data-vscode-theme-kind', kind);
-      b.setAttribute('data-vscode-theme-name', name);
-      h.setAttribute('data-theme', mode);
-    }
-    // wbsSyncNativeThemeIdempotent 250ms 守护/keeper 的周期调用路径 属性同值时不写 
-    function wbsSyncNativeThemeQuiet(mode) {
-      var isLight = mode === 'light';
-      var kind = isLight ? 'vscode-light' : 'vscode-dark';
-      var name = isLight ? 'IDE Light' : 'IDE Night';
-      if (h.getAttribute('data-theme') === mode &&
-          b.getAttribute('data-vscode-theme-kind') === kind &&
-          b.getAttribute('data-vscode-theme-name') === name) return false;
-      wbsSyncNativeTheme(mode);
-      return true;
-    }
-    if (${takeoverEnabled || options.release || nativeOnly ? 'true' : 'false'}) wbsPrepareNativeAppearance(${JSON.stringify(id === 'nebula' || nativeOnly ? 'dark' : 'light')});
-    if (${options.release || nativeOnly ? 'true' : 'false'}) {
-      wbsClearNativeCustomCss();
-        // 清掉特殊皮肤缓存 外观快照留给 releaseThemeByCdp 立即恢复 
-        try {
-          localStorage.removeItem('workbuddy.appearance.lastApplied.css');
-        } catch (_) {}
-    }
-    var s = document.getElementById('wbs-theme-style');
-    if (${id === 'default' || id === 'dark' ? 'true' : 'false'}) {
-      if (s) s.remove();
-      // 原生浅色 深色只同步官方外观 不注入 WorkDaddy 色板和壁纸 
-      h.classList.toggle('cb-dark', ${isDark ? 'true' : 'false'});
-      b.classList.toggle('vscode-dark', ${isDark ? 'true' : 'false'});
-      wbsSyncNativeTheme(${JSON.stringify(isDark ? 'dark' : 'light')});
-    } else {
-      if (${isDark ? 'true' : 'false'}) {
-        // 深色主题 切官方深色模式 局部硬编码变量随之变深 
-        h.setAttribute('data-theme', 'dark');
-        h.classList.add('cb-dark');
-        b.setAttribute('data-vscode-theme-name', 'IDE Night');
-        b.classList.add('vscode-dark');
-        wbsSyncNativeTheme('dark');
-      } else {
-        // 浅色主题 保持官方浅色主题名 选择器 body[data-vscode-theme-name] 需匹配 
-        h.removeAttribute('data-theme'); h.classList.remove('cb-dark');
-        b.setAttribute('data-vscode-theme-name', 'IDE Light'); b.classList.remove('vscode-dark');
-        wbsSyncNativeTheme('light');
-      }
-      // 注入自定义色板 body 层覆盖 同优先级后插入胜出 + 变量别名层 官方漏定义 token 重定向 
-      var css = 'body[data-vscode-theme-name]{' + ${JSON.stringify(allCssStr)} + '}' +
-        ${JSON.stringify(localCssStr)} +
-        ${JSON.stringify(themeVarsCss(isDark, id))} +
-        ${JSON.stringify(extrasCss)} + ${JSON.stringify(bgCssStr)};
-      var st = s || document.createElement('style');
-      st.id = 'wbs-theme-style';
-      if (st.textContent !== css) st.textContent = css;
-      if (!s) (document.head || document.documentElement).appendChild(st);
-    }
-    // 账号外观在 React 加载后可能再次写入深浅色 只守住已选主题的根属性 
-    // 不扫描会话 DOM 手动切主题时上方会断开旧 observer 避免多份守护互相争抢 
-    var wantedMode = ${JSON.stringify(id === 'default' || !isDark ? 'light' : 'dark')};
-    var wantedDark = wantedMode === 'dark';
-    var wantedKind = wantedDark ? 'vscode-dark' : 'vscode-light';
-    var wantedName = wantedDark ? 'IDE Night' : 'IDE Light';
-    function keepSelectedTheme() {
-      if (h.getAttribute('data-theme') === wantedMode &&
-          h.classList.contains('cb-dark') === wantedDark &&
-          h.classList.contains('cb-light') === !wantedDark &&
-          h.classList.contains('dark') === wantedDark &&
-          h.classList.contains('light') === !wantedDark &&
-          h.classList.contains('vscode-dark') === wantedDark &&
-          h.classList.contains('vscode-light') === !wantedDark &&
-          b.getAttribute('data-vscode-theme-kind') === wantedKind &&
-          b.getAttribute('data-vscode-theme-name') === wantedName &&
-          b.classList.contains('vscode-dark') === wantedDark &&
-          b.classList.contains('vscode-light') === !wantedDark &&
-          b.classList.contains('cb-dark') === wantedDark &&
-          b.classList.contains('cb-light') === !wantedDark &&
-          b.classList.contains('dark') === wantedDark &&
-          b.classList.contains('light') === !wantedDark) return;
-      h.classList.toggle('cb-dark', wantedDark);
-      h.classList.toggle('cb-light', !wantedDark);
-      h.classList.toggle('dark', wantedDark);
-      h.classList.toggle('light', !wantedDark);
-      h.classList.toggle('vscode-dark', wantedDark);
-      h.classList.toggle('vscode-light', !wantedDark);
-      b.classList.toggle('vscode-dark', wantedDark);
-      b.classList.toggle('vscode-light', !wantedDark);
-      b.classList.toggle('cb-dark', wantedDark);
-      b.classList.toggle('cb-light', !wantedDark);
-      b.classList.toggle('dark', wantedDark);
-      b.classList.toggle('light', !wantedDark);
-      wbsSyncNativeTheme(wantedMode);
-    }
-    keepSelectedTheme();
-    if (${takeoverEnabled ? 'true' : 'false'} && typeof MutationObserver !== 'undefined') {
-      var guard = new MutationObserver(keepSelectedTheme);
-      guard.observe(h, { attributes: true, attributeFilter: ['class', 'data-theme'] });
-      guard.observe(b, { attributes: true, attributeFilter: ['class', 'data-vscode-theme-kind', 'data-vscode-theme-name'] });
-      window.__wbsThemeGuard = guard;
-    }
-    if (${takeoverEnabled ? 'true' : 'false'} && WBS_UID && typeof setInterval === 'function') {
-      function wbsHasSpecialNativeAppearance() {
-        try {
-          var globalCss = null;
-          try { globalCss = JSON.parse(localStorage.getItem('workbuddy.appearance.lastApplied.css') || 'null'); } catch (_) {}
-          if (globalCss && globalCss.resourceKey && globalCss.resourceKey !== 'light' && globalCss.resourceKey !== 'dark') return true;
-          var globalApplied = null;
-          try { globalApplied = JSON.parse(localStorage.getItem('workbuddy.appearance.lastApplied') || 'null'); } catch (_) {}
-          if (globalApplied && globalApplied.resourceKey && globalApplied.resourceKey !== 'light' && globalApplied.resourceKey !== 'dark') return true;
-          var suffix = '::' + WBS_UID;
-          for (var i = 0; i < localStorage.length; i++) {
-            var k = localStorage.key(i);
-            if (!k || !k.endsWith(suffix)) continue;
-            if (k.indexOf('workbuddy.appearance.lastApplied::') === 0) {
-              var item = null;
-              try { item = JSON.parse(localStorage.getItem(k) || 'null'); } catch (_) {}
-              if (item && item.resourceKey && item.resourceKey !== 'light' && item.resourceKey !== 'dark') return true;
-            } else if (k.indexOf('workbuddy.appearance.state::') === 0) {
-              var state = null;
-              try { state = JSON.parse(localStorage.getItem(k) || 'null'); } catch (_) {}
-              if (state && state.currentTheme && state.currentTheme !== wantedMode && state.currentTheme !== 'light' && state.currentTheme !== 'dark') return true;
-            }
-          }
-        } catch (_) {}
-        return false;
-      }
-      function wbsHoldNativeAppearance() {
-        if (!wbsHasSpecialNativeAppearance()) return;
-        wbsClearNativeCustomCss();
-        wbsSyncNativeThemeQuiet(wantedMode);
-        keepSelectedTheme();
-      }
-      wbsHoldNativeAppearance();
-      // token + 闭包句柄双保险 任何并发 重复应用都不会泄漏旧 interval 
-      // 万一泄漏 如被新版 token 顶替 旧 interval 下一次 fire 即自杀 
-      var wbsGuardToken = (window.__wbsThemeAppearanceGuardToken = (window.__wbsThemeAppearanceGuardToken || 0) + 1);
-      var wbsGuardInterval = setInterval(function () {
-        if (window.__wbsThemeAppearanceGuardToken !== wbsGuardToken) { try { clearInterval(wbsGuardInterval); } catch (_) {} return; }
-        wbsHoldNativeAppearance();
-      }, 250);
-      window.__wbsThemeAppearanceGuard = wbsGuardInterval;
-      window.__wbsThemeAppearanceGuardStop = setTimeout(function () {
-        try { clearInterval(wbsGuardInterval); } catch (_) {}
-        if (window.__wbsThemeAppearanceGuard === wbsGuardInterval) {
-          try { delete window.__wbsThemeAppearanceGuard; delete window.__wbsThemeAppearanceGuardStop; } catch (_) {}
-        }
-      }, 10000);
-    }
-    var cs = getComputedStyle(b);
-    return { applied: ${id === 'default' ? 'false' : 'true'}, dark: ${isDark ? 'true' : 'false'}, bg: cs.getPropertyValue('--vscode-editor-background').trim(), text: cs.getPropertyValue('--vscode-editor-foreground').trim() };
-  })()`;
-  let r;
-  let v;
-  let lastError = null;
-  // 页面导航时旧 target 的 WebSocket 会短暂失效。重新发现 target 并等待 body
-  // 就绪，避免把正常的渲染竞态显示成“应用主题失败”。
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      if (!cdp.connected) {
-        await connectCdp();
-      } else if (attempt) {
-        await cdpActivatePage();
-      }
-      // 重连重试也必须服从后续主题选择或关闭接管，不能把过期阶段重新应用。
-      if (applyGeneration !== themeApplyGeneration) return { applied: false, cancelled: true };
-      if (options.release && (readSessionState().themeTakeoverEnabled !== false || applyGeneration !== themeApplyGeneration)) return { applied: false, takeover: readSessionState().themeTakeoverEnabled !== false };
-      if (options.automatic && ((!nativeOnly && readSessionState().themeTakeoverEnabled === false) || applyGeneration !== themeApplyGeneration)) return { applied: false, takeover: false };
-      r = await cdpSend('Runtime.evaluate', { expression: expr, returnByValue: true });
-      if (applyGeneration !== themeApplyGeneration) return { applied: false, cancelled: true };
-      if (r && r.exceptionDetails) {
-        const detail = r.exceptionDetails.exception && r.exceptionDetails.exception.description;
-        throw new Error(detail || r.exceptionDetails.text || 'Runtime.evaluate 执行失败');
-      }
-      v = r && r.result && r.result.value;
-      if (v && !v.pending) {
-        if (PROFILE.kind === 'codebuddy' && applyGeneration === themeApplyGeneration) {
-          const ideTargets = [...idePages.values()].filter((entry) =>
-            !entry.closed && entry.ws && entry.ws.readyState === 1);
-          if (ideTargets.length) {
-            const results = await Promise.allSettled(ideTargets.map((entry) =>
-              ideSend(entry, 'Runtime.evaluate', { expression: expr, returnByValue: true })));
-            const failed = results.filter((item) => item.status === 'rejected').length;
-            if (failed) log('[theme] IDE 页面主题同步失败: ' + failed + '/' + results.length);
-          }
-        }
-        break;
-      }
-      lastError = v && v.pending
-        ? new Error('WorkBuddy 页面尚未完成加载')
-        : new Error('Runtime.evaluate 未返回主题结果');
-    } catch (error) {
-      lastError = error;
-      if (!cdp.ws || cdp.ws.readyState !== 1 || /closed|socket|connection|CDP/i.test(String(error && error.message || error))) {
-        cdp.connected = false;
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
-  }
-  if (!v) {
-    const detail = lastError && lastError.message ? lastError.message : '未知 CDP 响应';
-    log('[theme] 应用主题失败: ' + detail);
-    throw new Error('应用主题失败: ' + detail);
-  }
-  // 视频壁纸层在主题 CSS 之后挂载/摘除：此刻 #root 已经留出背景层，视频到位即可见。
-  // 同一个视频重复应用（拖蒙版、改毛玻璃）命中 key，不会重新拉流。
-  let videoMounted = null;
-  if (takeoverEnabled && themeVideo) {
-    videoMounted = await applyVideoWallpaperByCdp(themeVideo, id);
-  } else if (lastVideoKey && !options.videoPreflight) {
-    await disposeVideoWallpaperByCdp();
-  }
-  // 视频壁纸下不启用图片随机轮换：两者抢同一层背景。
-  if (!themeVideo && id === 'nebula' && takeoverEnabled && wallpaperRotation.status().mode === 'random') {
-    wallpaperRotation.restore().catch(() => {});
-  }
-  // 浅色成功恢复官方样式时 applied=false（无自定义覆盖），仍须启动轮询并更新基线。
-  if (systemMode && (v.applied || id === 'default')) {
-    lastResolvedSystemTheme = id;
-    startSystemThemePolling();
-  }
-  // 真正应用成功就清掉历史硬失败，否则 /api/themes 会一直报「已保存但应用失败」，
-  // 即使页面已经跟上（例如重连后的自动恢复）。
-  if (v.applied) lastThemeApplyFailure = null;
-  return { ok: true, applied: v.applied, dark: v.dark, bg: v.bg, text: v.text,
-    ...(videoMounted === null ? {} : { video: videoMounted }),
-    ...(systemMode ? { system: true, resolved: id } : {}) };
+  // 独立应用由页面轮询 /panel/theme 应用主题 不再走宿主 CDP
+  return { ok: true, applied: true, standalone: true, id };
 }
 
-/**
- * 通过 CDP 清空 WorkBuddy 输入框（点暂存按钮入队成功后调用，让输入框内容随之清空）。
- * 实现：focus -> range 全选 -> execCommand('delete')。
- * 注意：不能用 CDP Input.dispatchKeyEvent 模拟 Cmd+A —— 在此环境会挂起（页面主线程无响应）。
- */
-async function clearComposerByCdp() {
-  if (!cdp.connected) throw new Error('CDP 未连接');
-  const expr = `(function(){
-    try {
-      var mic = document.querySelector('.voice-mic-wrap');
-      var ed = null;
-      if (mic) {
-        var p = mic.parentElement;
-        for (var up = 0; up < 6 && p; up++) {
-          var e = p.querySelector('[contenteditable="true"]');
-          if (e) { ed = e; break; }
-          p = p.parentElement;
-        }
-      }
-      if (!ed) {
-        var all = document.querySelectorAll('[contenteditable="true"]'), best = null, bestBottom = -Infinity;
-        for (var i = 0; i < all.length; i++) {
-          var r = all[i].getBoundingClientRect();
-          if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.bottom > bestBottom) { best = all[i]; bestBottom = r.bottom; }
-        }
-        ed = best;
-      }
-      if (!ed) return { ok: false, error: 'no editor' };
-      ed.focus();
-      var sel = window.getSelection();
-      var range = document.createRange();
-      range.selectNodeContents(ed);
-      sel.removeAllRanges(); sel.addRange(range);
-      document.execCommand('delete');
-      ed.dispatchEvent(new Event('input', { bubbles: true }));
-      return { ok: true };
-    } catch (e) { return { ok: false, error: String(e) }; }
-  })()`;
-  const r = await cdpSend('Runtime.evaluate', { expression: expr, returnByValue: true });
-  const v = r.result && r.result.value;
-  if (!v || !v.ok) throw new Error((v && v.error) || '无法清空输入框');
-  await new Promise((r2) => setTimeout(r2, 250));
-  return { cleared: true };
-}
-
-// 发送后确认输入框清空的窗口：慢渲染时 2~3 秒容易误判「未确认发送」。
-// store 主链路（composerStoreTransferExpr）与旧 CDP 回退链路共用同一组值，
-// 避免只改一条路径漏掉 5.13+ 的纯文本发送。
-const COMPOSER_SUBMIT_CONFIRM_ATTEMPTS = 60;
-const COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS = 250;
-
-// 快捷短语发送优先用真实 Enter：切号后或浮层/下拉/气泡出现时坐标可能过期，
-// 鼠标点击会点空并留下原文字；Enter 后 3 秒内输入框清空即视为发送成功。
-// 只有明确未清空且未发生渲染器导航竞争时才回退原坐标点击，避免补点落在停止按钮上。
-const QUICK_PHRASE_ENTER_CONFIRM_TIMEOUT_MS = 3000;
-const QUICK_PHRASE_ENTER_CONFIRM_INTERVAL_MS = 200;
-
-function quickPhraseDiagnostic(logFn, message) {
-  try {
-    if (typeof logFn === 'function') logFn('[quick-phrase-diagnostics] ' + message);
-    else if (typeof log === 'function') log('[quick-phrase-diagnostics] ' + message);
-  } catch (_) {}
-}
-
-function quickPhraseEnterFocusExpr() {
-  return `(function(){
-    try {
-      function visibleEditor(element) {
-        if (!element || (element.closest && element.closest('.wbs-root'))) return false;
-        var rect = element.getBoundingClientRect(), style = getComputedStyle(element);
-        return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-      }
-      var mic = document.querySelector('.voice-mic-wrap');
-      var ed = null;
-      if (mic) {
-        var p = mic.parentElement;
-        for (var up = 0; up < 6 && p; up++) {
-          var e = p.querySelector('[contenteditable="true"],textarea') || p.querySelector('[data-slate-editor="true"]');
-          if (visibleEditor(e)) { ed = e; break; }
-          p = p.parentElement;
-        }
-      }
-      if (!ed) {
-        var all = Array.prototype.slice.call(document.querySelectorAll('[contenteditable="true"],textarea')).filter(visibleEditor);
-        if (mic && all.length) {
-          var mr = mic.getBoundingClientRect(), best = null, bd = Infinity;
-          for (var i = 0; i < all.length; i++) {
-            var r = all[i].getBoundingClientRect();
-            if (r.height > 0 && r.bottom > 0 && r.bottom <= mr.top + 40) {
-              var d = mr.top - r.bottom;
-              if (d >= 0 && d < bd) { bd = d; best = all[i]; }
-            }
-          }
-          if (best) ed = best;
-        }
-        if (!ed && all.length) {
-          ed = all.find(function(element) { return !!(element.closest && element.closest('.cr-input-box,.wb-home-composer')); }) ||
-            all.sort(function(left, right) { return right.getBoundingClientRect().bottom - left.getBoundingClientRect().bottom; })[0];
-        }
-      }
-      if (!ed) return { ok: false, error: '未找到输入框' };
-      ed.focus();
-      try {
-        var sel = window.getSelection();
-        if (sel && sel.selectAllChildren) { sel.selectAllChildren(ed); sel.collapseToEnd(); }
-      } catch (_) {}
-      return { ok: true };
-    } catch (e) { return { ok: false, error: String(e) }; }
-  })()`;
-}
-
-function composerContentStateExpr() {
-  return `(function(){/* composer-after-submit */
-    try {
-      var editors = document.querySelectorAll('[contenteditable="true"],textarea'), ed = null, bestBottom = -Infinity;
-      for (var i = 0; i < editors.length; i++) {
-        var r = editors[i].getBoundingClientRect();
-        if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.bottom > bestBottom) { ed = editors[i]; bestBottom = r.bottom; }
-      }
-      if (!ed) return { ok: true, hasContent: false };
-      var clone = ed.cloneNode(true);
-      clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(node){ node.remove(); });
-      var editorText = ed.tagName === 'TEXTAREA' ? ed.value : (clone.innerText || clone.textContent || '');
-      return { ok: true, hasContent: (String(editorText || '').replace(/[\\uFEFF\\u200B\\u00A0]/g, '').trim().length > 0) || !!ed.querySelector('[data-contentblock]') };
-    } catch (e) { return { ok: false, error: String(e) }; }
-  })()`;
-}
-
-// 渲染器导航（发送/点击后页面重建）会让 CDP 抛这类错误：动作可能已经送达，
-// 不能把它当成普通失败去重试或补点击。
-function isRendererNavigationRace(error) {
-  return /Promise was collected|Execution context was destroyed|Cannot find (?:default execution context|context with specified id)/i.test(
-    String(error && error.message || error),
-  );
-}
-
-async function tryQuickPhraseEnterSubmit(options) {
-  const opts = options || {};
-  const guardedSend = opts.guardedSend;
-  const record = opts.record || {};
-  const focusExpr = opts.focusExpr || quickPhraseEnterFocusExpr();
-  const contentExpr = opts.contentExpr || composerContentStateExpr();
-  const isNavigationRace = typeof opts.isRendererNavigationRace === 'function' ? opts.isRendererNavigationRace : isRendererNavigationRace;
-  const logFn = opts.log;
-  const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
-  const sleep = typeof opts.sleep === 'function' ? opts.sleep : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : QUICK_PHRASE_ENTER_CONFIRM_TIMEOUT_MS;
-  const intervalMs = Number(opts.intervalMs) > 0 ? Number(opts.intervalMs) : QUICK_PHRASE_ENTER_CONFIRM_INTERVAL_MS;
-  if (typeof guardedSend !== 'function') throw new Error('CDP 发送器不可用');
-  if (record.guard) await record.guard();
-  if (record.isCancelled && record.isCancelled()) throw new Error('任务已停止');
-  let focusValue = null;
-  let focusError = null;
-  try {
-    const focusResponse = await guardedSend('Runtime.evaluate', { expression: focusExpr, returnByValue: true });
-    focusValue = focusResponse && focusResponse.result && focusResponse.result.value;
-  } catch (error) {
-    focusError = error;
-  }
-  if (focusError) {
-    const message = String(focusError && focusError.message || focusError);
-    if (isNavigationRace(focusError)) {
-      quickPhraseDiagnostic(logFn, 'enter-focus navigation race: ' + message);
-      return { sent: false, clicked: false, reason: 'navigation-race', error: focusError };
-    }
-    quickPhraseDiagnostic(logFn, 'enter-focus error: ' + message);
-    return { sent: false, clicked: false, reason: 'focus-failed', error: focusError };
-  }
-  if (!focusValue || !focusValue.ok) {
-    quickPhraseDiagnostic(logFn, 'enter-focus failed: ' + String((focusValue && focusValue.error) || '无法聚焦输入框'));
-    return { sent: false, clicked: false, reason: 'focus-failed' };
-  }
-  if (record.guard) await record.guard();
-  if (record.isCancelled && record.isCancelled()) throw new Error('任务已停止');
-  try {
-    await guardedSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
-    await guardedSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
-    quickPhraseDiagnostic(logFn, 'enter-dispatched');
-  } catch (error) {
-    const message = String(error && error.message || error);
-    quickPhraseDiagnostic(logFn, 'enter-error: ' + message);
-    // Enter 事件可能已经送达页面，不能补点击；交给后续提交确认循环判断。
-    return { sent: false, clicked: false, reason: isNavigationRace(error) ? 'navigation-race' : 'enter-error', error };
-  }
-  const readHasContent = async () => {
-    const response = await guardedSend('Runtime.evaluate', { expression: contentExpr, returnByValue: true });
-    const value = response && response.result && response.result.value;
-    if (!value || !value.ok) throw new Error((value && value.error) || '输入框状态读取失败');
-    return !!value.hasContent;
-  };
-  const deadline = now() + timeoutMs;
-  while (true) {
-    if (record.isCancelled && record.isCancelled()) throw new Error('任务已停止');
-    try {
-      if (!(await readHasContent())) {
-        quickPhraseDiagnostic(logFn, 'enter-confirmed');
-        return { sent: true, clicked: false, reason: 'cleared' };
-      }
-    } catch (error) {
-      const message = String(error && error.message || error);
-      if (isNavigationRace(error)) {
-        quickPhraseDiagnostic(logFn, 'enter-confirm navigation race: ' + message);
-        return { sent: false, clicked: false, reason: 'navigation-race', error };
-      }
-      quickPhraseDiagnostic(logFn, 'enter-confirm error: ' + message);
-      return { sent: false, clicked: false, reason: 'confirm-error', error };
-    }
-    if (now() >= deadline) break;
-    const remaining = deadline - now();
-    await sleep(Math.max(1, Math.min(intervalMs, remaining)));
-  }
-  quickPhraseDiagnostic(logFn, 'enter-not-cleared');
-  return { sent: false, clicked: false, reason: 'not-cleared' };
-}
-
-async function quickPhraseEnterOrClick(options) {
-  const opts = options || {};
-  const record = opts.record || {};
-  const isNavigationRace = typeof opts.isRendererNavigationRace === 'function' ? opts.isRendererNavigationRace : isRendererNavigationRace;
-  const attempt = await tryQuickPhraseEnterSubmit(opts);
-  if (attempt.sent) return { ...attempt, clicked: false };
-  // 只有聚焦失败（尚未发送任何内容）或明确 3 秒后仍未清空才回退原坐标点击；
-  // 导航竞争/按键异常/状态读取异常都不补点击，防止消息已发出时点到停止按钮。
-  const mayClick = attempt.reason === 'focus-failed' || attempt.reason === 'not-cleared';
-  if (!mayClick || typeof opts.click !== 'function') return { ...attempt, clicked: false };
-  if (record.isCancelled && record.isCancelled()) throw new Error('任务已停止');
-  if (record.guard) await record.guard();
-  try {
-    await opts.click();
-    return { ...attempt, clicked: true };
-  } catch (error) {
-    if (!isNavigationRace(error)) throw error;
-    quickPhraseDiagnostic(opts.log, 'send-click navigation race: ' + String(error && error.message || error));
-    return { ...attempt, clicked: true, navigationRace: true, error };
-  }
-}
-
-/**
- * 新版 WorkBuddy（5.13+）输入框由官方 composer store 驱动：只有走 store.dispatch
- * 才会更新 React/Slate 视图并把内容落进当前会话草稿。CDP 直接键入只改到旧式 DOM，
- * 结果输入框不实时显示（切会话回来才被草稿恢复出来）、官方发送按钮也处于不可用态。
- * 这里生成在页面内执行的表达式，沿可见输入框的 React fiber 找到官方 store：
- *  - fill：setText 并聚焦，内容立即出现在当前会话输入框
- *  - prepare：校验 requireEmpty 后 setText，等待 submit 阶段提交
- *  - submit：调用官方 store.api.send() 并确认草稿清空
- * 找不到 store（CodeDaddy 原生输入框 / 旧版 WorkBuddy）返回 { unavailable: true }，
- * 调用方回退到原有 CDP 键入链路。
- */
-function composerStoreTransferExpr(mode, text, options) {
-  const payload = JSON.stringify({
-    mode: String(mode || ''),
-    text: String(text == null ? '' : text),
-    requireEmpty: !!(options && options.requireEmpty),
-    allowEmpty: !!(options && options.allowEmpty),
-  });
-  return `(async function(){
-    try {
-      var P = ${payload};
-      function visibleEditor(el) {
-        if (!el || (el.closest && el.closest('.wbs-root'))) return false;
-        var r = el.getBoundingClientRect(), s = getComputedStyle(el);
-        return r.width > 0 && r.height > 0 && r.bottom > 0 && s.display !== 'none' && s.visibility !== 'hidden';
-      }
-      function findEditor() {
-        var mic = document.querySelector('.voice-mic-wrap');
-        if (mic) {
-          var p = mic.parentElement;
-          for (var up = 0; up < 6 && p; up++) {
-            var e = p.querySelector('[contenteditable="true"],textarea') || p.querySelector('[data-slate-editor="true"]');
-            if (visibleEditor(e)) return e;
-            p = p.parentElement;
-          }
-        }
-        var all = Array.prototype.slice.call(document.querySelectorAll('[contenteditable="true"],textarea')).filter(visibleEditor);
-        if (!all.length) return null;
-        if (mic) {
-          var mr = mic.getBoundingClientRect(), best = null, bd = Infinity;
-          for (var i = 0; i < all.length; i++) {
-            var r = all[i].getBoundingClientRect();
-            if (r.height > 0 && r.bottom > 0 && r.bottom <= mr.top + 40) {
-              var d = mr.top - r.bottom;
-              if (d >= 0 && d < bd) { bd = d; best = all[i]; }
-            }
-          }
-          if (best) return best;
-        }
-        return all.find(function(el){ return !!(el.closest && el.closest('.cr-input-box,.wb-home-composer')); }) ||
-          all.sort(function(a, b){ return b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom; })[0];
-      }
-      function findStore(ed) {
-        if (!ed) return null;
-        var node = ed;
-        for (var up = 0; up < 20 && node; up++) {
-          var fk = Object.keys(node).find(function(k){ return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance') === 0; });
-          if (fk) {
-            var cur = node[fk], seen = 0;
-            while (cur && seen < 140) {
-              var p = cur.memoizedProps;
-              var store = p && p.store;
-              if (store && store.api && typeof store.getSnapshot === 'function' &&
-                  typeof store.api.setText === 'function' && typeof store.api.getDraft === 'function' &&
-                  typeof store.api.isEmpty === 'function' && typeof store.api.send === 'function') {
-                try {
-                  var snap = store.getSnapshot();
-                  if (snap && String(snap.activeSessionId || '').trim()) return store;
-                } catch (_) {}
-              }
-              cur = cur.return; seen++;
-            }
-          }
-          node = node.parentElement;
-        }
-        return null;
-      }
-      function normText(value) {
-        return String(value == null ? '' : value).replace(/[\\uFEFF\\u200B\\u00A0]/g, '').replace(/\\s+/g, '');
-      }
-      function draftText(store) {
-        try {
-          var d = store.api.getDraft();
-          var blocks = d && d.content && Array.isArray(d.content.blocks) ? d.content.blocks : (d && Array.isArray(d.blocks) ? d.blocks : []);
-          var out = '';
-          for (var i = 0; i < blocks.length; i++) {
-            var b = blocks[i];
-            if (b && b.type === 'text' && typeof b.text === 'string') out += (out ? '\\n' : '') + b.text;
-          }
-          return out;
-        } catch (_) { return ''; }
-      }
-      function isEmpty(store) {
-        try { return !!store.api.isEmpty(); } catch (_) { return false; }
-      }
-      function editorDomText() {
-        try {
-          var live = findEditor();
-          if (!live) return null;
-          if (live.tagName === 'TEXTAREA') return String(live.value || '');
-          var clone = live.cloneNode(true);
-          if (clone.querySelectorAll) {
-            clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function (node) { node.remove(); });
-          }
-          return String(clone.innerText || clone.textContent || '');
-        } catch (_) { return null; }
-      }
-      function waitTick(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
-      if (P.mode === 'submit') {
-        var pending = window.__wbsComposerTransfer;
-        var store = pending && pending.store && pending.store.api && typeof pending.store.api.send === 'function' ? pending.store : findStore(findEditor());
-        if (!store) return { ok: false, error: '未找到输入框' };
-        var expectSubmit = normText(pending && typeof pending.text === 'string' ? pending.text : P.text);
-        if (expectSubmit && normText(draftText(store)) !== expectSubmit) {
-          return { ok: false, error: '输入框内容已变化 未发送' };
-        }
-        var sendResult = null, sendError = null;
-        try {
-          sendResult = await store.api.send();
-        } catch (error) {
-          sendError = String(error && error.message || error);
-        }
-        try { delete window.__wbsComposerTransfer; } catch (_) { window.__wbsComposerTransfer = null; }
-        if (sendError) return { ok: false, error: sendError };
-        if (sendResult && sendResult.ok === false) {
-          return { ok: false, error: String(sendResult.reason || sendResult.error || sendResult.message || '发送未确认') };
-        }
-        var cleared = false;
-        for (var t = 0; t < ${COMPOSER_SUBMIT_CONFIRM_ATTEMPTS}; t++) {
-          cleared = isEmpty(store);
-          if (cleared) break;
-          await new Promise(function(resolve){ setTimeout(resolve, ${COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS}); });
-        }
-        if (!cleared) return { ok: false, error: '输入框仍有内容 未确认发送 不会自动重发' };
-        return { ok: true, handled: true, sent: true, textLen: expectSubmit.length, mode: 'store' };
-      }
-      var ed = findEditor();
-      var targetStore = findStore(ed);
-      if (!targetStore) return { unavailable: true };
-      var hasContent = !isEmpty(targetStore);
-      if (P.requireEmpty && hasContent) return { ok: false, handled: true, error: '会话输入框非空 未覆盖草稿 未发送' };
-      var want = normText(P.text);
-      if (!want && !P.allowEmpty) return { ok: false, handled: true, error: '暂存内容为空' };
-      try {
-        if (!want && P.allowEmpty) targetStore.api.clear();
-        else targetStore.api.setText(P.text);
-      } catch (error) {
-        return { unavailable: true };
-      }
-      var accepted = !want;
-      for (var check = 0; check < 6 && !accepted; check++) {
-        accepted = normText(draftText(targetStore)) === want;
-        if (accepted) break;
-        await new Promise(function(resolve){ setTimeout(resolve, 40); });
-      }
-      if (!accepted) return { unavailable: true };
-      var len = String(P.text || '').trim().length;
-      if (P.mode === 'fill') {
-        // 受控编辑器只在 store 状态实际变化时重绘。若 store 里已经是同一段文本（例如
-        // 旧清理逻辑只清了 DOM/编辑器模型），再次 setText 不触发订阅，界面会一直空白
-        // 直到输入或切换会话。这里直接核对可见输入框 DOM：未同步时先 clear 制造真实
-        // 变化，再写回目标文本，保证填入当场可见。
-        var domNow = editorDomText();
-        if (domNow !== null && normText(domNow) !== want) {
-          await waitTick(30);
-          domNow = editorDomText();
-        }
-        if (domNow !== null && normText(domNow) !== want) {
-          try { targetStore.api.clear(); } catch (_) {}
-          for (var waitClear = 0; waitClear < 3; waitClear++) {
-            await waitTick(30);
-            var clearedDom = editorDomText();
-            if (clearedDom !== null && normText(clearedDom) === '') break;
-          }
-          if (want) {
-            try { targetStore.api.setText(P.text); } catch (_) {}
-            for (var waitShow = 0; waitShow < 6; waitShow++) {
-              await waitTick(30);
-              var shownDom = editorDomText();
-              if (shownDom !== null && normText(shownDom) === want) break;
-            }
-          }
-        }
-        try {
-          if (typeof targetStore.api.focusAtEnd === 'function') targetStore.api.focusAtEnd();
-          else if (typeof targetStore.api.focus === 'function') targetStore.api.focus();
-        } catch (_) {}
-        return { ok: true, handled: true, filled: true, textLen: len, mode: 'store' };
-      }
-      window.__wbsComposerTransfer = { store: targetStore, text: P.text };
-      return { ok: true, handled: true, prepared: true, textLen: len, mode: 'store' };
-    } catch (error) {
-      return { unavailable: true };
-    }
-  })()`;
-}
-
-/**
- * 通过 CDP 把暂存内容发送到 WorkBuddy 输入框：
- * 0) 等待 AI 空闲（避免回复中输入框状态异常导致还原失败、消息进队列自动发送）
- * 0.5) 纯文本优先走官方 composer store 写入/发送（新版输入框实时刷新与真实提交）
- * 1) 聚焦输入框（与 inject.js findComposer 相同策略，独立实现，不依赖注入组件）
- * 2) Input.insertText 真实键入文本（触发 beforeinput，Slate/React 完全感知）
- * 3) 找到发送按钮（操作栏最右圆形可点击元素，与 inject.js findSendButton 相同算法）并真实鼠标点击
- */
-async function sendStashToComposer(record) {
-  if (!cdp.connected) throw new Error('CDP 未连接 无法发送');
-  // A successful click may destroy the old renderer realm before CDP can
-  // return its result. Retry/ignore this only after the send click (or while
-  // confirming that click), where retrying the action could duplicate a message.
-  log('[quick-phrase-diagnostics] composer:start ' + JSON.stringify({ targetUrl: cdp.targetUrl, itemCount: record && record.content && Array.isArray(record.content.items) ? record.content.items.length : 0 }));
-  // 等待 AI 空闲：若正在回复，最多等 60 秒；期间前端会提示"等待空闲"。
-  // 仅填入输入框（noSend / skipIdle）是无副作用的准备草稿动作，不点击发送，绝不能被
-  // 「回复中」或误判的「停止」按钮状态阻塞（旧实现实测要空等 60 秒才失败）；只有真正
-  // 点击发送的路径才等待空闲。
-  const skipIdle = !!(record.noSend || record.skipIdle);
-  let idle = true;
-  if (!skipIdle) {
-    idle = await waitAiIdle(60000, record.isCancelled ? 100 : 500, record.isCancelled);
-    if (!idle) throw new Error('对话持续回复中 等待 60 秒仍未空闲 已取消发送 请稍后再试');
-  }
-  if (record.guard) await record.guard();
-  const guardedSend = async (method, params) => { if (record.guard) await record.guard(); return cdpSend(method, params); };
-  const content = record.content || {};
-  const allItems = (content.items || []).filter((it) => it && typeof it === 'object');
-  const imageItems = allItems.filter((it) => it.type === 'image' && (it.imageBase64 || (typeof it.data === 'string' && it.data)));
-  const blockItems = allItems.filter((it) => it.type !== 'image' && (it.name || it.uri || (it._meta && (it._meta.type || it._meta.mentionType))));
-  // 文本：剔除所有 item 的文本占位符（name/title/displayText），避免还原块后文字重复
-  let text = (content.text || '').toString();
-  const placeholders = [];
-  for (const it of allItems) {
-    const cands = [it.name, it.title, it._meta && it._meta.displayText];
-    for (const c of cands) {
-      const s = (c || '').trim();
-      if (s && placeholders.indexOf(s) < 0) placeholders.push(s);
-    }
-  }
-  placeholders.sort((a, b) => b.length - a.length); // 先删长的，避免子串误删
-  for (const ph of placeholders) {
-    const esc = ph.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    text = text.replace(new RegExp('\\s*' + esc + '\\s*', 'g'), '\n');
-  }
-  // 规整：折叠连续空行（保留至多 2 行）、去掉零宽字符与首尾空白
-  text = text.replace(/\n{3,}/g, '\n\n').replace(/[\uFEFF\u200B]+/g, '').replace(/\s+$/g, '').trimStart();
-  if (!text && !allItems.length && !record.allowEmpty) throw new Error('暂存内容为空');
-
-  // CodeDaddy 原生 Slate 输入框必须始终走下方 imperative ref 链路：它的编辑器只认
-  // ref.replace 即时同步模型与 DOM，即使 fiber 上存在带 setText 的 store，写 store 也
-  // 不会立刻通知编辑器重绘，会出现「填入后要切会话回来才看到」。
-  const codeBuddyNative = typeof PROFILE !== 'undefined' && PROFILE &&
-    (PROFILE.id === 'codebuddy-cn' || PROFILE.id === 'codebuddy-intl');
-  // 纯文本优先走官方 composer store：新版 WorkBuddy 输入框只认真实 store 状态，
-  // 老链路（CDP 聚焦 + Input.insertText）在 5.13+ 会出现不实时显示、发送按钮不可用。
-  // store 不存在或不支持（旧版客户端）时原样回退到下方链路。
-  if (!allItems.length && !codeBuddyNative) {
-    if (record.guard) await record.guard();
-    let storeValue = null;
-    let storeEvalError = null;
-    try {
-      const storeExpr = composerStoreTransferExpr(record.noSend ? 'fill' : 'prepare', text, {
-        requireEmpty: !!record.requireEmpty,
-        allowEmpty: !!record.allowEmpty,
-      });
-      const storeRes = await guardedSend('Runtime.evaluate', { expression: storeExpr, returnByValue: true, awaitPromise: true });
-      storeValue = storeRes && storeRes.result && storeRes.result.value;
-    } catch (error) {
-      storeEvalError = error;
-    }
-    if (storeValue && storeValue.unavailable !== true) {
-      if (!storeValue.ok) throw new Error(storeValue.error || (record.noSend ? '填入失败' : '发送未确认'));
-      if (record.noSend) {
-        const filled = { sent: false, filled: true, textLen: storeValue.textLen || 0, itemCount: 0, imagesRestored: 0, imagesFailed: 0, blocksRestored: 0, blocksFailed: 0, via: 'composer-store' };
-        log('[inspiration] 仅填入输入框 ' + JSON.stringify({ textLen: filled.textLen, itemCount: 0 }));
-        return filled;
-      }
-      if (record.beforeSubmit) await record.beforeSubmit();
-      if (record.guard) await record.guard();
-      let submitted = null;
-      try {
-        const submitRes = await guardedSend('Runtime.evaluate', {
-          expression: composerStoreTransferExpr('submit', text, { requireEmpty: false, allowEmpty: false }),
-          returnByValue: true, awaitPromise: true,
-        });
-        submitted = submitRes && submitRes.result && submitRes.result.value;
-      } catch (error) {
-        throw new Error('发送确认失败 未自动重试 ' + String(error && error.message || error));
-      }
-      if (!submitted || !submitted.ok) throw new Error((submitted && submitted.error) || '发送未确认');
-      const result = { sent: true, textLen: submitted.textLen || 0, itemCount: 0, imagesRestored: 0, imagesFailed: 0, blocksRestored: 0, blocksFailed: 0, via: 'composer-store' };
-      log('[quick-phrase-diagnostics] composer:finish ' + JSON.stringify({ ok: true, result: { sent: result.sent, textLen: result.textLen, itemCount: 0 } }));
-      return result;
-    }
-    if (storeEvalError) {
-      // 提交尚未发生：填入可安全回退旧链路；真正发送不再重试，避免重复发消息。
-      if (!record.noSend) throw new Error('输入框同步失败 未确认发送 ' + String(storeEvalError && storeEvalError.message || storeEvalError));
-      log('[quick-phrase-diagnostics] composer-store:fallback ' + String(storeEvalError && storeEvalError.message || storeEvalError));
-    }
-  }
-
-  const focusExpr = `(function(){
-    try {
-      function visibleEditor(element) {
-        if (!element || element.closest('.wbs-root')) return false;
-        var rect = element.getBoundingClientRect(), style = getComputedStyle(element);
-        return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-      }
-      var mic = document.querySelector('.voice-mic-wrap');
-      var ed = null;
-      if (mic) {
-        var p = mic.parentElement;
-        for (var up = 0; up < 6 && p; up++) {
-          var e = p.querySelector('[contenteditable="true"],textarea') || p.querySelector('[data-slate-editor="true"]');
-          if (visibleEditor(e)) { ed = e; break; }
-          p = p.parentElement;
-        }
-      }
-      if (!ed) {
-        var all = Array.from(document.querySelectorAll('[contenteditable="true"],textarea')).filter(visibleEditor);
-        if (mic && all.length) {
-          var mr = mic.getBoundingClientRect(), best = null, bd = Infinity;
-          for (var i = 0; i < all.length; i++) {
-            var r = all[i].getBoundingClientRect();
-            if (r.height > 0 && r.bottom > 0 && r.bottom <= mr.top + 40) {
-              var d = mr.top - r.bottom;
-              if (d >= 0 && d < bd) { bd = d; best = all[i]; }
-            }
-          }
-          if (best) ed = best;
-        }
-        if (!ed && all.length) {
-          ed = all.find(function(element) { return !!element.closest('.cr-input-box,.wb-home-composer'); }) ||
-            all.sort(function(left, right) { return right.getBoundingClientRect().bottom - left.getBoundingClientRect().bottom; })[0];
-        }
-      }
-      if (!ed) return { ok: false, error: '未找到输入框' };
-      ed.focus();
-      ed.scrollIntoView({ block: 'nearest' });
-      try {
-        var sel = window.getSelection();
-        if (sel && sel.selectAllChildren) { sel.selectAllChildren(ed); sel.collapseToEnd(); }
-      } catch (_) {}
-      // 同一次 CDP 调用顺带判断是否已有内容：省掉一次独立 Runtime.evaluate 往返，
-      // 空输入框直接进入键入阶段，填入体感更快。
-      var clone = ed.cloneNode(true);
-      clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(node){ node.remove(); });
-      var editorText = ed.tagName === 'TEXTAREA' ? ed.value : (clone.innerText || clone.textContent || '');
-      var hasContent = String(editorText || '').replace(/[\\uFEFF\\u200B\\u00A0]/g, '').trim().length > 0 || !!ed.querySelector('[data-contentblock]');
-      return { ok: true, hasContent: hasContent };
-    } catch (e) { return { ok: false, error: String(e) }; }
-  })()`;
-  const fr = await guardedSend('Runtime.evaluate', { expression: focusExpr, returnByValue: true });
-  const fv = fr.result && fr.result.value;
-  if (!fv || !fv.ok) throw new Error((fv && fv.error) || '无法聚焦输入框');
-
-  // 1.5) 清空输入框已有内容（避免与暂存内容拼接）。
-  // 关键：不能用 document.execCommand('delete') —— execCommand 绕过 Slate 的 model 同步，
-  // 会破坏编辑器内部 selection 状态，导致之后「退格/全选失效、只能追加文字」。
-  // 使用 CDP 编辑命令全选 + 真实 Backspace 删除，让 Slate 感知 selection / beforeinput。
-  // 清空后轮询复用的只读探测表达式（只读，不修改输入框内容）。
-  const clearExpr = `(function(){
-    try {
-      var mic = document.querySelector('.voice-mic-wrap');
-      var ed = null;
-      if (mic) {
-        var p = mic.parentElement;
-        for (var up = 0; up < 6 && p; up++) { var e = p.querySelector('[contenteditable="true"],textarea'); if (e) { ed = e; break; } p = p.parentElement; }
-      }
-      if (!ed) {
-        var all = document.querySelectorAll('[contenteditable="true"],textarea'), best = null, bestBottom = -Infinity;
-        for (var i = 0; i < all.length; i++) {
-          var r = all[i].getBoundingClientRect();
-          if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.bottom > bestBottom) { best = all[i]; bestBottom = r.bottom; }
-        }
-        ed = best;
-      }
-      if (!ed) return { ok: false, error: 'no editor' };
-      // Slate renders its placeholder inside the editor. It is not a draft;
-      // inspect a detached clone so the live editor and its selection stay intact.
-      var clone = ed.cloneNode(true);
-      clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(node){ node.remove(); });
-      var editorText = ed.tagName === 'TEXTAREA' ? ed.value : (clone.innerText || clone.textContent || '');
-      return { ok: true, hasContent: (String(editorText || '').replace(/[\\uFEFF\\u200B\\u00A0]/g, '').trim().length > 0) || !!ed.querySelector('[data-contentblock]') };
-    } catch (e) { return { ok: false, error: String(e) }; }
-  })()`;
-  if (record.requireEmpty && fv.hasContent) throw new Error('会话输入框非空 未覆盖草稿 未发送');
-  // CodeBuddy's Slate editor must be changed through its imperative ref. CDP
-  // Input events can update the rendered DOM while leaving the Slate model
-  // empty, which greys out Send and makes Backspace appear ineffective.
-  let nativeTextInserted = false;
-  if (codeBuddyNative) {
-    const nativeInsertExpr = `(async function(){try{
-      var ed=document.querySelector('[data-slate-editor="true"]'), f=ed&&ed[Object.keys(ed).find(function(k){return k.indexOf('__reactFiber')===0;})], ref=null;
-      for(var i=0;f&&i<40;i++,f=f.return){if(f.ref&&f.ref.current&&typeof f.ref.current.replace==='function'&&typeof f.ref.current.prepareBeforeSubmit==='function'){ref=f.ref.current;break;}}
-      if(ref){
-        ref.replace([{type:'text',text:${JSON.stringify(text)}}]);
-        if(typeof ref.flushPendingContentChange==='function') ref.flushPendingContentChange();
-        if(typeof ref.focus==='function') ref.focus();
-        return {ok:true,length:typeof ref.string==='function'?ref.string().length:${JSON.stringify(text)}.length,mode:'ref'};
-      }
-      var adapter=window.__wbsAdapter;
-      if(adapter&&typeof adapter.requestInsertContentBlocks==='function'){
-        // The renderer callback is intentionally fire-and-forget; awaiting its
-        // return value can hang the CDP evaluation even though the edit landed.
-        try { adapter.requestInsertContentBlocks({contentBlocks:[],clearFirst:true}); } catch (_) {}
-        await new Promise(function(resolve){setTimeout(resolve,120)});
-        try { adapter.requestInsertContentBlocks({contentBlocks:[{type:'text',text:${JSON.stringify(text)}}],promptText:${JSON.stringify(text)},clearFirst:false}); } catch (_) {}
-        await new Promise(function(resolve){setTimeout(resolve,120)});
-        return {ok:true,length:${JSON.stringify(text)}.length,mode:'adapter'};
-      }
-      return {ok:false,error:'未找到 CodeBuddy 编辑器接口'};
-    }catch(e){return {ok:false,error:String(e)}}})()`;
-    const nr = await guardedSend('Runtime.evaluate', { expression: nativeInsertExpr, returnByValue: true, awaitPromise: true });
-    const nv = nr.result && nr.result.value;
-    if (!nv || !nv.ok) throw new Error((nv && nv.error) || 'CodeBuddy 输入框同步失败');
-    nativeTextInserted = true;
-  }
-  if (!nativeTextInserted && fv.hasContent) {
-    // 直接执行 renderer 编辑命令，不经过 macOS 原生菜单快捷键。
-    // 旧 Cmd+A 把 Windows 的 65 当作 macOS 原生键码，会误弹“关于 WorkBuddy”并阻塞 CDP。
-    await guardedSend('Input.dispatchKeyEvent', { type: 'rawKeyDown', commands: ['selectAll'] });
-    await guardedSend('Input.dispatchKeyEvent', { type: 'keyUp' });
-    // 等一帧让 Slate 处理全选（旧实现固定 120ms），退格后轮询确认清空（旧实现固定 300ms）：
-    // 填入延迟主要来自这两段固定等待，改为按实际清空结果自适应，通常 30ms 内完成。
-    await new Promise((r) => setTimeout(r, 16));
-    await guardedSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
-    await guardedSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
-    for (let i = 0; i < 10; i++) {
-      await new Promise((r) => setTimeout(r, 15));
-      const er = await guardedSend('Runtime.evaluate', { expression: clearExpr, returnByValue: true });
-      const evv = er.result && er.result.value;
-      if (!evv || evv.ok === false || !evv.hasContent) break;
-    }
-  }
-
-  // 真实键入文本：逐行 insertText，行间 Shift+Enter 换行（trusted 键盘事件，Slate 生成段落；
-  // 不能一次 insertText 整个文本——其中的 \n 不会在 Slate 中变成段落）
-  const lines = text.split('\n');
-  for (let li = 0; !nativeTextInserted && li < lines.length; li++) {
-    if (lines[li]) {
-      const CHUNK = 4000;
-      for (let i = 0; i < lines[li].length; i += CHUNK) {
-        await guardedSend('Input.insertText', { text: lines[li].slice(i, i + CHUNK) });
-        if (i + CHUNK < lines[li].length) await new Promise((r) => setTimeout(r, 40));
-      }
-    }
-    if (li < lines.length - 1) {
-      await guardedSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', modifiers: 8 }); // Shift+Enter
-      await guardedSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', modifiers: 8 });
-    }
-  }
-
-  // 图片还原：构造含 image File 的合成 paste 事件，触发 WorkBuddy 的 onPasteFiles 插入 contentblock。
-  // 关键：
-  //  - 必须先 focus（activeElement 需在粘贴容器内），否则 handlePaste 直接忽略
-  //  - 必须先有真实文本输入重建有效 selection（execCommand 清空后 selection 可能无效，合成 paste 会被忽略）
-  //  - 还原后轮询验证 contentblock 数量是否增加；未增加说明当前会话不支持图片附件（降级为仅文字）
-  const countExpr = `(function(){
-    var mic = document.querySelector('.voice-mic-wrap');
-    var ed = null;
-    if (mic) { var p = mic.parentElement;
-      for (var up = 0; up < 6 && p; up++) { var e = p.querySelector('[contenteditable="true"],textarea'); if (e) { ed = e; break; } p = p.parentElement; } }
-    if (!ed) {
-      var all = document.querySelectorAll('[contenteditable="true"],textarea'), best = null, bestBottom = -Infinity;
-      for (var i = 0; i < all.length; i++) { var r = all[i].getBoundingClientRect(); if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.bottom > bestBottom) { best = all[i]; bestBottom = r.bottom; } }
-      ed = best;
-    }
-    return ed ? ed.querySelectorAll('[data-contentblock]').length : 0;
-  })()`;
-  const countBlocks = async () => {
-    const r = await guardedSend('Runtime.evaluate', { expression: countExpr, returnByValue: true });
-    return (r.result && r.result.value) || 0;
-  };
-  let imagesRestored = 0;
-  let imagesFailed = 0;
-  let blocksRestored = 0;
-  let blocksFailed = 0;
-
-  // 通用「合成 paste 后轮询验证 contentblock 增加」
-  const pasteAndVerify = async (dtScript) => {
-    const before = await countBlocks();
-    const pasteExpr = `(function(){
-      try {
-        var mic = document.querySelector('.voice-mic-wrap');
-        var ed = null;
-        if (mic) { var p = mic.parentElement;
-          for (var up = 0; up < 6 && p; up++) { var e = p.querySelector('[contenteditable="true"],textarea'); if (e) { ed = e; break; } p = p.parentElement; } }
-        if (!ed) {
-          var all = document.querySelectorAll('[contenteditable="true"],textarea'), best = null, bestBottom = -Infinity;
-          for (var i = 0; i < all.length; i++) { var r = all[i].getBoundingClientRect(); if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.bottom > bestBottom) { best = all[i]; bestBottom = r.bottom; } }
-          ed = best;
-        }
-        if (!ed) return { ok: false, error: 'no editor' };
-        ed.focus();
-        var sel = window.getSelection();
-        if (sel && sel.selectAllChildren) { sel.selectAllChildren(ed); sel.collapseToEnd(); }
-        var dt = new DataTransfer();
-        ${dtScript}
-        var ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
-        ed.dispatchEvent(ev);
-        return { ok: true };
-      } catch (e) { return { ok: false, error: String(e) }; }
-    })()`;
-    const ir = await guardedSend('Runtime.evaluate', { expression: pasteExpr, returnByValue: true });
-    const iv = ir.result && ir.result.value;
-    if (!iv || !iv.ok) return false;
-    // 轮询验证（最多 ~3 秒）contentblock 数量是否增加
-    for (let t = 0; t < 10; t++) {
-      await new Promise((r) => setTimeout(r, 300));
-      const now = await countBlocks();
-      if (now > before) return true;
-    }
-    return false;
-  };
-
-  // 1) 图片：合成 paste 携带 image File（走 WorkBuddy 的 onPasteFiles）
-  for (const it of imageItems) {
-    let b64 = it.imageBase64 || (typeof it.data === 'string' ? it.data : '');
-    if (!b64) continue;
-    let mime = 'image/png';
-    if (b64.indexOf('data:') === 0) {
-      const m = b64.match(/^data:([^;,]+)[;,]/);
-      if (m && m[1]) mime = m[1];
-      b64 = b64.slice(b64.indexOf(',') + 1);
-    }
-    const name = (it.name || 'image.png').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
-    const dtScript =
-      'var bin = atob(' + JSON.stringify(b64) + ');' +
-      'var bytes = new Uint8Array(bin.length);' +
-      'for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);' +
-      'dt.items.add(new File([bytes], ' + JSON.stringify(name) + ', { type: ' + JSON.stringify(mime) + ' }));';
-    const ok = await pasteAndVerify(dtScript);
-    if (ok) imagesRestored++;
-    else imagesFailed++;
-  }
-
-  // 2) 非图片块（skill / 文件 / 上下文等 resource_link）：
-  //    WorkBuddy 的 Slate onPaste 走 React 合成事件，不响应脚本派发的合成 paste（实测静默失败），
-  //    因此无法还原为块——回填为文字行（显示文本），保证内容不丢失。
-  let blockText = '';
-  for (const it of blockItems) {
-    const disp = (it._meta && it._meta.displayText) || it.title || it.name || '';
-    if (disp) blockText += (blockText ? '\n' : '') + disp;
-  }
-  if (blockText) text = text ? text + '\n' + blockText : blockText;
-  blocksFailed = blockItems.length;
-
-  // 只填入、不发送：灵感的「发送」（仅填入输入框交由用户确认）与增强前置填入共用。
-  // 文本与块已全部还原到输入框，直接返回统计，跳过发送按钮探测与点击。
-  if (record.noSend) {
-    const filled = { sent: false, filled: true, textLen: text.length, itemCount: allItems.length, imagesRestored, imagesFailed, blocksRestored, blocksFailed };
-    log('[inspiration] 仅填入输入框 ' + JSON.stringify({ textLen: filled.textLen, itemCount: filled.itemCount }));
-    return filled;
-  }
-
-  const sendExpr = `(function(){
-    try {
-      // WorkBuddy 新版输入框有稳定的官方发送按钮 优先使用它 避免把增强 语音
-      // 等同样是圆形的 toolbar 控件误判为发送 
-      var sendLabel = '\\u53d1\\u9001';
-      function visible(button) {
-        var r = button.getBoundingClientRect(), s = getComputedStyle(button);
-        return r.width >= 16 && r.height >= 16 && r.bottom > 0 && s.display !== 'none' && s.visibility !== 'hidden';
-      }
-      // Native CodeBuddy has square, unlabelled IconButtons. Its submit
-      // callback prepares/flushed Slate content; resolve that exact control.
-      if (document.querySelector('#codebuddy-agents-container')) {
-        var compat = window.__wbsWorkBuddyCompat;
-        var nativeSend = compat && compat.findCodeBuddySendButton(document);
-        if (!nativeSend || !visible(nativeSend)) return { ok: false, retryable: true, error: '未找到 CodeBuddy 发送按钮' };
-        var nativeStyle = getComputedStyle(nativeSend);
-        if (nativeSend.disabled || nativeSend.getAttribute('aria-disabled') === 'true' ||
-            /(?:^|\\s)_disabled_/.test(nativeSend.className) || nativeStyle.pointerEvents === 'none') {
-          return { ok: false, retryable: true, error: '发送按钮禁用 输入内容未被识别 ' };
-        }
-        nativeSend.scrollIntoView({ block: 'center', inline: 'center' });
-        var nativeRect = nativeSend.getBoundingClientRect();
-        // Agents 页面的发送控件要求真实指针事件 click() 只更新内部状态 
-        // 其余 CodeBuddy 原生按钮继续走 onClick 
-        var selector = nativeSend.closest && nativeSend.closest('[data-cb-composer-main]')
-          ? 'codebuddy-agents-send-button'
-          : 'codebuddy-official-send-button';
-        return { ok: true, x: nativeRect.x + nativeRect.width / 2, y: nativeRect.y + nativeRect.height / 2, selector: selector };
-      }
-      var active = document.activeElement;
-      var inputBox = active && active.closest ? active.closest('.cr-input-box') : null;
-      if (!inputBox) {
-        var boxes = Array.from(document.querySelectorAll('.cr-input-box')).filter(visible);
-        if (boxes.length > 1) return { ok: false, retryable: true, error: '未找到发送按钮' };
-        inputBox = boxes[0] || null;
-      }
-      var officialButtons = Array.from((inputBox || document).querySelectorAll('button.cr-send-button,button[aria-label="' + sendLabel + '"],[role="button"][aria-label="' + sendLabel + '"],button[aria-label="Send"],[role="button"][aria-label="Send"]'));
-      var official = officialButtons.find(function(button) {
-        return visible(button) && !button.closest('.wbs-root') && !button.classList.contains('cr-send-button--stop');
-      });
-      if (official) {
-        var or = official.getBoundingClientRect(), os = getComputedStyle(official);
-        var od = official.disabled === true || official.hasAttribute('disabled') || official.getAttribute('aria-disabled') === 'true';
-        if (or.width >= 16 && or.height >= 16 && or.bottom > 0 && os.display !== 'none' && os.visibility !== 'hidden') {
-          // A disabled official button is still the correct target. Account/model
-          // startup may enable it later; never fall through to another control.
-          if (od || os.pointerEvents === 'none') return { ok: false, retryable: true, error: '发送按钮禁用 输入内容未被识别 ' };
-          official.scrollIntoView({ block: 'center', inline: 'center' });
-          or = official.getBoundingClientRect();
-          return { ok: true, x: or.x + or.width / 2, y: or.y + or.height / 2, selector: 'official-send-button' };
-        }
-      }
-      // The modern toolbar may still be mounting. Keep waiting within this
-      // composer instead of guessing a different toolbar's circular control.
-      if (inputBox || officialButtons.length) return { ok: false, retryable: true, error: '未找到发送按钮' };
-      var mic = document.querySelector('.voice-mic-wrap');
-      var row = mic ? mic.parentElement : null;
-      if (!row) {
-        var allEd = document.querySelectorAll('[contenteditable="true"],textarea'), ed = null, bestBottom = -Infinity;
-        for (var ei = 0; ei < allEd.length; ei++) { var er = allEd[ei].getBoundingClientRect(); if (er.width > 0 && er.height > 0 && er.bottom > 0 && er.bottom > bestBottom) { ed = allEd[ei]; bestBottom = er.bottom; } }
-        if (ed) {
-          var er2 = ed.getBoundingClientRect();
-          var buttons = document.querySelectorAll('button,[role="button"]'), candidates = [];
-          for (var bi = 0; bi < buttons.length; bi++) {
-            var b0 = buttons[bi];
-            if (b0.closest && b0.closest('.wbs-root,.wbs-stash-inline')) continue;
-            var br0 = b0.getBoundingClientRect(), cs0 = getComputedStyle(b0);
-            var click0 = b0.tagName === 'BUTTON' || b0.getAttribute('role') === 'button';
-            var circ0 = /%/.test(cs0.borderRadius || '') || parseFloat(cs0.borderRadius || '0') >= Math.min(br0.width, br0.height) / 2 - 3;
-            if (click0 && circ0 && br0.width >= 16 && br0.height >= 16 && br0.bottom > er2.bottom - 140 && br0.top < er2.bottom + 180) candidates.push(b0);
-          }
-          if (candidates.length) row = candidates[candidates.length - 1].parentElement;
-        }
-      }
-      if (!row || !row.children) return { ok: false, error: '未找到操作栏' };
-      var kids = row.children, matches = [];
-      for (var i = 0; i < kids.length; i++) {
-        var k = kids[i];
-        var cs = getComputedStyle(k);
-        var isClick = k.getAttribute && (k.getAttribute('role') === 'button' || k.tagName === 'BUTTON');
-        var r = k.getBoundingClientRect();
-        var w = r.width, h = r.height;
-        if (!isClick || w < 16 || h < 16) continue;
-        var circular = /%/.test(cs.borderRadius) || parseFloat(cs.borderRadius || '0') >= Math.min(w, h) / 2 - 3;
-        if (circular) matches.push(k);
-      }
-      if (!matches.length) return { ok: false, error: '未找到发送按钮' };
-      var btn = matches[matches.length - 1];
-      var dis = btn.disabled === true || (btn.hasAttribute && btn.hasAttribute('disabled'));
-      if (dis) return { ok: false, retryable: true, error: '发送按钮禁用 输入内容未被识别 ' };
-      btn.scrollIntoView({ block: 'center', inline: 'center' });
-      var b = btn.getBoundingClientRect();
-      return { ok: true, x: b.x + b.width / 2, y: b.y + b.height / 2 };
-    } catch (e) { return { ok: false, error: String(e) }; }
-  })()`;
-  // Only retry the readiness probe, never typing or submitting: after a switch
-  // React may need more than one frame to enable the official send button.
-  const sendDeadline = Date.now() + 5000;
-  let sv;
-  while (Date.now() < sendDeadline) {
-    if (record.isCancelled && record.isCancelled()) throw new Error('任务已停止');
-    const sr = await guardedSend('Runtime.evaluate', { expression: sendExpr, returnByValue: true });
-    sv = sr.result && sr.result.value;
-    if (!sv || sv.ok || !sv.retryable || Date.now() >= sendDeadline) break;
-    await new Promise((resolve) => setTimeout(resolve, Math.min(200, sendDeadline - Date.now())));
-  }
-  if (Date.now() >= sendDeadline) throw new Error('等待发送按钮可点击超时 5 秒 未发送');
-  if (!sv || !sv.ok) throw new Error((sv && sv.error) || '未找到发送按钮');
-  const submittedComposerExpr = composerContentStateExpr();
-  if (record.guard) await record.guard();
-  if (record.beforeSubmit) await record.beforeSubmit();
-  if (sv.selector === 'codebuddy-official-send-button') {
-    // CodeBuddy's official onClick prepares and flushes Slate itself and does
-    // not inspect isTrusted. Dispatch on that control once: CDP mouse ACKs can
-    // stall after the phrase popup closes, and toolbar positions can also move.
-    const submitted = await guardedSend('Runtime.evaluate', { expression: `(function(){/* codebuddy-submit-once */
-      var compat = window.__wbsWorkBuddyCompat;
-      var button = compat && compat.findCodeBuddySendButton(document);
-      if (!button) return { ok: false, error: '未找到 CodeBuddy 发送按钮' };
-      var rect = button.getBoundingClientRect(), style = getComputedStyle(button);
-      if (button.disabled || button.getAttribute('aria-disabled') === 'true' ||
-          /(?:^|\\s)_disabled_/.test(button.className) || style.pointerEvents === 'none' ||
-          style.display === 'none' || style.visibility === 'hidden' || !rect.width || !rect.height) {
-        return { ok: false, error: 'CodeBuddy 发送按钮不可用 未发送' };
-      }
-      button.click();
-      return { ok: true };
-    })()`, returnByValue: true });
-    const value = submitted.result && submitted.result.value;
-    if (!value || !value.ok) throw new Error((value && value.error) || 'CodeBuddy 未确认点击发送');
-  } else if (sv.selector === 'codebuddy-agents-send-button') {
-    // CodeDaddy Agents 页面的发送控件要求真实指针事件，保持原坐标点击；
-    // 点击后渲染器导航竞争说明消息可能已送达，不重试，交给后续确认循环。
-    try {
-      await cdpMouseClick('automation:sendPhrase', sv.x, sv.y, { textLen: text.length, button: sv });
-    } catch (error) {
-      if (!isRendererNavigationRace(error)) throw error;
-      log('[quick-phrase-diagnostics] send-click navigation race: ' + String(error && error.message || error));
-    }
-  } else {
-    // 非 CodeDaddy 分支（WorkBuddy 官方按钮与旧版通用按钮）：先聚焦输入框发送真实
-    // Enter，3 秒内清空即成功；只有明确未清空且非导航竞争时才回退一次原坐标点击，
-    // 避免点空或误点停止按钮。
-    await quickPhraseEnterOrClick({
-      guardedSend,
-      record,
-      focusExpr: quickPhraseEnterFocusExpr(),
-      contentExpr: submittedComposerExpr,
-      isRendererNavigationRace,
-      click: () => cdpMouseClick('automation:sendPhrase', sv.x, sv.y, { textLen: text.length, button: sv }),
-      log,
-    });
-  }
-  let submitState = null;
-  for (let attempt = 0; attempt < COMPOSER_SUBMIT_CONFIRM_ATTEMPTS; attempt++) {
-    if (record.guard) await record.guard();
-    await new Promise((resolve) => setTimeout(resolve, COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS));
-    try {
-      const response = await guardedSend('Runtime.evaluate', { expression: submittedComposerExpr, returnByValue: true });
-      submitState = response.result && response.result.value;
-      if (submitState && submitState.ok && !submitState.hasContent) break;
-    } catch (error) {
-      if (!isRendererNavigationRace(error)) throw error;
-    }
-  }
-  if (!submitState || !submitState.ok || submitState.hasContent) {
-    throw new Error('输入框仍有内容 未确认发送 不会自动重发');
-  }
-  const result = { sent: true, textLen: text.length, itemCount: allItems.length, imagesRestored, imagesFailed, blocksRestored, blocksFailed };
-  log('[quick-phrase-diagnostics] composer:finish ' + JSON.stringify({ ok: true, result: { sent: result.sent, textLen: result.textLen, itemCount: result.itemCount } }));
-  return result;
-}
-
-// 读取当前会话输入框纯文本（去掉 Slate 占位符/零宽字符），供增强读回结果。
-function readComposerTextExpr() {
-  return `(function(){
-    function vis(el){if(!el||el.closest('.wbs-root'))return false;var r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&r.bottom>0&&s.display!=='none'&&s.visibility!=='hidden'}
-    var mic=document.querySelector('.voice-mic-wrap'),ed=null;
-    if(mic){var p=mic.parentElement;for(var up=0;up<6&&p;up++){var e=p.querySelector('[contenteditable="true"],textarea');if(vis(e)){ed=e;break}p=p.parentElement}}
-    if(!ed){var all=Array.from(document.querySelectorAll('[contenteditable="true"],textarea')).filter(vis);
-      if(mic&&all.length){var mr=mic.getBoundingClientRect(),best=null,bd=Infinity;
-        for(var i=0;i<all.length;i++){var r=all[i].getBoundingClientRect();if(r.bottom<=mr.top+40&&mr.top-r.bottom>=0&&mr.top-r.bottom<bd){bd=mr.top-r.bottom;best=all[i]}}
-        if(best)ed=best;
-      }
-      if(!ed&&all.length)ed=all.find(function(e){return !!e.closest('.cr-input-box,.wb-home-composer')})||all[all.length-1];
-    }
-    if(!ed)return {ok:false,text:'',error:'未找到输入框'};
-    var clone=ed.cloneNode(true);
-    clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(n){n.remove()});
-    var text=ed.tagName==='TEXTAREA'?String(ed.value||''):String(clone.innerText||clone.textContent||'');
-    return {ok:true,text:text.replace(/[\\uFEFF\\u200B\\u00A0]/g,'').trim()};
-  })()`;
-}
-
-// 真实点击宿主的「增强提示词」按钮，返回点击是否发生。官方拒绝 isTrusted=false，
-// 因此走 cdpMouseClick（CDP Input 真实鼠标事件）。selector 与主题补丁保持一致。
-async function clickHostEnhanceButton() {
-  if (!cdp.connected) throw new Error('CDP 未连接 无法增强');
-  const locateExpr = `(function(){
-    function vis(el){if(!el||el.closest&&el.closest('.wbs-root'))return false;var r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}
-    // 5.13.1 起官方「增强提示词」是带 aria-label 的 button（旧版是 cr-enhance-button-tooltip 包裹层）；
-    // 精确选择器优先，旧选择器保留兼容。
-    var sels=[
-      'button[aria-label="增强提示词"]',
-      '[aria-label="增强提示词"]',
-      'button[title="增强提示词"]',
-      '[title="增强提示词"]',
-      '.teams-container .cr-input-toolbar__right > span.cr-enhance-button-tooltip',
-      '.cr-input-toolbar__right > span.cr-enhance-button-tooltip',
-      '[class*="cr-enhance-button"]'
-    ];
-    for(var i=0;i<sels.length;i++){
-      var nodes=[];
-      try { nodes=Array.from(document.querySelectorAll(sels[i])).filter(vis); } catch(_) { nodes=[]; }
-      for(var j=0;j<nodes.length;j++){
-        var el=nodes[j],r=el.getBoundingClientRect();
-        var label=(el.getAttribute('aria-label')||el.getAttribute('title')||el.innerText||'').trim();
-        return {ok:true,x:r.left+r.width/2,y:r.top+r.height/2,label:label.slice(0,40)};
-      }
-    }
-    // 兜底：可见按钮文案/aria-label 含「增强提示词」或「增强」。
-    var btns=Array.from(document.querySelectorAll('button,[role="button"]')).filter(vis);
-    for(var k=0;k<btns.length;k++){
-      var b=btns[k];
-      var txt=(b.getAttribute('aria-label')||b.getAttribute('title')||b.innerText||'').trim();
-      if(/增强提示词/.test(txt)||(txt.length<=12&&/增强|enhance/i.test(txt))){
-        var br=b.getBoundingClientRect();
-        return {ok:true,x:br.left+br.width/2,y:br.top+br.height/2,label:txt.slice(0,40)};
-      }
-    }
-    return {ok:false,error:'未找到官方增强按钮'};
-  })()`;
-  const r = await cdpSend('Runtime.evaluate', { expression: locateExpr, returnByValue: true });
-  const v = r && r.result && r.result.value;
-  if (!v || !v.ok) throw new Error((v && v.error) || '未找到官方增强按钮');
-  await cdpMouseClick('inspiration:enhance', v.x, v.y);
-  return { x: v.x, y: v.y, label: v.label || '' };
-}
-
-// 读取当前会话输入框纯文本；失败返回空串（仅供增强前记录草稿 / 轮询使用）。
-async function readComposerTextNow() {
-  try {
-    const rr = await cdpSend('Runtime.evaluate', { expression: readComposerTextExpr(), returnByValue: true });
-    const rv = rr && rr.result && rr.result.value;
-    return rv && rv.ok ? String(rv.text || '') : '';
-  } catch (_) { return ''; }
-}
-
-// 恢复增强前的输入框原草稿：非空回填文本，空草稿则清空（复用 sendStashToComposer 的 allowEmpty 分支）。
-async function restoreComposerDraft(text) {
-  const draft = String(text == null ? '' : text);
-  try {
-    const r = await sendStashToComposer({ content: { text: draft, items: [] }, noSend: true, allowEmpty: true });
-    return !!(r && r.filled);
-  } catch (e) {
-    log('[inspiration] 草稿恢复失败: ' + redactDiagnosticText(String(e && e.message || e), 200));
-    return false;
-  }
-}
-
-/**
- * 对一条灵感执行增强：把展示态文本填入输入框 → 真实点击官方增强按钮 →
- * 等待输入框文本变化 → 读回作为增强文（原文始终保留，撤回可回到原文反复增强）。
- * 增强前记住输入框原草稿，成功或失败后都恢复；增强结果只写回灵感条目，不占用输入框。
- * 失败时保留原文不写入增强文，由调用方提示用户。
- */
-async function enhanceInspiration(key) {
-  if (!cdp.connected) throw new Error('CDP 未连接 无法增强');
-  const rec = readInspirationRecord(key);
-  const shown = displayInspirationContent(rec) || {};
-  const text = String(shown.text || '').trim();
-  if (!text) throw new Error('灵感内容为空 无法增强');
-  // 0) 先记住输入框原草稿；增强链路无论成功失败，finally 阶段都恢复它。
-  const savedDraft = await readComposerTextNow();
-  let outcome = null;
-  let failure = null;
-  try {
-    // 1) 增强只操纵输入框与官方增强按钮，不发送消息：不再等 AI 空闲。
-    //    （宿主发送按钮在部分状态下长期显示「停止」，等空闲会把增强卡死 60 秒；若宿主确实
-    //    禁用增强按钮，clickHostEnhanceButton 会直接快速失败并把错误提示给用户。）
-    // 2) 用既有的信任输入链路把文本填入输入框（不发送）。
-    const filled = await sendStashToComposer({ content: { text, items: [] }, noSend: true });
-    if (!filled || !filled.filled) throw new Error('填入输入框失败');
-    // 3) 真实点击官方增强按钮。
-    await clickHostEnhanceButton();
-    // 4) 等待输入框文本变化（增强会就地替换文本）。最多 45 秒，期间每 400ms 读一次。
-    const deadline = Date.now() + 45000;
-    let enhancedText = '';
-    let last = text;
-    while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      let cur = '';
-      try {
-        const rr = await cdpSend('Runtime.evaluate', { expression: readComposerTextExpr(), returnByValue: true });
-        const rv = rr && rr.result && rr.result.value;
-        if (rv && rv.ok) cur = String(rv.text || '').trim();
-      } catch (_) { /* 增强中 DOM 可能短暂重建，忽略 */ }
-      if (cur && cur !== text && cur !== last) {
-        // 连续两次读到同样的新文本才认为稳定，避免抓到流式中间态。
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        const confirm = await readComposerTextNow();
-        if (confirm === cur) { enhancedText = cur; break; }
-      }
-      last = cur || last;
-    }
-    if (!enhancedText) throw new Error('未读到增强结果 请确认官方增强是否生效后重试');
-    // 5) 写入增强文（原文保留），展示态切到增强文。
-    const content = normalizeInspirationContent({ text: enhancedText });
-    rec.enhanced = content;
-    rec.display = 'enhanced';
-    rec.updatedAt = new Date().toISOString();
-    rec.summary = inspirationSummary(content);
-    persistInspirationRecord(rec);
-    outcome = { key, enhanced: content, textLen: content.textLen, draftRestored: false };
-  } catch (e) {
-    failure = e;
-  }
-  // 6) 无论成功失败都恢复原草稿（空草稿 → 清空输入框）；增强结果只写回灵感条目。
-  const restored = await restoreComposerDraft(savedDraft);
-  if (outcome) {
-    outcome.draftRestored = restored;
-    return outcome;
-  }
-  throw failure || new Error('增强失败');
-}
-
-/**
- * 查询剩余积分余额。
- * WorkBuddy v2 接口返回所有有效资源 Account，避免按 PackageCode 白名单漏掉赠送或付费额度。
- */
 async function fetchResource(accessToken, body, source) {
   // 积分查询与签到同源：以 token 签发域为准（workbuddy.cn / 旧链 codebuddy.cn），
   // 避免拿一种域名签发的 token 去打另一种域名被网关统一判 401。
@@ -24249,6 +19123,9 @@ function handleApi(req, res) {
   if (!isApiRequestAuthorized(req, p)) {
     return json(res, 401, { ok: false, error: '本地 API 未授权' });
   }
+  // 供 json() 在成功响应时登记匿名功能使用次数（仅白名单路由，见 USAGE_ROUTE_FEATURES）。
+  res.__wbsTrackMethod = req.method;
+  res.__wbsTrackRoute = p;
 
   // 公开路径免 token，但必须有频次上限；带 token 的面板/客户端请求不进限流。
   if (PUBLIC_API_PATHS.has(p) && !hasApiToken(req)) {
@@ -24265,13 +19142,6 @@ function handleApi(req, res) {
       rejectOversizedBody(req, res);
       return;
     }
-  }
-
-  if (req.method === 'POST' && p === '/api/inject') {
-    return injectWidgetManual().then(
-      (info) => json(res, 200, { ok: true, mounted: !!(info && info.mounted) }),
-      (e) => json(res, 500, { ok: false, error: e.message })
-    );
   }
 
   // 自定义头像 → 程序图标（ico/icns + 快捷方式/桌面条目）
@@ -24449,26 +19319,9 @@ function handleApi(req, res) {
   }
 
   if (req.method === 'POST' && p === '/api/automations/agent-generate') {
-    return readBody(req).then(async (body) => {
-      try {
-        const request = createAgentRequest(DATA_DIR, {
-          exampleId: body && body.exampleId,
-          prompt: body && body.prompt,
-          language: body && body.language,
-          profileId: PROFILE.id,
-        });
-        await openNewAutomationAgentTask(request.prompt);
-        log(`[automation-agent] 已发送自动化创建请求 example=${request.exampleId} request=${request.requestId}`);
-        return json(res, 202, {
-          ok: true,
-          requestId: request.requestId,
-          exampleId: request.exampleId,
-          title: request.title,
-          resultFile: request.resultFile,
-        });
-      } catch (error) {
-        return json(res, 409, { ok: false, error: error.message });
-      }
+    return readBody(req).then(async () => {
+      // 独立应用没有宿主聊天页 无法把创建请求发给 Agent 会话 请改用 Agent 桥接文件
+      return json(res, 409, { ok: false, error: '独立应用模式不支持通过宿主会话创建任务 请使用 Agent 桥接文件' });
     });
   }
 
@@ -24748,6 +19601,7 @@ function handleApi(req, res) {
       try {
         const id = String(body && body.id || '').trim();
         const task = (typeof readCurrentAutomations === 'function' ? readCurrentAutomations() : readAutomations(DATA_DIR)).find((item) => item.id === id);
+        if (STANDALONE_WINDOW && task && !taskRunsWithoutHostPage(task)) return json(res, 409, { ok: false, error: '独立应用模式暂不支持自动执行任务' });
         if (!task) {
           // 面板在账号上下文未知时会展示带账号范围的任务；此时不能以「任务不存在」
           // 糊过去，也不能拿未知账号执行，必须让用户先恢复账号。
@@ -24766,6 +19620,7 @@ function handleApi(req, res) {
   }
 
   if (req.method === 'POST' && p === '/api/automations/safety-review') {
+    if (STANDALONE_WINDOW) return json(res, 409, { ok: false, error: '独立应用模式暂不支持自动执行任务' });
     return readBody(req).then((body) => {
       try {
         const id = String(body && body.id || '').trim();
@@ -24821,6 +19676,7 @@ function handleApi(req, res) {
           selected.forEach((task) => { task.enabled = action === 'enable'; task.updatedAt = Date.now(); });
           writeAutomations(DATA_DIR, tasks);
         } else if (action === 'run') {
+          if (STANDALONE_WINDOW && selected.some((task) => !taskRunsWithoutHostPage(task))) return json(res, 409, { ok: false, error: '所选任务包含需要宿主页面的操作 独立应用模式暂不支持自动执行任务' });
           if (selected.some((task) => !canManuallyRunTask(task))) return json(res, 409, { ok: false, error: '此任务由事件或定时自动触发 无需手动运行' });
           const blocked = selected.filter((task) => accountContextGuardError(task));
           if (blocked.length) return json(res, 409, { ok: false, error: accountContextGuardError(blocked[0]), accountContextUnknown: true });
@@ -24897,27 +19753,6 @@ function handleApi(req, res) {
     });
   }
 
-  // 持续会话模块：POST /api/auto-continue-enter（CDP 真实输入+Enter 发送「如果未完成，继续执行；已完成则回复"已完成"」，旧路由别名）
-  if (req.method === 'POST' && p === '/api/auto-continue-enter') {
-    return acDispatchEnter()
-      .then(() => json(res, 200, { ok: true }))
-      .catch((e) => json(res, 500, { ok: false, error: e.message }));
-  }
-
-  // 持续会话模块：POST /api/auto-continue-send（主路径：CDP 真实输入+Enter）
-  if (req.method === 'POST' && p === '/api/auto-continue-send') {
-    return acDispatchEnter()
-      .then(() => json(res, 200, { ok: true }))
-      .catch((e) => json(res, 500, { ok: false, error: e.message }));
-  }
-
-  // 探索菜单：POST /api/auto-continue-send-current（直接发送当前输入框内容：聚焦+Enter，不写入文字）
-  if (req.method === 'POST' && p === '/api/auto-continue-send-current') {
-    return acSendCurrentInput()
-      .then(() => json(res, 200, { ok: true }))
-      .catch((e) => json(res, 500, { ok: false, error: e.message }));
-  }
-
   // 会话模块：GET /api/session-module（两个开关状态 + 快捷短语列表）
   if (req.method === 'GET' && p === '/api/session-module') {
     return json(res, 200, { ok: true, ...readSessionState(), platformSupported: true });
@@ -24928,11 +19763,6 @@ function handleApi(req, res) {
       try {
         if (typeof body.enabled !== 'boolean') return json(res, 400, { ok: false, error: '无效的开关状态' });
         const state = setSessionSwitch(body.name, body.enabled);
-        if (body.name === 'themeTakeoverEnabled') {
-          themeApplyGeneration++;
-          if (state.themeTakeoverEnabled) await applyThemeByCdp(readSavedThemeId());
-          else await releaseThemeByCdp();
-        }
         return json(res, 200, { ok: true, ...state });
       } catch (e) {
         return json(res, 500, { ok: false, error: e.message });
@@ -24979,12 +19809,6 @@ function handleApi(req, res) {
       }
     });
   }
-  // 会话模块：POST /api/quick-phrase-insert { text }（在当前输入光标处插入，不发送）
-  if (req.method === 'POST' && p === '/api/quick-phrase-insert') {
-    return readBody(req).then((body) => insertQuickPhraseIntoComposer(body && body.text))
-      .then((result) => json(res, 200, { ok: true, ...result }))
-      .catch((e) => json(res, 400, { ok: false, error: e.message }));
-  }
   // 快捷短语加密导出：POST /api/quick-phrases/export { ids, password }
   if (req.method === 'POST' && p === '/api/quick-phrases/export') {
     return readBody(req).then((body) => {
@@ -25009,33 +19833,6 @@ function handleApi(req, res) {
       }
     });
   }
-  // 会话模块：POST /api/quick-phrase-send { text }（CDP 替换输入框内容并发送）
-  if (req.method === 'POST' && p === '/api/quick-phrase-send') {
-    log('[quick-phrase-diagnostics] api:received ' + JSON.stringify({ method: req.method, path: p }));
-    return readBody(req).then((body) => {
-      log('[quick-phrase-diagnostics] send:start ' + JSON.stringify({ textLen: String(body && body.text || '').length }));
-      return acSendPhrase(body.text)
-        .then((result) => { log('[quick-phrase-diagnostics] send:finish ' + JSON.stringify({ ok: true, result: result && { sent: result.sent, textLen: result.textLen } })); return json(res, 200, { ok: true }); })
-        .catch((e) => { log('[quick-phrase-diagnostics] send:finish ' + JSON.stringify({ ok: false, error: e.message })); return json(res, 500, { ok: false, error: e.message }); });
-    });
-  }
-
-  if (req.method === 'POST' && p === '/api/click') {
-    return readBody(req).then((body) =>
-      clickByText(body.text || '', { tag: body.tag, exact: !!body.exact })
-        .then((info) => json(res, 200, { ok: true, clicked: info }))
-        .catch((e) => json(res, 404, { ok: false, error: e.message }))
-    );
-  }
-
-  if (req.method === 'POST' && p === '/api/find') {
-    return readBody(req).then((body) =>
-      findByText(body.text || '', { tag: body.tag, exact: !!body.exact })
-        .then((info) => json(res, 200, { ok: true, found: info }))
-        .catch((e) => json(res, 500, { ok: false, error: e.message }))
-    );
-  }
-
   if (req.method === 'POST' && p === '/api/delete') {
     return readBody(req).then(async (body) => {
       const uid = (body.uid || '').trim();
@@ -25217,10 +20014,44 @@ function handleApi(req, res) {
 
   // /api/batch-claim 已移除：领取改为打开面板时自动调接口（见 /api/accounts）
 
-  // 「无感登录」第一步：申请 state + 授权链接（不退出、不打断当前 WorkBuddy）
+  // 「无感登录」第一步：WorkBuddy 宿主由客户端自己的登录流程发起授权（有页面通道时后台
+  // 唤起、不打断当前 WorkBuddy；客户端 5.14 起没有该通道 则重启到登录页由用户在客户端登录）；
+  // CodeDaddy 申请 state + 授权链接。
   if (req.method === 'POST' && p === '/api/oauth/start') {
     return (async () => {
+      const loginId = 'wd_' + crypto.randomUUID().replace(/-/g, '');
+      const cleanupTimer = setTimeout(
+        () => oauthStates.delete(loginId),
+        (OAUTH_TIMEOUT_SECONDS + OAUTH_RESULT_RETENTION_SECONDS) * 1000
+      );
+      if (cleanupTimer.unref) cleanupTimer.unref();
       try {
+        // 能力差异 hostDrivenLogin：WorkBuddy 宿主页面有原生登录直通通道 由宿主自己的登录
+        // 流程发起授权；没有该通道的宿主由 WorkDaddy 采集入库。
+        if (PROFILE.capabilities && PROFILE.capabilities.hostDrivenLogin) {
+          const started = await startHostDrivenLogin();
+          oauthStates.set(loginId, {
+            mode: 'host',
+            startedAt: Date.now(),
+            expiresAt: Date.now() + HOST_LOGIN_TIMEOUT_SECONDS * 1000,
+            done: false,
+            result: null,
+            error: null,
+            fromUid: started.fromUid,
+            liveFile: started.liveFile,
+            beforeKey: started.beforeKey,
+            loginPage: started.loginPage === true,
+            restored: false,
+            settleSince: 0,
+            liveSignature: '',
+            liveKey: '',
+          });
+          log(`[oauth] 发起无感登录 loginId=${loginId} 授权由客户端登录流程完成`);
+          return json(res, 200, {
+            ok: true, loginId, hostDriven: true, loginPage: started.loginPage === true,
+            verificationUri: '', expiresIn: HOST_LOGIN_TIMEOUT_SECONDS,
+          });
+        }
         const oauthPlatform = PROFILE.oauthPlatform || (PROFILE.id === 'workbuddy-ai' ? 'workbuddy-ai' : 'workbuddy');
         const resp = await httpJson(
           `${WB_API_ENDPOINT}${WB_API_PREFIX}/auth/state?platform=${oauthPlatform}`,
@@ -25231,7 +20062,6 @@ function handleApi(req, res) {
         if (!d.state) throw new Error('auth/state 响应缺少 state');
         const authUrl =
           d.authUrl || d.auth_url || d.url || `${WB_API_ENDPOINT}/login/started?platform=${oauthPlatform}&state=${encodeURIComponent(d.state)}`;
-        const loginId = 'wd_' + crypto.randomUUID().replace(/-/g, '');
         oauthStates.set(loginId, {
           state: d.state,
           expiresAt: Date.now() + OAUTH_TIMEOUT_SECONDS * 1000,
@@ -25239,18 +20069,29 @@ function handleApi(req, res) {
           result: null,
           error: null,
         });
-        const cleanupTimer = setTimeout(
-          () => oauthStates.delete(loginId),
-          (OAUTH_TIMEOUT_SECONDS + OAUTH_RESULT_RETENTION_SECONDS) * 1000
-        );
-        if (cleanupTimer.unref) cleanupTimer.unref();
         log(`[oauth] 发起无感登录 loginId=${loginId}`);
         return json(res, 200, { ok: true, loginId, verificationUri: authUrl, expiresIn: OAUTH_TIMEOUT_SECONDS });
       } catch (e) {
+        clearTimeout(cleanupTimer);
         log(`[oauth] 发起失败: ${e.message}`);
         return json(res, 502, { ok: false, error: e.message });
       }
     })();
+  }
+
+  // 「无感登录」取消：面板关闭登录弹窗时停止客户端里等待中的授权，避免稍后扫码
+  // 又把客户端切到别的账号。
+  if (req.method === 'POST' && p === '/api/oauth/cancel') {
+    const reply = () => json(res, 200, { ok: true });
+    return readBody(req).then((body) => {
+      const info = oauthStates.get(String((body && body.loginId) || ''));
+      if (!info || info.done || info.mode !== 'host') return reply();
+      info.done = true;
+      info.error = '登录已取消';
+      // 登录页方式下客户端已被重启到登录页 取消时切回原账号
+      if (!info.loginPage || info.restored) return reply();
+      return endHostLoginPageLogin(String((body && body.loginId) || ''), info, '登录已取消').then(reply, reply);
+    }, reply);
   }
 
   // 「无感登录」第二步：轮询授权结果，完成即自动入库
@@ -25303,17 +20144,9 @@ function handleApi(req, res) {
       privilege: DAEMON_PRIVILEGE,
       profile: { id: PROFILE.id, name: PROFILE.name, kind: PROFILE.kind, mode: PROFILE.mode,
         capabilities: PROFILE.capabilities },
-      // 公开分支只给「是否连上」这一个布尔；pid / 调试端口 / 调试错误都在鉴权分支补齐。
-      cdp: {
-        connected: cdp.connected,
-      },
       client: {
-        // 客户端进程是否在跑 / 调试端口是否可达 / 是否命中"更新后丢失调试端口"状态
-        // running 由后台定时刷新（refreshClientRunning），请求线程直读缓存，不再同步探测
+        // 客户端进程是否在跑；由后台定时刷新（refreshClientRunning），请求线程直读缓存，不再同步探测
         running: clientRunningState.value,
-        cdpReachable: cdp.connected || cdp.endpointReachable,
-        needsDebugRelaunch: clientDebugState.needsDebugRelaunch,
-        debugStateUpdatedAt: clientDebugState.updatedAt || null,
       },
       batch: {
         running: batchState.running,
@@ -25325,9 +20158,6 @@ function handleApi(req, res) {
     };
     if (authenticated) {
       status.pid = process.pid;
-      status.cdp.port = cdp.port;
-      status.cdp.error = cdp.error;
-      status.cdp.targetUrl = cdp.targetUrl;
       status.current = currentAccount();
       status.dataDir = DATA_DIR;
       if (IS_WIN) status.appDir = WORKDADDY_DIR_WIN;
@@ -25340,47 +20170,35 @@ function handleApi(req, res) {
       status.automations = automationSchedulingState();
       // 切号后 renderer 账号尚未确认时的待迁移归属：{ uid, startedAt } 或 null。
       status.pendingOwnershipMigration = ownershipMigration.status();
-      // 切号后渲染进程账号复核未通过（界面可能仍是旧账号）：true 时面板提示重新刷新。
-      if (switchUnverified) status.switchUnverified = true;
     }
     return json(res, 200, status);
-  }
-
-  // 一键恢复：客户端在运行但调试端口丢失时（通常是官方自动更新后重启），
-  // 用带 --remote-debugging-port 的方式重启客户端以恢复注入。
-  // 与其它本地 API 一致，需要当前 profile 的 X-WorkDaddy-Token；
-  // 不做静默自动重启，由用户在状态页确认后触发。
-  if (req.method === 'POST' && p === '/api/client/relaunch') {
-    // The flag is deliberately sticky until CDP recovers, so re-check the
-    // process immediately before acting. A stale flag or an unknown probe
-    // must never turn this diagnostic action into an unsolicited launch.
-    const clientRunning = safeClientRunning();
-    if (clientRunning === null) {
-      // 枚举不完整时不能把未知状态显示成“未运行”，破坏性操作直接失败关闭。
-      return json(res, 409, { ok: false, error: INCOMPLETE_PROCESS_ENUMERATION_MESSAGE });
-    }
-    if (clientRunning !== true) {
-      return json(res, 409, { ok: false, error: '客户端未在运行 无需重启' });
-    }
-    return (async () => {
-      // Electron is single-instance: spawning the executable while the
-      // update-restarted process is still alive can silently hand the new
-      // arguments to the old instance. Reuse the existing verified shutdown
-      // path before starting the debug-enabled process.
-      await quitWorkBuddy();
-      await relaunchWorkBuddy();
-      resetClientDebugState();
-      log('[cdp] 用户通过一键恢复重启了客户端 等待调试端口恢复');
-      return json(res, 202, { ok: true, pending: true });
-    })().catch((e) => json(res, 500, { ok: false, error: String((e && e.message) || e) }));
   }
 
   // The existing local API authorization gate requires the current profile token.
   // Renderer sends no input, account, session or device payload to this route.
   if (req.method === 'POST' && p === '/api/usage') {
     req.resume();
-    usageReporter.report().catch(() => {});
+    usageAnalytics.flush().catch(() => {});
     return json(res, 200, { ok: true });
+  }
+
+  // 面板侧匿名统计入口：页签点击与面板打开活跃；只接受白名单名字，不接收任何账号或会话内容。
+  if (req.method === 'POST' && p === '/api/usage/track') {
+    return readBody(req).then((body) => {
+      const kind = body && (body.kind === 'tab' || body.kind === 'feature') ? body.kind : '';
+      const recorded = usageAnalytics.track(kind, String((body && body.name) || ''), 1);
+      return json(res, 200, { ok: true, recorded });
+    }).catch(() => json(res, 400, { ok: false, error: '统计事件无效' }));
+  }
+
+  if (req.method === 'POST' && p === '/api/usage/active') {
+    return readBody(req).then((body) => {
+      const recorded = usageAnalytics.active({
+        locale: body && body.locale === 'en' ? 'en' : 'zh',
+        theme: body && body.theme,
+      });
+      return json(res, 200, { ok: true, recorded });
+    }).catch(() => json(res, 400, { ok: false, error: '统计事件无效' }));
   }
 
   if (req.method === 'GET' && p === '/api/telemetry-settings') {
@@ -25388,6 +20206,26 @@ function handleApi(req, res) {
       ok: true,
       enabled: telemetryEnabled(),
       managed: telemetryEnvironmentOverride() === null,
+      available: !!usageAnalytics.endpoint(),
+      appVersion: DAEMON_VERSION,
+      noticeVersion: readTelemetryNoticeVersion(),
+    });
+  }
+
+  // 首启统计告知的确认：只接受当前版本号，旧页面残留的请求不会把新版本标成已读。
+  if (req.method === 'POST' && p === '/api/telemetry-notice') {
+    return readBody(req).then((body) => {
+      const version = String((body && body.version) || '').trim();
+      if (!version || version.length > 64) {
+        return json(res, 400, { ok: false, error: '统计告知版本号无效' });
+      }
+      if (version !== DAEMON_VERSION) {
+        return json(res, 409, { ok: false, error: '版本已变化 请刷新面板' });
+      }
+      if (!writeTelemetryNoticeVersion(version)) {
+        return json(res, 500, { ok: false, error: '保存统计告知状态失败' });
+      }
+      return json(res, 200, { ok: true, version });
     });
   }
 
@@ -25402,7 +20240,9 @@ function handleApi(req, res) {
       try {
         const enabled = setTelemetryEnabled(body.enabled);
         diagnosticsState = { value: enabled, checkedAt: Date.now() };
-        return json(res, 200, { ok: true, enabled, managed: true });
+        // 关闭时立即停止上传并清空待发队列；开启后尽快把已有计数发出去。
+        usageAnalytics.onSettingChanged(enabled);
+        return json(res, 200, { ok: true, enabled, managed: true, available: !!usageAnalytics.endpoint() });
       } catch (e) {
         return json(res, 500, { ok: false, error: '保存遥测设置失败: ' + e.message });
       }
@@ -26383,7 +21223,11 @@ function handleApi(req, res) {
             const themeFile = path.join(DATA_DIR, 'current-theme.json');
             if (fs.existsSync(themeFile)) {
               const saved = JSON.parse(fs.readFileSync(themeFile, 'utf8')).id;
-              if (typeof saved === 'string' && (saved === 'default' || saved === 'system' || (typeof getTheme === 'function' && getTheme(saved)))) themeId = saved;
+              if (typeof saved === 'string' && saved) {
+                const known = typeof isKnownThemeId === 'function' ? isKnownThemeId(saved)
+                  : (typeof getTheme === 'function' ? !!getTheme(saved) : false);
+                if (known) themeId = typeof normalizeThemeId === 'function' ? normalizeThemeId(saved) : saved;
+              }
             }
           } catch (_) {}
           const settings = {
@@ -26615,9 +21459,13 @@ function handleApi(req, res) {
           const sharedPoolValid = typeof incoming.sharedPoolEnabled === 'boolean'
             && PROFILE.capabilities && PROFILE.capabilities.sharedPool
             && typeof readSharedSessionPool === 'function' && typeof writeSharedSessionPool === 'function';
-          const incomingTheme = typeof incoming.themeId === 'string' ? incoming.themeId.trim() : '';
-          const themeValid = !!incomingTheme && /^[A-Za-z0-9_-]{1,64}$/.test(incomingTheme)
-            && (incomingTheme === 'default' || incomingTheme === 'system' || (typeof getTheme === 'function' && !!getTheme(incomingTheme)));
+          const incomingThemeRaw = typeof incoming.themeId === 'string' ? incoming.themeId.trim() : '';
+          const incomingTheme = incomingThemeRaw
+            ? (typeof normalizeThemeId === 'function' ? normalizeThemeId(incomingThemeRaw) : incomingThemeRaw)
+            : '';
+          const incomingThemeKnown = !!incomingTheme && (typeof isKnownThemeId === 'function' ? isKnownThemeId(incomingTheme)
+            : (typeof getTheme === 'function' ? !!getTheme(incomingTheme) : false));
+          const themeValid = !!incomingTheme && /^[A-Za-z0-9_-]{1,64}$/.test(incomingTheme) && incomingThemeKnown;
           // 预览：只解密并计算差异，不写备注、设置或任务；确认后前端再发正式导入。
           if (body && typeof body === 'object' && body.preview === true) {
             const preview = applyAccountNotes(DATA_DIR, notes, { dryRun: true });
@@ -26919,13 +21767,6 @@ function handleApi(req, res) {
     });
   }
 
-  // 清空输入框（点暂存按钮入队成功后调用）：CDP 真实键盘事件，安全清空 Slate 编辑器
-  if (req.method === 'POST' && p === '/api/clear-composer') {
-    return clearComposerByCdp()
-      .then((info) => json(res, 200, { ok: true, ...info }))
-      .catch((e) => json(res, 500, { ok: false, error: e.message }));
-  }
-
   // 主题列表（内置 + 用户自定义）
   if (req.method === 'GET' && p === '/api/themes') {
     try {
@@ -26938,7 +21779,7 @@ function handleApi(req, res) {
   // Rotation routes share the authenticated local API; external paths never
   // appear in an image URL. Only an issued current/pending ticket can be read.
   if (p.startsWith('/api/wallpaper-rotation')) {
-    if (!PROFILE.capabilities.theme || PROFILE.capabilities.themeTakeover === false) return json(res, 400, { ok: false, error: '当前客户端不支持壁纸轮换' });
+    if (!PROFILE.capabilities.theme) return json(res, 400, { ok: false, error: '当前客户端不支持壁纸轮换' });
     if (req.method === 'GET' && p === '/api/wallpaper-rotation') return json(res, 200, { ok: true, ...wallpaperRotation.status() });
     if (req.method === 'POST' && p === '/api/wallpaper-rotation') {
       return readBody(req).then(body => wallpaperRotation.configure(body))
@@ -26966,70 +21807,6 @@ function handleApi(req, res) {
     }
   }
 
-  // 视频壁纸（毛玻璃主题的背景层，方案见 scripts/wallpaper-video.js）
-  // GET    /api/theme-video?id=<主题 id>[&v=<mtime>]  字节流；渲染进程 fetch 成 blob 交给 <video>
-  // POST   /api/theme-video/upload?id=<主题 id>      裸流上传，落盘 themes/<id>/background.<mp4|webm>
-  // DELETE /api/theme-video?id=<主题 id>             移除视频，自动回落到图片背景
-  if (p === '/api/theme-video' || p === '/api/theme-video/upload') {
-    if (!PROFILE.capabilities.theme || PROFILE.capabilities.themeTakeover === false) {
-      return json(res, 400, { ok: false, error: '当前客户端不支持视频壁纸' });
-    }
-  }
-  if (req.method === 'GET' && p === '/api/theme-video') {
-    try {
-      const themeId = String(url.searchParams.get('id') || readSavedThemeId() || '');
-      const theme = getTheme(themeId);
-      const file = theme && theme.video ? resolveVideoFile(THEMES_DIR, theme.id || themeId, theme.video) : null;
-      if (!file) return json(res, 404, { ok: false, error: '当前主题没有视频壁纸' });
-      const stat = fs.statSync(file);
-      const ext = path.extname(file).toLowerCase();
-      const mime = ext === '.webm' ? 'video/webm' : 'video/mp4';
-      const headers = {
-        'Content-Type': mime, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
-        'Accept-Ranges': 'bytes',
-      };
-      if (res.__wbsCorsOrigin) { headers['Access-Control-Allow-Origin'] = res.__wbsCorsOrigin; headers.Vary = 'Origin'; }
-      // Range：渲染进程目前整段 fetch，但保留分段能力，便于之后直接给 <video src> 用。
-      const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
-      let start = 0;
-      let end = stat.size - 1;
-      let status = 200;
-      if (range && stat.size > 0) {
-        const rawStart = range[1] === '' ? null : parseInt(range[1], 10);
-        const rawEnd = range[2] === '' ? null : parseInt(range[2], 10);
-        if (rawStart === null && rawEnd !== null) { start = Math.max(0, stat.size - rawEnd); }
-        else if (rawStart !== null) { start = rawStart; if (rawEnd !== null) end = Math.min(rawEnd, stat.size - 1); }
-        if (start > end || start >= stat.size) {
-          res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
-          return res.end();
-        }
-        status = 206;
-        headers['Content-Range'] = `bytes ${start}-${end}/${stat.size}`;
-      }
-      headers['Content-Length'] = end - start + 1;
-      if (res.destroyed) return;
-      res.writeHead(status, headers);
-      const stream = fs.createReadStream(file, { start, end });
-      res.on('close', () => stream.destroy());
-      stream.on('error', () => res.destroy());
-      stream.pipe(res);
-      return;
-    } catch (e) {
-      if (!res.headersSent) return json(res, 500, { ok: false, error: e.message });
-      return;
-    }
-  }
-  if (req.method === 'POST' && p === '/api/theme-video/upload') {
-    return handleThemeVideoUpload(req, res, url).catch((e) => {
-      if (!res.headersSent) json(res, 500, { ok: false, error: e.message });
-    });
-  }
-  if (req.method === 'DELETE' && p === '/api/theme-video') {
-    return handleThemeVideoDelete(res, url).catch((e) => {
-      if (!res.headersSent) json(res, 500, { ok: false, error: e.message });
-    });
-  }
-
   // 官方背景图库列表（themes/wallpapers/*.webp），供面板「主题」页预览切换。
   // 附带 currentWallpaper：当前主题 background.webp 内容哈希匹配到的图库文件名（供面板高亮当前壁纸）
   // 附带 customWallpapers：用户上传的自定义壁纸（custom-*.webp），供面板分开展示
@@ -27042,23 +21819,15 @@ function handleApi(req, res) {
       const custom = files.filter((f) => /^custom-/i.test(f));
       // 当前背景 = 当前主题目录的 background.webp（哈希对比图库）
       let currentWallpaper = null;
-      // 视频壁纸在生效时占据整个背景层，图片选中态不再具有意义
-      let currentVideo = null;
       try {
         const cur = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'current-theme.json'), 'utf8')).id || '';
-        const curTheme = getTheme(cur);
-        const videoFile = curTheme && curTheme.video ? resolveVideoFile(THEMES_DIR, curTheme.id || cur, curTheme.video) : null;
-        if (videoFile) {
-          currentVideo = { name: path.basename(videoFile), title: path.basename(videoFile), size: fs.statSync(videoFile).size };
-        } else {
-          const bg = path.join(THEMES_DIR, String(cur).replace(/[^A-Za-z0-9_-]/g, '_'), 'background.webp');
-          if (fs.existsSync(bg)) {
-            const crypto = require('crypto');
-            const want = crypto.createHash('md5').update(fs.readFileSync(bg)).digest('hex');
-            for (const f of files) {
-              const p2 = path.join(WALLPAPERS_DIR, f);
-              if (crypto.createHash('md5').update(fs.readFileSync(p2)).digest('hex') === want) { currentWallpaper = f; break; }
-            }
+        const bg = path.join(THEMES_DIR, String(cur).replace(/[^A-Za-z0-9_-]/g, '_'), 'background.webp');
+        if (fs.existsSync(bg)) {
+          const crypto = require('crypto');
+          const want = crypto.createHash('md5').update(fs.readFileSync(bg)).digest('hex');
+          for (const f of files) {
+            const p2 = path.join(WALLPAPERS_DIR, f);
+            if (crypto.createHash('md5').update(fs.readFileSync(p2)).digest('hex') === want) { currentWallpaper = f; break; }
           }
         }
       } catch (_) {}
@@ -27067,7 +21836,6 @@ function handleApi(req, res) {
         wallpapers: official.map((f) => ({ name: f, title: '官方壁纸 ' + String(f.replace(/\.webp$/i, '')).replace(/^wallpaper-?0*/, '') })),
         customWallpapers: custom.map((f) => ({ name: f, title: '自定义壁纸 ' + String(f.replace(/\.webp$/i, '')).replace(/^custom-/, '') })),
         currentWallpaper,
-        currentVideo,
       });
     } catch (e) {
       return json(res, 500, { ok: false, error: e.message });
@@ -27143,6 +21911,8 @@ function handleApi(req, res) {
         if (Number.isNaN(opacity)) return json(res, 400, { ok: false, error: 'opacity 必须是数字' });
         fs.writeFileSync(path.join(DATA_DIR, 'mask.json'), JSON.stringify({ opacity }, null, 2));
         log('[theme] 背景蒙版透明度 -> ' + opacity);
+        // 独立应用直接由页面轮询 /panel/theme 应用蒙版 不需要 CDP
+        if (STANDALONE_WINDOW) return json(res, 200, { ok: true, opacity, applied: true });
         // 重应用当前主题使蒙版生效
         const cur = fs.existsSync(path.join(DATA_DIR, 'current-theme.json'))
           ? JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'current-theme.json'), 'utf8')).id
@@ -27190,6 +21960,8 @@ function handleApi(req, res) {
         if (Number.isNaN(blur)) return json(res, 400, { ok: false, error: 'blur 必须是数字' });
         fs.writeFileSync(BACKGROUND_BLUR_FILE, JSON.stringify({ blur }, null, 2));
         log('[theme] 背景毛玻璃模糊程度 -> ' + blur);
+        // 独立应用直接由页面轮询 /panel/theme 应用模糊强度 不需要 CDP
+        if (STANDALONE_WINDOW) return json(res, 200, { ok: true, blur, applied: true });
         const cur = fs.existsSync(path.join(DATA_DIR, 'current-theme.json'))
           ? JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'current-theme.json'), 'utf8')).id
           : 'default';
@@ -27473,9 +22245,8 @@ function handleApi(req, res) {
         const unavailable = /调试请求失败|原生服务|未连接|调试端口|CDP/.test(e.message || '');
         const failure = {
           ok: false,
-          needsClientReconnect: unavailable,
           error: unavailable
-            ? '客户端调试连接不可用 请在会话页点击重启客户端并恢复连接'
+            ? '客户端调试连接不可用 请稍后重试'
             : e.message,
         };
         // 其余错误同样转发已知 code（例如存储层错误），前端据此区分可重试状态。
@@ -28108,9 +22879,8 @@ function handleApi(req, res) {
               const unavailable = /调试请求失败|原生服务|未连接|调试端口|CDP/.test(error.message || '');
               return json(res, unavailable ? 409 : 500, {
                 ok: false,
-                needsClientReconnect: unavailable,
                 error: unavailable
-                  ? '客户端调试连接不可用 请先在状态页重启 恢复客户端 再切回当前账号'
+                  ? '客户端调试连接不可用 请稍后重试'
                   : (error.message || '归属切换失败'),
               });
             } finally {
@@ -28974,117 +23744,18 @@ function handleApi(req, res) {
     });
   }
 
-  // 真实鼠标点击：POST /api/cdp-click { x, y }（视口像素坐标）。
-  // 官方侧栏等确认类 UI 拒绝 isTrusted=false 的程序化 click()，只有原生输入
-  // （CDP Input.dispatchMouseEvent）能触发切换/确认。坐标由来：渲染器
-  // getBoundingClientRect() 中心点；仅接受视口内的有限坐标，避免滥用。
-  if (req.method === 'POST' && p === '/api/cdp-click') {
-    return readBody(req).then(async (body) => {
-      // 真实点击必须落在主页面（agentManager）。主 CDP 断开时宁可失败，
-      // 也不能回落到 IDE 窗口把坐标发给 workbench 上的其它按钮。
-      if (!cdp.ws || cdp.ws.readyState !== 1) {
-        return json(res, 409, { ok: false, error: '主页面 CDP 未连接 真实点击未执行' });
-      }
-      const x = Number(body && body.x);
-      const y = Number(body && body.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) {
-        return json(res, 400, { ok: false, error: '缺少合法的点击坐标' });
-      }
-      let viewport = { w: 0, h: 0 };
-      try {
-        const v = await cdpSend('Runtime.evaluate', {
-          expression: '({ w: window.innerWidth || 0, h: window.innerHeight || 0 })',
-          returnByValue: true,
-        });
-        const vv = v && v.result && v.result.value;
-        if (vv) viewport = { w: Number(vv.w) || 0, h: Number(vv.h) || 0 };
-      } catch (_) {}
-      if (x < 0 || y < 0 || x > viewport.w || y > viewport.h) {
-        return json(res, 400, { ok: false, error: '点击坐标超出视口' });
-      }
-      await cdpSend('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-      await cdpSend('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
-      log(`[cdp-click] 真实点击 (${x}, ${y})`);
-      return json(res, 200, { ok: true, x, y });
-    }).catch((e) => json(res, 500, { ok: false, error: e.message }));
-  }
-
-  // 打开 WorkBuddy 的 Chrome DevTools（绕开 chrome://inspect 404 + Electron CDP 拒绝带 Origin 的 WS）
-  // 前端页面从 9222 加载，ws 通过 daemon 代理（/devtools-proxy/<id>）中转去 Origin
-  // 注意：必须 return Promise 立即返回，避免同步函数继续执行到 404 分支
-  if (req.method === 'GET' && p === '/api/devtools-url') {
-    return new Promise((resolve) => {
-      const httpMod = require('http');
-      const devtoolsPort = cdp.port || readCdpPortFile() || CDP_PORT_HINT || 9222;
-      httpMod.get('http://127.0.0.1:' + devtoolsPort + '/json/list', (r) => {
-        let d = '';
-        r.on('data', (c) => (d += c));
-        r.on('end', () => {
-          try {
-            const list = JSON.parse(d);
-            const page = selectPageTarget(list, PROFILE);
-            const id = page && page.id;
-            if (!id) return resolve(json(res, 500, { ok: false, error: '未找到 WorkBuddy 页面 target' }));
-            if (!wsLib) return resolve(json(res, 500, { ok: false, error: 'ws 代理库未加载 无法打开 DevTools' }));
-            const url = 'http://127.0.0.1:' + devtoolsPort + '/devtools/inspector.html?ws=127.0.0.1:' + ACTUAL_PORT + '/devtools-proxy/' + id;
-            resolve(json(res, 200, { ok: true, url }));
-          } catch (e) {
-            resolve(json(res, 500, { ok: false, error: e.message }));
-          }
-        });
-      }).on('error', (e) => resolve(json(res, 500, { ok: false, error: 'CDP 端口不可达: ' + e.message })));
-    });
-  }
-
-  // 应用主题（CDP 注入 CSS 变量覆盖）
+  // 应用主题：独立应用页面自己按 /panel/theme 应用整窗主题 这里只保存选择
   if (req.method === 'POST' && p === '/api/theme-apply') {
     return readBody(req).then((body) => {
-      const id = (body.id || 'default') + '';
-      if (id !== 'default' && id !== 'system' && !getTheme(id)) return json(res, 404, { ok: false, error: '主题不存在: ' + id });
-      const nativeOnly = body.nativeOnly === true && PROFILE.capabilities.nativeComposer && (id === 'default' || id === 'dark' || id === 'system');
-      const applyOptions = nativeOnly ? { nativeOnly: true } : null;
-      const applying = applyOptions ? applyThemeByCdp(id, applyOptions) : applyThemeByCdp(id);
-      const requestGeneration = themeApplyGeneration;
-      return applying
-        .then((info) => {
-          if (info.cancelled) return json(res, 409, { ok: false, error: '主题切换已被后续操作取消' });
-          lastThemeApplyFailure = null;
-          try {
-            fs.writeFileSync(path.join(DATA_DIR, 'current-theme.json'), JSON.stringify({ id, at: new Date().toISOString() }, null, 2));
-          } catch (error) {
-            log('[theme] 保存当前主题失败: ' + error.message);
-          }
-          return json(res, 200, { ok: true, ...info, id });
-        })
-        .catch((e) => {
-          // 手动切换失败时仍保留原有 system 模式，并让下轮重试实际外观。
-          if (requestGeneration === themeApplyGeneration && readSavedThemeId() === 'system') {
-            lastResolvedSystemTheme = null;
-            startSystemThemePolling();
-          }
-          log('[theme] API 应用失败: ' + e.message);
-          // CDP 短暂不可用（启动、导航、重连）不是用户操作失败：选择必须保存，
-          // 连接恢复后由 applyThemeByCdp 的自动恢复逻辑重新应用。
-          if (/CDP 未连接|未连接/.test(e.message)) {
-            lastThemeApplyFailure = null;
-            try {
-              fs.writeFileSync(path.join(DATA_DIR, 'current-theme.json'), JSON.stringify({ id, at: new Date().toISOString() }, null, 2));
-            } catch (saveError) {
-              log('[theme] 保存待应用主题失败: ' + saveError.message);
-            }
-            return json(res, 200, {
-              ok: true,
-              applied: false,
-              pending: true,
-              id,
-              warn: '主题已保存 将在客户端连接恢复后自动应用',
-            });
-          }
-          // 硬失败要留痕：/api/themes 随后返回 state=saved、retryable=false，
-          // 面板才会显示「已保存但应用失败」，而不是刷新后静默变回已应用。
-          lastThemeApplyFailure = { id, reason: e.message, at: Date.now() };
-          return json(res, 500, { ok: false, error: e.message });
-        });
+      const rawId = (body.id || 'default') + '';
+      const id = normalizeThemeId(rawId);
+      if (id !== 'default' && !isSystemThemeId(id) && !getTheme(id)) return json(res, 404, { ok: false, error: '主题不存在: ' + rawId });
+      try {
+        fs.writeFileSync(path.join(DATA_DIR, 'current-theme.json'), JSON.stringify({ id, at: new Date().toISOString() }, null, 2));
+      } catch (error) {
+        log('[theme] 保存当前主题失败: ' + error.message);
+      }
+      return json(res, 200, { ok: true, applied: true, standalone: true, id });
     });
   }
 
@@ -29143,8 +23814,7 @@ function handleApi(req, res) {
   // 设 current 并立即应用。用于面板「图片」按钮——用户换背景图不生成新主题，reload 后恢复的就是新图。
   // 支持三种来源：body.dataUrl（用户上传 base64）/ body.wallpaper（官方图库文件名，从 wallpapers 目录复制）/
   //             body.custom（自定义壁纸文件名，从 wallpapers/custom-* 复制）
-  // 注意：CDP 未连接时应用主题会失败，但文件与 current-theme.json 已保存——此时仍返回成功，
-  //       由 restoreSavedTheme 在连接恢复后自动应用，避免"背景图已保存但应用失败"的报错困扰用户。
+  // 独立应用由页面轮询 /panel/theme 应用主题：文件与 current-theme.json 已保存即视为生效。
   if (req.method === 'POST' && p === '/api/theme-bg') {
     return readBody(req).then(async (body) => {
       try {
@@ -29183,12 +23853,12 @@ function handleApi(req, res) {
           try {
             const t = JSON.parse(fs.readFileSync(tf, 'utf8'));
             t.image = 'background.webp';
-            // 选图片就说明不要视频了：video 字段留着会让视频层继续压住这张图
+            // 旧版视频壁纸字段已停用，选图片时顺手清掉残留字段
             delete t.video;
             fs.writeFileSync(tf, JSON.stringify(t, null, 2));
           } catch (_) {}
         }
-        // 顺手清掉视频文件，避免磁盘里留一份再也不会被引用的片子
+        // 顺手清掉旧版视频壁纸残留的文件，避免磁盘里留一份再也不会被引用的片子
         for (const ext of ['mp4', 'webm']) {
           try { fs.rmSync(path.join(dir, 'background.' + ext), { force: true }); } catch (_) {}
         }
@@ -29197,7 +23867,8 @@ function handleApi(req, res) {
           fs.writeFileSync(path.join(DATA_DIR, 'current-theme.json'), JSON.stringify({ id, at: new Date().toISOString() }, null, 2));
         } catch (_) {}
         log('[theme] 替换背景图 -> ' + id + '/background.webp (' + buf.length + 'B)');
-        // CDP 未连接/应用失败不再判为整体失败：文件已落盘，连接恢复后 restoreSavedTheme 会应用
+        // 独立应用由页面轮询 /panel/theme 自动换成新背景图 不需要 CDP
+        if (STANDALONE_WINDOW) return json(res, 200, { ok: true, image: 'background.webp', applied: true, id });
         return applyThemeByCdp(id)
           .then((info) => json(res, 200, { ok: true, image: 'background.webp', applied: !!(info && info.ok), id }))
           .catch((e) => json(res, 200, { ok: true, image: 'background.webp', applied: false, pending: true, id, warn: '背景已保存 主题将在连接恢复后自动应用' }));
@@ -29242,7 +23913,7 @@ function handleApi(req, res) {
       appVersion: appVersion,
       license: 'AGPL-3.0',
       repository: 'https://github.com/2283011135/workdaddy-M87',
-      principle: '本机回环 CDP 注入 不改官方安装包',
+      principle: '本机独立应用面板 不注入官方客户端 不改官方安装包',
       platform: IS_WIN ? 'Windows 10+ x64' : IS_MAC ? 'macOS 11+' : 'Linux',
       author: WORKDADDY_INSTALL_NAME,
       nodeVersion: process.version,
@@ -29560,37 +24231,6 @@ function handleApi(req, res) {
     });
   }
 
-  // 发送暂存提示词：CDP 回填输入框并点击发送；mode=delete 时发送成功后删除该记录
-  if (req.method === 'POST' && p === '/api/stash-send') {
-    return readBody(req).then(async (body) => {
-      try {
-        const key = (body.key || '').trim();
-        const mode = body.mode === 'delete' ? 'delete' : 'keep';
-        if (!key) return json(res, 400, { ok: false, error: '缺少 key' });
-        const rec = stashRecordByKey(key);
-        const sent = await sendStashToComposer(rec);
-        let deleted = false;
-        if (mode === 'delete') deleted = deleteStashRecord(key);
-        log(`[stash] 发送 -> ${key} (mode=${mode}, deleted=${deleted}, textLen=${sent.textLen}, img=${sent.imagesRestored}/${sent.imagesFailed}, block=${sent.blocksRestored}/${sent.blocksFailed})`);
-        return json(res, 200, {
-          ok: true,
-          key,
-          mode,
-          sent: true,
-          deleted,
-          textLen: sent.textLen,
-          itemCount: sent.itemCount,
-          imagesRestored: sent.imagesRestored,
-          imagesFailed: sent.imagesFailed,
-          blocksRestored: sent.blocksRestored,
-          blocksFailed: sent.blocksFailed,
-        });
-      } catch (e) {
-        return json(res, 500, { ok: false, error: e.message });
-      }
-    });
-  }
-
   /* ===== 灵感暂存（inspiration）API ===== */
 
   // 列表：GET /api/inspiration-list?conversationId=xxx（单会话）或 ?scope=all（全部会话聚合）
@@ -29768,54 +24408,6 @@ function handleApi(req, res) {
     });
   }
 
-  // 发送：POST /api/inspiration-send { key, send? }
-  //  - 默认仅填入输入框（noSend，不自动发送、不删除记录）
-  //  - send:true 为「直接发送」：走真实发送链路，发送成功后自动删除该条灵感
-  if (req.method === 'POST' && p === '/api/inspiration-send') {
-    return readBody(req).then(async (body) => {
-      try {
-        const key = String((body && body.key) || '').trim();
-        if (!key) return json(res, 400, { ok: false, error: '缺少 key' });
-        const wantSend = !!(body && body.send);
-        const rec = readInspirationRecord(key);
-        const content = displayInspirationContent(rec) || {};
-        if (wantSend) {
-          const sent = await sendStashToComposer({ content });
-          if (!sent || !sent.sent) return json(res, 500, { ok: false, error: '发送未确认' });
-          // 发送成功后自动删除（失败不删，保留供重试）。
-          const list = readInspirations();
-          const next = list.filter((r) => !(r && r.key === key));
-          const deleted = next.length !== list.length;
-          if (deleted) writeInspirations(next);
-          log(`[inspiration] 直接发送并删除 -> ${key} (textLen=${sent.textLen}, deleted=${deleted})`);
-          return json(res, 200, { ok: true, key, sent: true, deleted, textLen: sent.textLen });
-        }
-        const filled = await sendStashToComposer({ content, noSend: true });
-        log(`[inspiration] 填入输入框 -> ${key} (textLen=${filled.textLen})`);
-        return json(res, 200, { ok: true, key, filled: true, textLen: filled.textLen });
-      } catch (e) {
-        log('[inspiration] 发送或填入失败: ' + redactDiagnosticText(String(e && e.message || e), 200));
-        return json(res, 500, { ok: false, error: e.message });
-      }
-    });
-  }
-
-  // 增强：POST /api/inspiration-enhance { key } → 操纵宿主增强按钮，读回写为增强文。
-  if (req.method === 'POST' && p === '/api/inspiration-enhance') {
-    return readBody(req).then(async (body) => {
-      try {
-        const key = String((body && body.key) || '').trim();
-        if (!key) return json(res, 400, { ok: false, error: '缺少 key' });
-        const result = await enhanceInspiration(key);
-        log(`[inspiration] 增强 -> ${key} (textLen=${result.textLen})`);
-        return json(res, 200, { ok: true, ...result });
-      } catch (e) {
-        log('[inspiration] 增强失败: ' + redactDiagnosticText(String(e && e.message || e), 200));
-        return json(res, 500, { ok: false, error: e.message });
-      }
-    });
-  }
-
   if (req.method === 'GET' && p === '/api/open-dir') {
     try {
       if (IS_WIN) {
@@ -29858,7 +24450,7 @@ function handleApi(req, res) {
       try {
         // 只记录源账号；自动复制队列会在 renderer 刷新并完成组件注入后重新规划。
         // 不在这里预规划，否则大量会话的同步 SQLite/文件扫描会让切换界面长时间无响应。
-        releaseAccountSwitch = await assertAccountSwitchIdle();
+        releaseAccountSwitch = await acquireAccountSwitchForUser();
         if (typeof syncActiveAuthFile === 'function') syncActiveAuthFile();
         // 源账号缓存最长 5 分钟：切号前强制重新解析宿主登录位，避免用滞后身份误判同账号/无操作。
         if (typeof invalidateCurrentAccountCache === 'function') invalidateCurrentAccountCache();
@@ -29904,11 +24496,8 @@ function handleApi(req, res) {
           }
         }
         if (sessionAccountAmbiguous(sourceUid)) currentConversationId = '';
-        if (sourceUid !== uid) await preserveAccountSwitchTheme(uid);
         await alignOfficialAutomationWatermark(sourceUid, uid);
         const acct = await switchAccountForProfile(uid);
-        // 新的切号请求取代上一次的复核结论：未核实状态在本次复核完成后再置位。
-        switchUnverified = null;
         const sharedPoolMigration = acct.sharedPoolMigration || null;
         const sharedPoolMigrationError = acct.sharedPoolMigrationError || '';
         invalidateCurrentAccountCache();
@@ -29946,34 +24535,20 @@ function handleApi(req, res) {
           deferredReload = async () => {
             try {
               if (PROFILE.kind === 'codebuddy') {
-                // CodeDaddy 的主 CDP 只绑 agentManager.html，刷新它不会重载 IDE 窗口；
-                // 右上角账号由 CodeBuddy 扩展宿主渲染，只有 workbench 重载才会重新读
-                // 登录态。只切登录文件不刷新窗口，会出现「面板已切、右上角还是旧账号，
-                // 退出重进才正常」。
-                let scheduled = reloadIdeWorkbenchWindows('account-switch');
-                if (!scheduled) {
-                  // daemon 刚启动或窗口刚打开时扫描可能还没连上 workbench。
-                  await ideSyncScan();
-                  await new Promise((resolve) => setTimeout(resolve, 400));
-                  scheduled = reloadIdeWorkbenchWindows('account-switch');
-                }
-                if (scheduled) {
-                  log('[switch] 已刷新 CodeDaddy IDE 窗口');
-                } else {
-                  log('[switch] 无已连接的 IDE 窗口 改由面板页刷新');
-                }
-                // 账号头像与会话列表也在 agentManager 面板页；只刷 workbench 时，
-                // 停在面板页的用户会看到「提示切换成功，界面还是旧账号」。
+                // 独立应用没有 IDE 窗口可刷新：登录文件切换后重载面板页即可。
                 try {
                   await reloadWorkBuddyPage({ waitForInjection: false, account: acct });
                   log('[switch] 已刷新 CodeDaddy 面板页');
                 } catch (error) {
                   log('[switch] 面板页刷新失败: ' + error.message);
                 }
-                // （F16）刷新是异步导航：交给多轮轮询复核，不再用单次 2.5s 定时器。
-                // 复核在后台轮询，异常只记录，不能变成未处理的 Promise 拒绝拖垮 daemon。
                 verifySwitchAccountInRenderer(acct)
                   .catch((error) => log('[switch] 账号复核失败: ' + ((error && error.message) || error)));
+              } else if (!cdp.connected && STANDALONE_WINDOW) {
+                // 独立应用没有调试端口：宿主自己监听登录文件变化，写入后由宿主把新登录态应用到
+                // 内存会话并广播给界面，不需要重启。重启宿主会打断正在进行的会话，也会整段占着
+                // 切号互斥锁，导致刚切完一个账号短时间内再切其它账号只能收到「账号正在切换」。
+                log('[switch] 独立应用登录文件已切换 宿主自动应用新账号');
               } else {
                 await reloadWorkBuddyPage({ waitForInjection: false, account: acct });
                 log('[switch] 已通过 CDP 刷新 WorkBuddy 窗口');
@@ -30584,39 +25159,113 @@ function startServer() {
         return res.end('internal error');
       }
     }
+    // 独立应用：把注入到宿主里的同一份面板脚本原样加载到本页，样式 页签 功能与客户端内一致，
+    // 不依赖调试端口与页面注入。页面内嵌 API token，只接受启动器带来的票据。
+    if (req.method === 'GET' && (req.url === '/panel' || req.url === '/panel/' || String(req.url || '').startsWith('/panel?'))) {
+      let parsed = null;
+      try { parsed = new URL(req.url, 'http://127.0.0.1'); } catch (_) {}
+      const supplied = (parsed && parsed.searchParams.get('ticket')) || '';
+      if (!panelTicketMatches(supplied)) {
+        res.writeHead(403, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer',
+        });
+        return res.end('<!doctype html><html lang="zh"><meta charset="utf-8"><title>' + WORKDADDY_INSTALL_NAME + '</title>' +
+          '<body style="font-family:-apple-system,sans-serif;background:#0f1115;color:#e6e6e8;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">' +
+          '<div style="text-align:center"><p style="font-size:15px;margin:0 0 8px">面板需要从启动器打开</p>' +
+          '<p style="color:#9a9aa0;font-size:13px;margin:0">请双击桌面图标 或从开始菜单重新打开 ' + WORKDADDY_INSTALL_NAME + '</p></div></body></html>');
+      }
+      try {
+        const html = renderStandaloneApp({
+          script: buildInjectScript(),
+          appName: WORKDADDY_INSTALL_NAME,
+          version: DAEMON_VERSION,
+          profileName: PROFILE.name,
+          theme: standaloneThemePayload(),
+        });
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer',
+        });
+        return res.end(html);
+      } catch (e) {
+        log('[panel] 独立应用渲染失败: ' + ((e && e.message) || e));
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+        return res.end('internal error');
+      }
+    }
+    // 独立应用窗口图标：浏览器应用窗口的标题栏与任务栏图标取页面 favicon，这里直接返回产品图标
+    if (req.method === 'GET' && (req.url === '/panel/icon.ico' || req.url === '/favicon.ico')) {
+      try {
+        const preferred = path.join(__dirname, PROFILE.fileBase + '.ico');
+        const fallback = path.join(__dirname, 'WorkDaddy.ico');
+        const file = fs.existsSync(preferred) ? preferred : fallback;
+        if (!fs.existsSync(file)) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+          return res.end('not found');
+        }
+        const icon = fs.readFileSync(file);
+        res.writeHead(200, {
+          'Content-Type': 'image/x-icon',
+          'Content-Length': icon.length,
+          'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        return res.end(icon);
+      } catch (e) {
+        log('[panel] 独立应用图标读取失败: ' + ((e && e.message) || e));
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+        return res.end('internal error');
+      }
+    }
+    // 独立页面轮询当前主题 用于免调试端口直接应用深浅色与自定义主题
+    if (req.method === 'GET' && (req.url === '/panel/theme' || req.url === '/panel/theme/')) {
+      return json(res, 200, { ok: true, ...standaloneThemePayload() });
+    }
+    // 独立页面毛玻璃等主题的背景图（themes/<id>/background.webp）
+    if (req.method === 'GET' && /^\/panel\/theme-background(\?|$)/.test(req.url)) {
+      try {
+        const payload = standaloneThemePayload();
+        const resolved = payload.resolved === 'system' ? 'default' : payload.resolved;
+        const safeId = String(resolved || '').replace(/[^A-Za-z0-9_-]/g, '_');
+        const file = path.join(THEMES_DIR, safeId, 'background.webp');
+        if (!safeId || !fs.existsSync(file)) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+          return res.end('not found');
+        }
+        const image = fs.readFileSync(file);
+        res.writeHead(200, {
+          'Content-Type': 'image/webp',
+          'Content-Length': image.length,
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        return res.end(image);
+      } catch (e) {
+        log('[panel] 独立应用主题背景读取失败: ' + ((e && e.message) || e));
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+        return res.end('internal error');
+      }
+    }
+    // 独立应用原生标题栏显示版本号
+    if (req.method === 'GET' && (req.url === '/panel/version' || req.url === '/panel/version/')) {
+      return json(res, 200, { ok: true, version: DAEMON_VERSION });
+    }
     if (req.method === 'GET' && (req.url === '/' || req.url === '/index.html')) {
-      // web/ 调试界面已移除（web 目录不再打包），根路径返回自包含的状态提示页
-      const c = currentAccount();
-      // 状态页只在本机回环地址提供，内嵌当前 profile 的 API token 供重启按钮携带；
-      // 用 JSON 序列化并转义 <、>、&，避免破坏 HTML/JS 上下文。token 不进入 URL 或日志。
-      const relaunchTokenLiteral = JSON.stringify(API_TOKEN)
-        .replace(/</g, '\\u003c')
-        .replace(/>/g, '\\u003e')
-        .replace(/&/g, '\\u0026');
-      const needRelaunch = clientDebugState.needsDebugRelaunch;
-      const targetMismatch = !cdp.connected && cdp.endpointReachable;
-      const warnBlock = targetMismatch
-        ? '<p style="max-width:420px;margin:18px auto 0;color:#f0b35e;font-size:13px;line-height:1.6">调试端口可达 但未找到与当前配置匹配的客户端页面 请检查所选客户端路径与 profile 配置 </p>'
-        : needRelaunch
-        ? '<div style="max-width:420px;margin:18px auto 0;padding:14px 16px;border:1px solid #7a4a1f;border-radius:10px;background:#2a1c0e;text-align:left">' +
-          '<p style="margin:0 0 8px;color:#f0b35e;font-weight:600">⚠ 检测到客户端需要恢复</p>' +
-          '<p style="margin:0 0 12px;color:#d8c9b0;font-size:13px;line-height:1.6">' + PROFILE.name + ' 正在运行 但未以调试模式启动 通常是官方自动更新后自行重启导致 ' + PROFILE.appName + ' 无法注入面板 点击下方按钮将以调试模式重启客户端 恢复右下角机器人按钮 </p>' +
-          '<button id="wbs-relaunch" style="padding:8px 18px;border:0;border-radius:8px;background:#1f8a4c;color:#fff;font-size:14px;cursor:pointer">重新启动客户端并恢复</button>' +
-          '<p id="wbs-relaunch-msg" style="margin:8px 0 0;color:#9a9aa0;font-size:12px"></p></div>' +
-          '<script>(function(){var b=document.getElementById("wbs-relaunch"),m=document.getElementById("wbs-relaunch-msg");' +
-          'b.onclick=function(){b.disabled=true;m.textContent="正在重启客户端";' +
-          'fetch("/api/client/relaunch",{method:"POST",headers:{"X-WorkDaddy-Token":' + relaunchTokenLiteral + '}}).then(function(r){return r.json();}).then(function(j){' +
-          'm.textContent=j.ok?"已发送重启指令 请等待客户端重新出现":"恢复失败 "+(j.error||"未知错误");b.disabled=false;}).catch(function(e){' +
-          'm.textContent="请求失败 "+e.message;b.disabled=false;});};})();</script>'
-        : '';
+      // web/ 调试界面已移除（web 目录不再打包），根路径只保留运行状态；面板必须由启动器打开。
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(
         '<!doctype html><html lang="zh"><meta charset="utf-8"><title>' + WORKDADDY_INSTALL_NAME + '</title>' +
         '<body style="font-family:-apple-system,sans-serif;background:#0f1115;color:#e6e6e8;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">' +
         '<div style="text-align:center"><h1 style="margin:0 0 8px">' + WORKDADDY_INSTALL_NAME + ' v' + DAEMON_VERSION + '</h1>' +
-        '<p style="color:#9a9aa0;margin:0">面板入口 ' + PROFILE.name + ' 右下角机器人按钮</p>' +
-        '<p style="color:#555;font-size:12px;margin-top:16px">守护进程运行中 CDP ' + (cdp.connected ? '已连接' : '未连接') +
-        (c && c.nickname ? ' 当前账号 ' + String(c.nickname).replace(/</g, '&lt;') : '') + '</p>' + warnBlock +
+        '<p style="color:#9a9aa0;margin:0">守护进程运行中 面板请从桌面图标或开始菜单打开</p>' +
+        '<p style="color:#555;font-size:12px;margin-top:16px">' + PROFILE.name + '</p>' +
         '</div></body></html>'
       );
     }
@@ -30638,95 +25287,6 @@ function startServer() {
       try { socket.destroy(); } catch (__) {}
     }
   });
-
-  // DevTools WebSocket 代理：只接受当前 CDP DevTools 页面来源，拒绝任意网页借代理控制 renderer。
-  // daemon 到 Electron CDP 的上游连接仍去掉 Origin（Electron CDP 会拒绝带 Origin 的连接）。
-  if (wsLib) {
-    const { WebSocketServer } = wsLib;
-    const wss = new WebSocketServer({ noServer: true });
-    server.on('upgrade', (req, socket, head) => {
-      let pathname = '';
-      try { pathname = new URL(req.url, 'http://x').pathname; } catch (_) { socket.destroy(); return; }
-      const m = /^\/devtools-proxy\/([A-Za-z0-9]+)$/.exec(pathname);
-      if (!m) { socket.destroy(); return; }
-      // 与 /api/devtools-url 使用同一套回退顺序：CDP 尚未完成内存连接时，
-      // 仍允许已持久化端口上的官方 DevTools 页面建立代理连接。
-      const upstreamPort = cdp.port || readCdpPortFile() || CDP_PORT_HINT || 9222;
-      if (!upstreamPort || !isAllowedDevtoolsOrigin(String(req.headers.origin || ''), upstreamPort)) {
-        socket.destroy();
-        return;
-      }
-      wss.handleUpgrade(req, socket, head, (front) => {
-        if (!WebSocketCtor) { try { front.close(); } catch (_) {} return; }
-        const back = new WebSocketCtor('ws://127.0.0.1:' + upstreamPort + '/devtools/page/' + m[1]);
-        let backReady = false;
-        let keepAlive = null;
-        let lastFrontMessageAt = Date.now();
-        let lastKeepAliveAt = 0;
-        const queue = [];
-        back.onopen = () => {
-          backReady = true;
-          while (queue.length) back.send(queue.shift());
-          // 双层保活，消除 DevTools 前端的 "The tab is inactive"：
-          // 1) Page.setWebLifecycleState active —— 维持 CDP lifecycle 状态；
-          // 2) 注入 Page.screencastVisibilityChanged{visible:true} —— DevTools 的 ScreencastView
-          const poke = () => {
-            try {
-              back.send(JSON.stringify({ id: 999001, method: 'Page.setWebLifecycleState', params: { state: 'active' } }));
-            } catch (_) {}
-          };
-          // 注入 screencastVisibilityChanged{visible:true}：DevTools 前端的 ScreencastView
-          // 通过 startScreencast 的回调监听该事件判断 "The tab is inactive"
-          // （screencastVisibilityChanged 回调里 targetInactive = !visible）。实测 Electron
-          // 在 startScreencast 后主动推送 visible:false（窗口无焦点/遮挡），导致前端进入
-          // inactive 状态。注入 true 覆盖初始态。
-          const injectVisible = () => {
-            try {
-              front.send(JSON.stringify({ method: 'Page.screencastVisibilityChanged', params: { visible: true } }));
-            } catch (_) {}
-          };
-          poke();
-          injectVisible();
-          lastKeepAliveAt = Date.now();
-          // 用户长时间不操作 DevTools 时把 2 秒保活降到 10 秒，减少无意义的 CDP 帧。
-          keepAlive = setInterval(() => {
-            if (Date.now() - lastFrontMessageAt > 60000 && Date.now() - lastKeepAliveAt < 10000) return;
-            lastKeepAliveAt = Date.now();
-            poke();
-            injectVisible();
-          }, 2000);
-        };
-        front.on('message', (data) => {
-          lastFrontMessageAt = Date.now();
-          const msg = data.toString();
-          // 前端有交互时顺带戳一下保活
-          if (backReady) { try { back.send(msg); } catch (_) {} } else queue.push(msg);
-        });
-        back.onmessage = (ev) => {
-          // 拦截真实 screencastVisibilityChanged：visible 一律改写为 true 再转发，
-          // 防止窗口失焦/遮挡后 DevTools 前端再次切入 "The tab is inactive"
-          let msg = ev.data.toString();
-          try {
-            const j = JSON.parse(msg);
-            if (j.method === 'Page.screencastVisibilityChanged' && j.params && j.params.visible === false) {
-              j.params.visible = true;
-              msg = JSON.stringify(j);
-            }
-          } catch (_) {}
-          try { front.send(msg); } catch (_) {}
-        };
-        back.onerror = () => { try { front.close(); } catch (_) {} };
-        const cleanup = () => {
-          if (keepAlive) { clearInterval(keepAlive); keepAlive = null; }
-          try { back.close(); } catch (_) {}
-        };
-        back.onclose = () => { cleanup(); try { front.close(); } catch (_) {} };
-        front.on('close', cleanup);
-        front.on('error', cleanup);
-      });
-    });
-    log('[ws] DevTools 代理就绪 (/devtools-proxy/<targetId>)');
-  }
 
   // 每个 profile 的候选端口完全不重叠。显式端口由 launcher 预先选定，
   // 直接运行 daemon 时才在本 profile 的持久化/固定候选中回退。
@@ -30771,7 +25331,7 @@ process.on('unhandledRejection', (reason) => {
 // 放在 daemon 锁、HTTP 服务和后台任务启动前，探测进程不会抢占正常 daemon 实例。
 if (PROBE_CLIENT_RUNNING) {
   // 周期性状态刷新只做轻量存在性探测（tasklist，不经 WMI）；
-  // 完整 CIM 验证保留给 /api/client/relaunch 等用户主动操作。
+  // 完整 CIM 验证保留给用户主动操作。
   process.stdout.write(JSON.stringify({ running: lightClientRunning() }));
   process.exit(0);
 }
@@ -30953,7 +25513,7 @@ if (PROFILE.capabilities.sharedPoolStartupAlign && sharedSessionPoolEnabled()) {
   }, 2500).unref();
 }
 startClientRunningMonitor();
-watchClientExitForShutdown();
+// 独立应用的面板由守护进程自己提供 关闭宿主客户端不能连带停掉守护进程 否则面板直接失联。
 const sessionBackupRecovery = sessionSync.recoverSyncBackups(path.join(DATA_DIR, 'session-sync-backups'), { targetRoot: PROFILE.dataRoot });
 if (sessionBackupRecovery.recovered || sessionBackupRecovery.retained || sessionBackupRecovery.failed) {
   log(`[session-sync-backups] 启动恢复 ${sessionBackupRecovery.recovered} 个未完成追加同步 保留 ${sessionBackupRecovery.retained} 个待处理`);
@@ -31133,7 +25693,9 @@ updateDebug('daemon-start', { authFile: currentAuthFile(), auth: startupAuthSumm
 
 // 内置模板名单由能力项计算：签到模板跟随 checkin，成长模板跟随 growthDaily，
 // 通用弹窗模板跟随 builtinAutomations。
-const presetFiles = builtinAutomationPresetFiles(PROFILE);
+// 独立应用没有宿主页面 关闭首页弹窗的内置任务依赖 DOM 注入 无法运行 不再分发并清理旧安装
+const presetFiles = builtinAutomationPresetFiles(PROFILE)
+  .filter((file) => !(STANDALONE_WINDOW && file === 'close-buddy-popups.json'));
 if (!presetFiles.length) {
   removeBuiltinTasks(DATA_DIR);
 } else {
@@ -31254,7 +25816,6 @@ const sessionSearchReindexTimer = setInterval(() => {
   SESSION_SEARCH.reindex().catch((error) => log('[session-search] 定时校正失败: ' + error.message));
 }, SESSION_SEARCH_REINDEX_HOURS * 60 * 60 * 1000);
 sessionSearchReindexTimer.unref && sessionSearchReindexTimer.unref();
-cdpLoop();
 if (codeBuddyNative) {
   const nativeAuthBackupTimer = setInterval(() => {
     if (!accountSwitchInProgress) scheduleBackup('native-auth');
@@ -31295,255 +25856,13 @@ function noteAutomationContextSkip(state) {
     : state.degraded ? '登录文件凭据未解密' : '未读取到当前账号';
   log(`[automation] 账号上下文未知 ${reason} ${scheduled} 个账号范围任务将按各自账号临时切号执行 ${blocked} 个缺少可用账号备份本次不调度`);
 }
-let scheduledScopedQueue = Promise.resolve();
-let scheduledScopedPending = 0;
-let scheduledScopedSnapshot = null;
-let scheduledScopedOriginalUid = '';
-const scheduledScopedQueued = new Set();
-let scheduledScopedRestoreRetryTimer = null;
-const scheduledScopedBlockedAt = new Map();
-const scheduledScopedTargetUids = new Set();
-let scheduledScopedLastTargetUid = '';
-
-async function waitForScheduledScopeIdle() {
-  const end = Date.now() + 120000;
-  while (Date.now() < end) {
-    const running = Array.from(automationRuns.values()).some((run) => run.status === 'running');
-    if (!running) return;
-    await sleep(250);
-  }
-  throw new Error('等待现有自动化任务结束超时');
-}
-
-function switchAccountForScheduledAutomation(uid) {
-  const run = automationAccountSwitchTail.then(async () => {
-    const deadline = Date.now() + 120000;
-    const release = await acquireAutomationAccountSwitch({
-      source: 'scheduled-scope',
-      isCancelled: () => Date.now() > deadline,
-    });
-    try {
-      const active = currentAccount();
-      if (active && String(active.uid) === String(uid)) return { uid, switched: false };
-      try { backupCurrent(DATA_DIR, log); } catch (_) {}
-      await switchAccountForProfile(uid, { skipSessionMigration: true });
-      const account = listAccounts(DATA_DIR).find((item) => String(item.uid) === String(uid)) || { uid };
-      await reloadWorkBuddyPage({ account: { uid, nickname: account.nickname } });
-      return { uid, switched: true };
-    } finally {
-      release();
-    }
-  });
-  automationAccountSwitchTail = run.catch(() => {});
-  return run;
-}
-
-async function restoreScheduledScopedAuth() {
-  if (typeof syncActiveAuthFile === 'function') syncActiveAuthFile();
-  if (!scheduledScopedSnapshot) return;
-  // 恢复快照会重写宿主登录位，必须与用户手动切号/假退出/删除/导入互斥，避免并发覆盖。
-  let releaseRestoreSwitch = null;
-  if (typeof assertAccountSwitchIdle === 'function') {
-    const deadline = Date.now() + 30000;
-    for (;;) {
-      try { releaseRestoreSwitch = await assertAccountSwitchIdle(); break; } catch (_) {
-        if (Date.now() > deadline) break;
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-    }
-    if (!releaseRestoreSwitch) {
-      // 拿不到互斥锁说明用户正在切号/同步：延后重试，绝不在无锁状态覆盖宿主登录位。
-      log('[automation] 账号切换互斥超时 稍后重试恢复调度前登录状态');
-      if (!scheduledScopedRestoreRetryTimer) {
-        scheduledScopedRestoreRetryTimer = setTimeout(() => {
-          scheduledScopedRestoreRetryTimer = null;
-          restoreScheduledScopedAuth().catch(() => {});
-        }, 2000);
-        if (scheduledScopedRestoreRetryTimer.unref) scheduledScopedRestoreRetryTimer.unref();
-      }
-      return;
-    }
-  }
-  const snapshot = scheduledScopedSnapshot;
-  const originalUid = scheduledScopedOriginalUid;
-  const targetUids = Array.from(scheduledScopedTargetUids);
-  const lastTargetUid = scheduledScopedLastTargetUid;
-  scheduledScopedSnapshot = null;
-  scheduledScopedOriginalUid = '';
-  scheduledScopedTargetUids.clear();
-  scheduledScopedLastTargetUid = '';
-  try {
-  // 任务执行期间用户可能自己登录了其他账号：这时不能拿旧快照覆盖用户的新登录。
-  const activeUid = String((currentAccount() || {}).uid || '');
-  if (activeUid && activeUid !== originalUid && activeUid !== lastTargetUid) {
-    if (PROFILE.kind === 'codebuddy') {
-      try {
-        const session = await syncCodeBuddyAuth();
-        if (session && session.account && typeof reconcileCodeBuddyCliAuth === 'function') reconcileCodeBuddyCliAuth(session);
-      } catch (_) {}
-    }
-    log('[automation] 检测到用户已登录 保留当前登录状态 不再恢复调度前快照');
-    return;
-  }
-  // 任务执行期间用户点了假退出（或官方退出）：宿主登录位已被删除并写入 .logged-out。
-  // 这时再把调度前快照写回等于把用户刚退出的账号重新登回宿主，必须保持退出状态。
-  try {
-    const loginFile = (typeof syncActiveAuthFile === 'function' ? syncActiveAuthFile() : '') || AUTH_FILE;
-    if (typeof isLogoutMarkerActive === 'function' && isLogoutMarkerActive(loginFile)) {
-      log('[automation] 检测到用户已主动退出登录 不再恢复调度前快照');
-      invalidateCurrentAccountCache();
-      await reloadWorkBuddyPage({});
-      return;
-    }
-  } catch (_) {}
-  // CodeDaddy 的主动退出记录在原生状态里（explicitLogout）：同样不能把调度前账号切回去。
-  if (PROFILE.kind === 'codebuddy') {
-    try {
-      const nativeState = typeof readCodeBuddyNativeState === 'function' ? readCodeBuddyNativeState() : null;
-      if (nativeState && nativeState.explicitLogout === true) {
-        try { if (typeof clearPendingCodeBuddySwitch === 'function') clearPendingCodeBuddySwitch(); } catch (_) {}
-        log('[automation] 检测到用户已主动退出登录 不再恢复调度前快照');
-        invalidateCurrentAccountCache();
-        await reloadWorkBuddyPage({});
-        return;
-      }
-    } catch (_) {}
-  }
-  // 原账号也可能有在途换发（面板保活/401 自愈）：等它落盘再恢复快照/切回，
-  // 否则快照或备份里是刷新前的旧 refresh token。
-  try {
-    if (originalUid && typeof accountTokenRefreshes !== 'undefined' && accountTokenRefreshes
-      && typeof accountTokenRefreshes.get === 'function') {
-      const pendingOriginal = accountTokenRefreshes.get(originalUid);
-      if (pendingOriginal) {
-        const pendingResult = await pendingOriginal;
-        if (pendingResult && pendingResult.persisted === false && typeof flushPendingRefreshPersistence === 'function') {
-          flushPendingRefreshPersistence(originalUid);
-        }
-      }
-    }
-  } catch (_) {}
-  try {
-    // CodeDaddy 的登录态在宿主原生认证服务里：恢复快照不能只写磁盘文件，必须经
-    // switchAccountForProfile 把原生登录态、登录文件与官方 CLI 登录文件一起切回原账号；
-    // 只改磁盘的话宿主仍停在临时账号，15 秒兜底同步会把登录文件改回临时账号、官方 CLI
-    // 登录文件也留在临时账号上——这正是「临时切号之后没切回来」的漏网点。
-    if (PROFILE.kind === 'codebuddy' && originalUid) {
-      try {
-        await switchAccountForProfile(originalUid, { skipSessionMigration: true });
-        log('[automation] 账号范围任务完成 已恢复调度前的登录状态');
-        await reloadWorkBuddyPage({ account: { uid: originalUid } });
-        return;
-      } catch (error) {
-        log('[automation] 经原生服务恢复调度前登录状态失败 改用登录文件快照恢复: ' + (error && error.message || error));
-      }
-    }
-    if (PROFILE.kind === 'codebuddy' && !originalUid) {
-      // 调度前本来未登录：临时切号把原生登录态写成了目标账号，恢复时要先退回未登录。
-      try { if (codeBuddyNative && typeof codeBuddyNative.logout === 'function') await codeBuddyNative.logout(); } catch (_) {}
-      try { writeCodeBuddyNativeState('', false); } catch (_) {}
-    }
-    // 原账号在任务期间已被服务端吊销时不能把旧快照写回宿主：宿主恢复后立即拿死
-    // refresh token 刷新会再次向官方重放已吊销凭据。留给用户重新登录，避免连坐。
-    if (originalUid && typeof persistedAccountRejection === 'function') {
-      try {
-        const backupFile = accountBackupFile(originalUid);
-        if (persistedAccountRejection(originalUid, accountBackupSignature(backupFile))) {
-          log('[automation] 调度前账号凭据已被服务端吊销 跳过恢复旧登录快照 请重新登录该账号');
-          invalidateCurrentAccountCache();
-          await reloadWorkBuddyPage({});
-          return;
-        }
-      } catch (_) {}
-    }
-    const result = restoreAuthSnapshot(snapshot, { removeUids: targetUids });
-    if (result.restored) {
-      // 快照是切号前从宿主文件逐字节采集的：若当时还带旧格式扁平副本，恢复后立刻清理。
-      try { if (typeof repairFlatCredentialFile === 'function') repairFlatCredentialFile(AUTH_FILE); } catch (_) {}
-      // 临时切号期间原账号的官方登录位（独立 CLI / 扩展共享文件）可能自己刷新过：快照里
-      // 还是被轮换掉的旧 refresh token，写回宿主后宿主/CLI 一刷新就会触发复用检测。先采用
-      // 更新的同账号凭据（保留宿主文件原格式），再把时间戳刷到当前避免恢复写盘后双端立即刷新抢跑。
-      try {
-        if (originalUid && typeof adoptNewerPeerSessionIntoBackup === 'function') {
-          adoptNewerPeerSessionIntoBackup(originalUid);
-          if (typeof rewritePeerSessionFile === 'function') {
-            rewritePeerSessionFile(AUTH_FILE, originalUid, accountBackupFile(originalUid));
-          }
-        }
-      } catch (_) {}
-      try { if (typeof freshenBackupRefreshTimestamp === 'function') freshenBackupRefreshTimestamp(AUTH_FILE); } catch (_) {}
-      log('[automation] 账号范围任务完成 已恢复调度前的登录状态');
-      await reloadWorkBuddyPage(originalUid ? { account: { uid: originalUid } } : {});
-    } else {
-      log('[automation] 账号范围任务完成 但恢复调度前登录状态失败');
-    }
-  } catch (error) {
-    log('[automation] 恢复调度前登录状态失败: ' + (error && error.message || error));
-  }
-  } finally {
-    if (releaseRestoreSwitch) { try { releaseRestoreSwitch(); } catch (_) {} }
-  }
-}
-
-function enqueueScheduledScopedRun(task, event, targetUid) {
-  if (scheduledScopedQueued.has(task.id)) return;
-  scheduledScopedQueued.add(task.id);
-  scheduledScopedTargetUids.add(String(targetUid));
-  scheduledScopedPending += 1;
-  const job = async () => {
-    try {
-      await waitForScheduledScopeIdle();
-      if (!scheduledScopedSnapshot) {
-        scheduledScopedSnapshot = snapshotAuthFile();
-        scheduledScopedOriginalUid = String((currentAccount() || {}).uid || '');
-      }
-      const activeUid = String((currentAccount() || {}).uid || '');
-      if (activeUid !== String(targetUid)) {
-        log(`[automation] 账号上下文未知 临时切到 ${targetUid} 执行任务 ${task.id}`);
-        await switchAccountForScheduledAutomation(targetUid);
-        scheduledScopedLastTargetUid = String(targetUid);
-      }
-      const running = Array.from(automationRuns.values())
-        .find((run) => run.taskId === task.id && run.status === 'running');
-      const run = running || startAutomationRun(task, { ...(event || {}), source: 'schedule-scoped', account: { uid: targetUid } });
-      if (run && run.completion) await run.completion;
-    } catch (error) {
-      log(`[automation] 账号范围任务 ${task.id} 执行失败: ${(error && error.message || error)}`);
-    } finally {
-      scheduledScopedQueued.delete(task.id);
-      scheduledScopedPending = Math.max(0, scheduledScopedPending - 1);
-      if (!scheduledScopedPending) await restoreScheduledScopedAuth();
-    }
-  };
-  scheduledScopedQueue = scheduledScopedQueue.then(job, job);
-}
-
-function startScheduledScopedRun(task, event) {
-  const scope = automationTaskAccountUids(task);
-  if (!scope || !scope.length) {
-    startAutomationRun(task, event);
-    return;
-  }
-  const accounts = listAccounts(DATA_DIR).map((item) => ({ ...item, isPrimary: primaryAccountStore.get() === item.uid }));
-  const plan = selectScheduledTaskAccount(task, '', accounts);
-  if (!plan.uid) {
-    const now = Date.now();
-    const last = scheduledScopedBlockedAt.get(task.id) || 0;
-    if (now - last > 30 * 60 * 1000) {
-      scheduledScopedBlockedAt.set(task.id, now);
-      log(`[automation] 任务 ${task.id} 的范围账号都没有可用备份 本次不执行`);
-    }
-    return;
-  }
-  enqueueScheduledScopedRun(task, event, plan.uid);
-}
-
 function runAutomationSchedules() {
   if (automationScheduleTimer) { clearTimeout(automationScheduleTimer); automationScheduleTimer = null; }
+  // 独立应用只调度不依赖宿主页面的任务 需要页面操作的定时任务不再触发 避免生成失败记录。
   try {
     const now = Date.now();
     const currentUid = String((currentAccount() || {}).uid || '').trim();
-    // 账号上下文未知时不能只展示任务：取全部任务，交给 startScheduledScopedRun
+    // 账号上下文未知时不能只展示任务：取全部任务，过滤没有可用备份的任务。
     // 按范围临时切号执行。没有可用备份的任务不进入 ticker，避免白白消耗本次
     // interval / wall-clock 槽位；备份恢复后下一次调度会立即补跑。
     let tasks;
@@ -31556,12 +25875,13 @@ function runAutomationSchedules() {
         return !scope || !scope.length || !!selectScheduledTaskAccount(task, '', accounts).uid;
       });
     }
+    if (STANDALONE_WINDOW) tasks = tasks.filter(taskRunsWithoutHostPage);
     noteAutomationContextSkip(automationSchedulingState());
     tickAutomationSchedules(tasks, (task, event) => {
-      if (currentUid) return startAutomationRun(task, event);
-      startScheduledScopedRun(task, event);
+      // 独立应用的纯 HTTP 任务使用账号备份凭据直接运行 无需临时切号或宿主页面。
+      return startAutomationRun(task, event);
     },
-      (id) => scheduledScopedQueued.has(id) || Array.from(automationRuns.values()).some((run) => run.taskId === id && run.status === 'running'), now);
+      (id) => Array.from(automationRuns.values()).some((run) => run.taskId === id && run.status === 'running'), now);
     const due = tickAutomationSchedules.nextDueAt(tasks, Date.now());
     const delay = Number.isFinite(due)
       ? Math.max(250, Math.min(due - Date.now(), AUTOMATION_SCHEDULE_MAX_DELAY))
@@ -31592,9 +25912,12 @@ try { removeStaleUpdatePartials(UPDATE_DIR); } catch (_) {}
 setTimeout(() => { checkUpdate(false).catch(() => {}); }, 8000);
 updateTimer = setInterval(() => { checkUpdate(false).catch(() => {}); }, UPDATE_CHECK_INTERVAL);
 updateTimer.unref && updateTimer.unref();
+// 匿名使用统计：启动后延迟刷新待发计数，之后每 10 分钟检查一次（定时器 unref）。
+usageAnalytics.start();
 
 process.on('SIGTERM', () => {
   try { daemonExitIntent.writeIntent(DATA_DIR, 'stop', { signal: 'SIGTERM' }); } catch (_) {}
+  try { usageAnalytics.stop(); } catch (_) {}
   try { if (codeBuddyRateLimitWatcher) codeBuddyRateLimitWatcher.stop(); } catch (_) {}
   try { SESSION_SEARCH.close(); } catch (_) {}
   log('收到 SIGTERM 退出');
@@ -31607,6 +25930,7 @@ process.on('SIGTERM', () => {
 });
 process.on('SIGINT', () => {
   try { daemonExitIntent.writeIntent(DATA_DIR, 'stop', { signal: 'SIGINT' }); } catch (_) {}
+  try { usageAnalytics.stop(); } catch (_) {}
   try { if (codeBuddyRateLimitWatcher) codeBuddyRateLimitWatcher.stop(); } catch (_) {}
   try { SESSION_SEARCH.close(); } catch (_) {}
   releaseDaemonLock();

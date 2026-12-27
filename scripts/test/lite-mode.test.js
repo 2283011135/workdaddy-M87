@@ -9,7 +9,6 @@ const vm = require('node:vm');
 
 const read = (name) => fs.readFileSync(path.join(__dirname, '..', name), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 const injectSource = read('inject.js');
-const videoSource = read('wallpaper-video.js');
 
 function liteRules() {
   const rules = [];
@@ -42,11 +41,10 @@ test('低负载默认关闭，只能手动开启，轮询间隔按三倍放大',
   api.set(false);
   assert.equal(api.gap(5000), 5000);
   for (const re of [/deviceMemory|hardwareConcurrency/, /默认关闭，随时可关/, /多会话并行或内存紧张时开启/]) assert.doesNotMatch(injectSource, re);
-  for (const re of [/var wbsLiteMode = false;/, /localStorage\.getItem\(WBS_LITE_MODE_KEY\) === '1'/, /id="wbs-lite-mode"[^>]*aria-describedby="wbs-lite-help"/, /setLiteMode\(this\.checked\)/, /for="wbs-lite-mode">低负载模式<\/label>/, /id="wbs-lite-help">关闭毛玻璃 动画与视频壁纸 后台轮询降低频率<\/div>/]) assert.match(injectSource, re);
-  assert.match(injectSource, /function applyLiteModeToWallpaper\(\)/);
+  for (const re of [/var wbsLiteMode = false;/, /localStorage\.getItem\(WBS_LITE_MODE_KEY\) === '1'/, /id="wbs-lite-mode"[^>]*aria-describedby="wbs-lite-help"/, /setLiteMode\(this\.checked\)/, /for="wbs-lite-mode">低负载模式<\/label>/, /id="wbs-lite-help">关闭毛玻璃 动画与后台轮询降频<\/div>/]) assert.match(injectSource, re);
 });
 
-test('开关只切 html 属性，毛玻璃、视频与动画降级都挂在属性选择器下', () => {
+test('开关只切 html 属性，毛玻璃与动画降级都挂在属性选择器下', () => {
   const rules = liteRules();
   assert.ok(rules.length >= 5);
   for (const rule of rules) assert.match(rule, /^html\[data-wbs-lite="1"\]/, '所有降级都必须在属性选择器下');
@@ -56,10 +54,6 @@ test('开关只切 html 属性，毛玻璃、视频与动画降级都挂在属�
   const glass = rules.find((rule) => /backdrop-filter:none!important/.test(rule));
   assert.ok(glass, '必须停掉 backdrop-filter');
   for (const selector of ['#root', '.wbs-root', '.wbs-status-popover,.wbs-status-popover *', '[data-wbs-panel-overlay],[data-wbs-panel-overlay] *']) assert.ok(glass.includes(selector), '毛玻璃规则缺少 ' + selector);
-  const video = rules.find((rule) => rule.includes('#wbs-video-wallpaper'));
-  assert.ok(video && video.includes('display:none!important'));
-  assert.match(videoSource, /documentElement\.getAttribute\('data-wbs-lite'\) === '1'/);
-  assert.match(videoSource, /video\.pause\(\)/);
   const animation = rules.find((rule) => /animation-duration:0s!important/.test(rule));
   assert.ok(animation);
   assert.equal(animation.includes('#root'), false, '宿主动画不能一起关');

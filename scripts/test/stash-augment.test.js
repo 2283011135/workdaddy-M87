@@ -25,6 +25,7 @@ test('暂存列表旧请求失败不会隐藏新请求刚画出的卡片', async
   const card = { hidden: true };
   const sandbox = {
     Promise,
+    WDD_STANDALONE: false,
     sessionsPane: { querySelector: (selector) => (selector === '#wbs-stash-card' ? card : null) },
     sessState: { stash: true },
     stashUi: { loadSeq: 0, scope: 'current', data: null },
@@ -60,14 +61,15 @@ test('暂存列表旧请求失败不会隐藏新请求刚画出的卡片', async
   assert.equal(card.hidden, false, '暂存已关闭时失败分支不额外隐藏卡片');
 });
 
-test('保存与发送先解除队列关联，失败不误删本地记录', () => {
-  const save = slice(injectSource, "var saveBtn = target.closest('[data-stash-save]');", "var sendBtn = target.closest('[data-stash-send]');", 'save flow');
+test('保存与删除先解除队列关联，失败不误删本地记录', () => {
+  const save = slice(injectSource, "var saveBtn = target.closest('[data-stash-save]');", "var delBtn = target.closest('[data-stash-del]');", 'save flow');
   assert.match(save, /removeStashQueueItem\(srec\)\.then\(function \(\) \{ return unlinkStashQueueRecord\(srec\); \}\)/);
   assert.match(save, /api\('\/api\/stash-update', \{[\s\S]{0,220}?queueItemId: null/);
   assert.doesNotMatch(save, /\/api\/stash-delete/, '保存失败不会删记录');
-  const flow = slice(injectSource, "var sendBtn = target.closest('[data-stash-send]');", '    function buildSessionsPane() {', 'send/delete flow');
+  const flow = slice(injectSource, "var delBtn = target.closest('[data-stash-del]');", '    function buildSessionsPane() {', 'delete flow');
   assert.match(flow, /removeStashQueueItem\(rec\)\.then\(function \(\) \{ return unlinkStashQueueRecord\(rec\); \}\)/);
-  assert.match(flow, /api\(sending \? '\/api\/stash-send' : '\/api\/stash-delete', \{/);
+  assert.match(flow, /api\('\/api\/stash-delete', \{/);
+  assert.doesNotMatch(flow, /\/api\/stash-send/, '独立应用没有宿主输入框 不再提供发送接口');
   assert.doesNotMatch(flow.slice(flow.indexOf('.catch(function (error) {')), /delete stashUi\.contents/, '失败分支不得删记录');
   assert.match(injectSource, /function unlinkStashQueueRecord\(record\) \{[\s\S]{0,620}?queueItemId: null[\s\S]{0,180}?record\.queueItemId = null;/);
 });

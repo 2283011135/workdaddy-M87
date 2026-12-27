@@ -96,13 +96,13 @@ test('注入层无原生 confirm alert prompt', () => {
   assert.deepEqual(hits, []);
 });
 
-test('确认入口都走 wbsConfirm，重启客户端两处入口都覆盖', () => {
+test('确认入口都走 wbsConfirm，独立应用不再提供重启客户端入口', () => {
   const titles = [...injectSource.matchAll(/\bwbsConfirm\(\{\s*title:\s*(?:[A-Za-z0-9_]+\(\s*)?['"`]([^'"`]+)['"`]/g)]
     .map((match) => match[1]);
-  for (const title of ['清理空壳会话', '重启客户端', '切回当前账号', '清理失效同步记录', '合并重复副本']) {
+  for (const title of ['清理空壳会话', '切回当前账号', '清理失效同步记录', '合并重复副本']) {
     assert.ok(titles.includes(title), '缺少 wbsConfirm 入口: ' + title);
   }
-  assert.ok(titles.filter((title) => title === '重启客户端').length >= 2, '重启客户端两处入口都要走自绘确认');
+  assert.ok(!injectSource.includes('/api/client/relaunch'), '独立应用没有重启客户端接口 不能保留死入口');
 });
 
 test('确认框挂在面板内、焦点落在取消，且遮罩压过面板内其他弹窗', () => {

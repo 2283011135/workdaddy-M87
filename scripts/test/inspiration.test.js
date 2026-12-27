@@ -19,7 +19,7 @@ function slice(source, from, to, label) {
   return source.slice(start, end);
 }
 function makeStore(temp) {
-  const src = slice(daemonSource, 'function inspirationIndexPath() {', '/**\n * 检测 WorkBuddy 当前是否在回复中', 'inspiration store');
+  const src = slice(daemonSource, 'function inspirationIndexPath() {', '/* ================= 主题系统', 'inspiration store');
   const sandbox = {
     DATA_DIR: temp, fs, path, MAX_INSPIRATIONS_PER_CONV: 5, log: () => {},
     safeKey: (s) => String(s || 'unknown').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80),
@@ -105,11 +105,8 @@ test('daemon 灵感路由：容量与空内容校验、双态保存、仅填入�
   const update = slice(daemonSource, "p === '/api/inspiration-update'", '// 删除：POST /api/inspiration-delete', 'update');
   assert.match(update, /if \(rec\.display === 'enhanced' && rec\.enhanced\) rec\.enhanced = content;\s*else rec\.original = content;/);
   assert.doesNotMatch(update, /rec\.conversationId\s*=|rec\.createdAt\s*=|rec\.uid\s*=/);
-  const revert = slice(daemonSource, "p === '/api/inspiration-revert'", '// 发送：POST /api/inspiration-send', 'revert');
+  const revert = slice(daemonSource, "p === '/api/inspiration-revert'", "if (req.method === 'GET' && p === '/api/open-dir')", 'revert');
   assert.match(revert, /rec\.display = 'original'/); assert.doesNotMatch(revert, /rec\.enhanced = null/);
-  const send = slice(daemonSource, "p === '/api/inspiration-send'", '// 增强：POST /api/inspiration-enhance', 'send');
-  assert.match(send, /const wantSend = !!\(body && body\.send\);/);
-  assert.match(send, /sendStashToComposer\(\{ content, noSend: true \}\)/); assert.match(send, /sent\.sent[\s\S]*?writeInspirations\(next\)/);
   const migrate = slice(daemonSource, "p === '/api/inspiration-migrate'", '// 编辑：POST /api/inspiration-update', 'migrate');
   assert.match(migrate, /migrateInspirationRecords\(from, to\)/); assert.match(migrate, /缺少会话 id/);
 });
@@ -130,146 +127,4 @@ test('前端灵感接线：新会话草稿桶迁移、发送后自动删除、�
   const click = slice(injectSource, 'function onInspCardClick(event) {', 'function buildSessionsPane() {', 'onInspCardClick');
   assert.match(click, /var delBtn = target\.closest\('\[data-insp-del\]'\);/); assert.match(click, /if \(inspUi\.delArmedKey !== key\)/);
   assert.match(injectSource, /stashBtn\.setAttribute\('aria-label', '灵感暂存'\)/); assert.doesNotMatch(injectSource, /stashBtn\.title\s*=/);
-});
-
-function composerPage(options = {}) {
-  const state = {
-    blocks: (options.blocks || []).map((b) => ({ ...b })),
-    activeSessionId: options.activeSessionId === undefined ? 'conv-1' : options.activeSessionId,
-    storeFound: options.storeFound !== false, staleSameText: !!options.staleSameText,
-    domText: options.domText === undefined ? (options.blocks || []).map((b) => b.text || '').join('') : options.domText,
-    calls: { setText: [], clear: 0, send: 0, focusAtEnd: 0, focus: 0 }, sendHandler: options.sendHandler || null,
-  };
-  const store = {
-    getSnapshot: () => ({ activeSessionId: state.activeSessionId, draft: { content: { blocks: state.blocks } } }),
-    api: {
-      getDraft: () => ({ content: { blocks: state.blocks.map((b) => ({ ...b })) } }),
-      isEmpty: () => !state.blocks.some((b) => b && b.type === 'text' && String(b.text || '').trim()),
-      setText(text) {
-        state.calls.setText.push(text);
-        const prevText = state.blocks.map((b) => b.text || '').join('');
-        state.blocks = text ? [{ type: 'text', text }] : [];
-        if (state.staleSameText && text === prevText) return;
-        state.domText = text;
-      },
-      clear() { state.calls.clear += 1; state.blocks = []; state.domText = ''; },
-      focusAtEnd() { state.calls.focusAtEnd += 1; }, focus() { state.calls.focus += 1; },
-      async send() {
-        state.calls.send += 1;
-        if (state.sendHandler) return state.sendHandler(state);
-        state.blocks = []; state.domText = '';
-        return { ok: true };
-      },
-    },
-  };
-  const editor = {
-    tagName: 'DIV',
-    getBoundingClientRect: () => ({ width: 600, height: 48, top: 400, left: 100, bottom: 448, right: 700 }),
-    closest: () => null, parentElement: null,
-    cloneNode: () => ({ innerText: state.domText, textContent: state.domText, querySelectorAll: () => [] }),
-  };
-  if (state.storeFound) editor.__reactFiber$test = { memoizedProps: { store }, return: null };
-  const windowObj = {};
-  const sandbox = {
-    window: windowObj,
-    document: { querySelector: () => null, querySelectorAll: (sel) => (/contenteditable/.test(sel) ? [editor] : []) },
-    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }), setTimeout(fn) { fn(); return 0; },
-  };
-  vm.createContext(sandbox);
-  return { state, sandbox, window: windowObj, store };
-}
-function composerExpr() {
-  const fnSrc = slice(daemonSource, 'function composerStoreTransferExpr(mode, text, options) {', '/**\n * 通过 CDP 把暂存内容发送到 WorkBuddy 输入框：', 'composerStoreTransferExpr');
-  const box = { COMPOSER_SUBMIT_CONFIRM_ATTEMPTS: 60, COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS: 250 };
-  vm.createContext(box);
-  vm.runInContext(fnSrc + '\nthis.expr = composerStoreTransferExpr;', box);
-  return box.expr;
-}
-function composerSender(page) {
-  const exprFn = composerExpr();
-  const fnSrc = slice(daemonSource, 'async function sendStashToComposer(record) {', '// 读取当前会话输入框纯文本', 'sendStashToComposer');
-  const calls = { evaluate: 0, insertText: 0, mouseClick: 0, beforeSubmit: 0 };
-  const box = {
-    cdp: { connected: true, targetUrl: 'sandbox' }, PROFILE: { id: 'workbuddy-cn' },
-    COMPOSER_SUBMIT_CONFIRM_ATTEMPTS: 60, COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS: 250,
-    log: () => {}, waitAiIdle: async () => true,
-    cdpMouseClick: async () => { calls.mouseClick += 1; throw new Error('旧链路鼠标点击不应执行'); },
-    cdpSend: async (method, params) => {
-      if (method !== 'Runtime.evaluate') { calls.insertText += 1; throw new Error('旧链路 CDP 指令不应执行: ' + method); }
-      calls.evaluate += 1;
-      return { result: { value: await vm.runInContext(params.expression, page.sandbox) } };
-    },
-  };
-  vm.createContext(box);
-  box.composerStoreTransferExpr = exprFn;
-  vm.runInContext(fnSrc + '\nthis.sendStashToComposer = sendStashToComposer;', box);
-  return {
-    calls,
-    send(record) {
-      if (record && typeof record.beforeSubmit === 'function') {
-        const userBefore = record.beforeSubmit;
-        record = { ...record, beforeSubmit: async () => { calls.beforeSubmit += 1; return userBefore(); } };
-      }
-      return box.sendStashToComposer(record);
-    },
-  };
-}
-
-test('新版输入框：填入写官方 store，立即发送调用官方 send，同文本 DOM 未同步时对账', async () => {
-  const page = composerPage();
-  const sender = composerSender(page);
-  const filled = await sender.send({ content: { text: '第一行\n第二行', items: [] }, noSend: true });
-  assert.equal(filled.filled, true); assert.equal(filled.sent, false);
-  assert.deepEqual(page.state.calls.setText, ['第一行\n第二行']);
-  assert.equal(page.state.calls.focusAtEnd, 1); assert.equal(page.state.calls.send, 0);
-  assert.equal(sender.calls.insertText + sender.calls.mouseClick, 0);
-  const sentPage = composerPage();
-  const sent = await composerSender(sentPage).send({ content: { text: '立即发送测试', items: [] } });
-  assert.equal(sent.sent, true); assert.equal(sentPage.state.calls.setText[0], '立即发送测试');
-  assert.equal(sentPage.state.calls.send, 1); assert.equal(sentPage.state.blocks.length, 0);
-  assert.equal(sentPage.window.__wbsComposerTransfer, undefined);
-  const stale = composerPage({ blocks: [{ type: 'text', text: '同一段灵感' }], staleSameText: true, domText: '' });
-  const reconciled = await composerSender(stale).send({ content: { text: '同一段灵感', items: [] }, noSend: true });
-  assert.equal(reconciled.filled, true); assert.equal(stale.state.domText, '同一段灵感');
-  assert.ok(stale.state.calls.clear >= 1);
-  assert.deepEqual(stale.state.calls.setText, ['同一段灵感', '同一段灵感']);
-});
-test('新版输入框：提交钩子与草稿保护、失败不报发送成功、无 store 标记回退', async () => {
-  const page = composerPage();
-  const sender = composerSender(page);
-  let flag = false;
-  await sender.send({
-    content: { text: '发送顺序', items: [] },
-    beforeSubmit: () => { flag = true; assert.equal(page.state.calls.send, 0); },
-  });
-  assert.equal(flag, true); assert.equal(sender.calls.beforeSubmit, 1); assert.equal(page.state.calls.send, 1);
-  const mutated = composerPage();
-  await assert.rejects(
-    () => composerSender(mutated).send({
-      content: { text: '原始内容', items: [] },
-      beforeSubmit: () => { mutated.state.blocks = [{ type: 'text', text: '被用户改写' }]; },
-    }),
-    /输入框内容已变化 未发送/,
-  );
-  assert.equal(mutated.state.calls.send, 0);
-  const occupied = composerPage({ blocks: [{ type: 'text', text: '用户草稿' }] });
-  await assert.rejects(
-    () => composerSender(occupied).send({ content: { text: '新内容', items: [] }, requireEmpty: true }),
-    /会话输入框非空 未覆盖草稿 未发送/,
-  );
-  assert.equal(occupied.state.calls.setText.length, 0);
-  const cleared = composerPage({ blocks: [{ type: 'text', text: '旧草稿' }] });
-  const result = await composerSender(cleared).send({ content: { text: '', items: [] }, noSend: true, allowEmpty: true });
-  assert.equal(result.filled, true); assert.equal(cleared.state.calls.clear, 1); assert.equal(cleared.state.blocks.length, 0);
-  for (const [label, sendHandler, pattern] of [
-    ['reject', async () => { throw new Error('host-rejected'); }, /host-rejected/],
-    ['ok:false', async () => ({ ok: false, reason: 'before-send-rejected' }), /before-send-rejected/],
-    ['未清空', async () => ({ ok: true }), /输入框仍有内容 未确认发送 不会自动重发/],
-  ]) {
-    const failed = composerPage({ sendHandler });
-    await assert.rejects(() => composerSender(failed).send({ content: { text: '会失败的内容', items: [] } }), pattern, label);
-    assert.equal(failed.state.calls.send, 1, label); assert.ok(failed.state.blocks.length > 0, label);
-  }
-  const noStore = composerPage({ storeFound: false });
-  assert.equal((await vm.runInContext(composerExpr()('fill', '文本', {}), noStore.sandbox)).unavailable, true);
 });

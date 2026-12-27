@@ -41,7 +41,7 @@ const OPTIONAL_RUNTIME_FILES = new Set();
 // release/windows/scripts 是 Windows 打包前的暂存树，必须与 scripts/ 源码逐字节一致。
 // 曾经出现暂存副本落后于源码（relaunch 脚本缺少工作区复用修复），用暂存树打出的包
 // 会退回旧行为，而源码测试全绿，很难发现。这里显式比对，漂移直接失败。
-const STAGED_MIRROR_FILES = ['relaunch-with-cdp.sh', 'relaunch-with-cdp-linux.sh'];
+const STAGED_MIRROR_FILES = [];
 
 function read(file) {
   return fs.readFileSync(path.join(ROOT, file), 'utf8');
@@ -171,7 +171,7 @@ function checkBuildMatrix(options = {}) {
   if (new Set(allAssets).size !== allAssets.length) errors.push('发布资产名重复');
 
   const runtimeFiles = new Set(profiles.BUILD_RUNTIME_FILES || []);
-  for (const required of ['daemon.js', 'inject.js', 'profiles.js', 'update-service.js', 'renderer-api-bridge.js']) {
+  for (const required of ['daemon.js', 'inject.js', 'profiles.js', 'update-service.js']) {
     if (!runtimeFiles.has(required)) errors.push(`BUILD_RUNTIME_FILES 缺少 ${required}`);
   }
   for (const entry of ['daemon.js', 'inject.js', 'update-service.js']) {
@@ -201,7 +201,7 @@ function checkBuildMatrix(options = {}) {
   for (const marker of ['*.deb', '*.dmg']) {
     if (!workflow.includes(marker)) errors.push(`发布流程必须上传/发布 ${marker} 资产`);
   }
-  for (const required of ['apply-update.sh', 'install.sh', 'relaunch-with-cdp.sh', 'uninstall.sh']) {
+  for (const required of ['apply-update.sh', 'install.sh', 'uninstall.sh']) {
     if (!runtimeFiles.has(required)) errors.push(`BUILD_RUNTIME_FILES 缺少 macOS 运行脚本 ${required}`);
   }
   // release/ 不入库：CI 的 verify 在构建前没有暂存树，打包脚本会从源码重新生成。

@@ -10,7 +10,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 const {
   receiveSessionUpload, writeSessionTransfer, writeLegacySessionTransfer, readSessionTransfer,
-  createSessionExportJobs, isSessionRecordArchivePath, MAX_SESSION_UPLOAD_BYTES, MAX_DECOMPRESSED_BYTES,
+  createSessionExportJobs, isSessionRecordArchivePath, MAX_SESSION_EXPORT_BYTES, MAX_SESSION_UPLOAD_BYTES, MAX_DECOMPRESSED_BYTES,
 } = require('../session-transfer.js');
 const { remapSessionArchivePath, openEncryptedExport } = require('../secure-transfer.js');
 const root = path.join(__dirname, '..', '..');
@@ -54,7 +54,12 @@ function touch(file, data = '') {
 }
 test('chunked 上传按累计字节拦截上限、中止请求且不留半成品', async (t) => {
   const dir = temporaryDir(t);
-  assert.deepEqual([MAX_SESSION_UPLOAD_BYTES, MAX_DECOMPRESSED_BYTES], [256 * 1024 * 1024, 512 * 1024 * 1024]);
+  const GB = 1024 * 1024 * 1024;
+  assert.deepEqual([MAX_SESSION_EXPORT_BYTES, MAX_SESSION_UPLOAD_BYTES, MAX_DECOMPRESSED_BYTES], [GB, GB, GB]);
+  assert.match(daemonSource, /: 100 \* 1024 \* 1024;/, '自动同步保持 100MB');
+  assert.match(daemonSource, /\) : 100000;/, '手动导出文件数配套 1GB');
+  assert.match(daemonSource, /const MAX_READ_BODY_BYTES = 1024 \* 1024 \* 1024;/);
+  assert.ok(daemonSource.includes('旧版 JSON 备份不能超过 1 GB'));
   const meta = metadataFrame({ password: 'pw' });
   const over = fakeRequest([meta, Buffer.alloc(60), Buffer.alloc(60)]);
   await assert.rejects(receiveSessionUpload(over, dir, { maxBytes: 64 }),
@@ -109,14 +114,14 @@ test('元数据帧计入解压上限，解压与磁盘预留不足均拒绝并�
   const spaceFile = path.join(dir, 'space.wds');
   await writeSessionTransfer(spaceFile, [sessionFixture(dir, 'sess-space', 32)], 'pw');
   const originalStatfs = fs.promises.statfs;
-  let freeBytes = 100 * 1024 * 1024;
+  let freeBytes = 600 * 1024 * 1024;
   fs.promises.statfs = async () => ({ bsize: 4096, bavail: Math.floor(freeBytes / 4096) });
   try {
     const blocked = path.join(dir, 'st-space');
     await assert.rejects(readSessionTransfer(spaceFile, 'pw', blocked), { code: 'SESSION_ARCHIVE_NO_SPACE', statusCode: 507 });
     assert.equal(fs.existsSync(blocked), false);
     assert.equal((await readSessionTransfer(spaceFile, 'pw', path.join(dir, 'st-small'), { maxDecompressedBytes: 1024 })).sessions.length, 1);
-    freeBytes = 600 * 1024 * 1024;
+    freeBytes = 2 * 1024 * 1024 * 1024;
     assert.equal((await readSessionTransfer(spaceFile, 'pw', path.join(dir, 'st-ok'))).sessions.length, 1);
   } finally {
     fs.promises.statfs = originalStatfs;
@@ -199,12 +204,12 @@ test('导入对 null 或畸形归档元数据抛固定中文错误而非 TypeErr
   }
 });
 
-function collectSandbox(codeBuddyFiles) {
+function collectSandbox(codeBuddyFiles, maxFiles = 100000) {
   const start = daemonSource.indexOf('function archiveRelativePath(wbHome, target) {');
   const end = daemonSource.indexOf('function ensureArchiveParentNoFollow', start);
   assert.ok(start > 0 && end > start);
   const sandbox = {
-    fs, path, codeBuddyFiles, remapSessionArchivePath, isSessionRecordArchivePath, MAX_SESSION_EXPORT_FILES: 20000,
+    fs, path, codeBuddyFiles, remapSessionArchivePath, isSessionRecordArchivePath, MAX_SESSION_EXPORT_FILES: maxFiles,
     isValidSessionId: (id) => /^[A-Za-z0-9_-]{1,200}$/.test(String(id)),
   };
   vm.createContext(sandbox);
@@ -255,4 +260,74 @@ test('会话导出对话框允许无密码，映射不含附件与旧版密码�
   const openBody = JSON.parse(calls.api[0].init.body); assert.deepEqual([openBody.passwordless, openBody.withoutAttachments], [true, true]);
   await modal.onConfirm('', ['s1'], { format: 'legacy' });
   assert.equal(JSON.parse(calls.api[1].init.body).passwordless, false);
+});
+
+test('附件超过上限时导出降级为仅会话记录并给出提示', async (t) => {
+  const home = temporaryDir(t);
+  const id = 'sess-many-attachments';
+  touch(path.join(home, 'projects', 'p1', id + '.jsonl'), '{"type":"user"}\n');
+  for (let i = 0; i < 5; i++) touch(path.join(home, 'projects', 'p1', id, 'att-' + i + '.bin'), 'x');
+  const start = daemonSource.indexOf('async function prepareSessionExport(ids, options = {}) {');
+  const end = daemonSource.indexOf('async function exportSessions(', start);
+  assert.ok(start > 0 && end > start);
+  const sandbox = {
+    MAX_SESSION_EXPORT_FILES: 2,
+    SESSION_COPY_COLUMNS: ['id', 'user_id'],
+    PROFILE: { dataRoot: home },
+    normalizeSessionIdBatch: (ids) => (Array.isArray(ids) ? ids.map(String) : []),
+    sqlPlaceholders: (arr) => arr.map(() => '?').join(','),
+    sqliteQuery: async () => [{ id, user_id: 'u1' }],
+    collectSessionArchiveFiles: collectSandbox(null, 2).collectSessionArchiveFiles,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(daemonSource.slice(start, end) + '\nthis.prepareSessionExport = prepareSessionExport;', sandbox);
+  const sessions = await sandbox.prepareSessionExport([id], {});
+  assert.equal(sessions.length, 1);
+  assert.deepEqual(Array.from(sessions[0].files, (entry) => entry.path), ['projects/p1/' + id + '.jsonl']);
+  assert.match(sessions.warning, /2 个 已改为仅导出会话记录/);
+});
+
+test('后台导出任务把附件降级提示写入 job.warning', async (t) => {
+  const dir = temporaryDir(t);
+  const jobs = createSessionExportJobs({
+    prepare: async () => Object.assign([{ record: { id: 's1' }, files: [] }], { warning: '附件文件超过上限 已改为仅导出会话记录' }),
+    directory: () => dir,
+    brand: 'Test',
+    write: async (file) => { fs.writeFileSync(file, 'ok'); },
+  });
+  jobs.start(['s1'], 'pw');
+  const done = await jobs.wait();
+  assert.equal(done.status, 'completed');
+  assert.match(done.warning, /仅导出会话记录/);
+  assert.equal(done.withoutAttachments, true);
+});
+
+test('导出进度弹窗展示附件降级提示', () => {
+  const source = fs.readFileSync(path.join(root, 'scripts', 'inject.js'), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const start = source.indexOf('function renderSessionExport(job) {');
+  const end = source.indexOf('function dismissSessionExport()', start);
+  assert.ok(start > 0 && end > start);
+  const detail = { textContent: '' };
+  const button = { disabled: false };
+  const card = {
+    hidden: false,
+    querySelector: (selector) => selector === '[data-export-detail]' ? detail :
+      selector === '#wbs-sess-export' ? button : { textContent: '', hidden: false, disabled: false, classList: { toggle() {} }, focus() {} },
+  };
+  const sandbox = {
+    sessionsState: { exportModal: card }, sessionsPane: { querySelector: () => button },
+    setBuildTimeout() {}, wbsTranslateString: (s) => s, WBS_LANGUAGE: 'zh', sessionCopySizeText: () => '', alive: true,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source.slice(start, end) + '\nthis.renderSessionExport = renderSessionExport;', sandbox);
+  sandbox.renderSessionExport({ status: 'completed', running: false, file: 'out.wds', warning: '附件文件超过 20000 个 已改为仅导出会话记录' });
+  assert.equal(detail.textContent, 'out.wds 附件文件超过 20000 个 已改为仅导出会话记录');
+});
+
+test('新版导出超过体积上限时明确报错并清理半成品', async (t) => {
+  const dir = temporaryDir(t);
+  const file = path.join(dir, 'out.wds');
+  await assert.rejects(writeSessionTransfer(file, [sessionFixture(dir, 's1', 16 * 1024 * 1024 + 1)], 'pw-123456', { maxBytes: 16 * 1024 * 1024 }),
+    /会话超过 16MB 上限 请勾选不含附件或拆分导出/);
+  assert.equal(fs.existsSync(file), false);
 });

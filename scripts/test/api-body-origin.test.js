@@ -10,7 +10,6 @@ const { EventEmitter } = require('node:events');
 
 const daemon = fs.readFileSync(path.join(__dirname, '..', '..', 'scripts', 'daemon.js'), 'utf8')
   .replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-const { VIDEO_MAX_BYTES } = require('../wallpaper-video.js');
 const fakeResponse = () => ({
   writableEnded: false, headersSent: false, status: 0, body: '',
   writeHead(code) { this.status = code; this.headersSent = true; },
@@ -25,7 +24,7 @@ function bodySandbox() {
   const sandbox = { Buffer, setImmediate };
   vm.createContext(sandbox);
   vm.runInContext(
-    'const VIDEO_MAX_BYTES = ' + VIDEO_MAX_BYTES + ';\n' + daemon.slice(start, readEnd) + '\n' + daemon.slice(jsonStart, jsonEnd) +
+    daemon.slice(start, readEnd) + '\n' + daemon.slice(jsonStart, jsonEnd) +
     '\nthis.readBody = readBody; this.bodyLimitForPath = bodyLimitForPath; this.rejectOversizedBody = rejectOversizedBody;' +
     '\nthis.MAX_API_BODY_BYTES = MAX_API_BODY_BYTES; this.MAX_READ_BODY_BYTES = MAX_READ_BODY_BYTES;',
     sandbox
@@ -34,7 +33,7 @@ function bodySandbox() {
 }
 function runBodyPrecheck(sandbox, pathname, declaredBytes) {
   const start = daemon.indexOf("const declaredBodyBytes = Number(req.headers['content-length'] || 0);");
-  const end = daemon.indexOf("\n  if (req.method === 'POST' && p === '/api/inject')", start);
+  const end = daemon.indexOf("\n  // 自定义头像 → 程序图标（ico/icns + 快捷方式/桌面条目）", start);
   assert.ok(start > 0 && end > start);
   const res = fakeResponse(), state = { destroyed: 0 };
   sandbox.p = pathname;
@@ -71,13 +70,12 @@ test('chunked 请求累计字节超限返回 413 并断开连接', async () => {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(destroyed, 1);
 });
-test('上传路由上限：会话导入 256MB、视频 128MB、壁纸 16MB，其余 8MB', () => {
+test('上传路由上限：会话导入 1GB、壁纸 16MB，其余 8MB', () => {
   const sandbox = bodySandbox();
   const MB = 1024 * 1024;
-  assert.deepEqual([sandbox.MAX_API_BODY_BYTES, sandbox.MAX_READ_BODY_BYTES], [8 * MB, 256 * MB]);
+  assert.deepEqual([sandbox.MAX_API_BODY_BYTES, sandbox.MAX_READ_BODY_BYTES], [8 * MB, 1024 * MB]);
   for (const [pathname, expected] of [
-    ['/api/status', 8 * MB], ['/api/sessions/import', 256 * MB], ['/api/sessions/import/', 8 * MB],
-    ['/api/theme-video/upload', 128 * MB], ['/api/theme-video/upload?x=1', 8 * MB],
+    ['/api/status', 8 * MB], ['/api/sessions/import', 1024 * MB], ['/api/sessions/import/', 8 * MB],
     ['/api/custom-wallpapers', 16 * MB], ['/api/custom-wallpapers/', 8 * MB], ['/api/backup/import', 8 * MB],
   ]) assert.equal(sandbox.bodyLimitForPath(pathname), expected, pathname);
   assert.match(daemon, /req\.__wbsBodyLimit = bodyLimitForPath\(p\);/);
@@ -85,7 +83,7 @@ test('上传路由上限：会话导入 256MB、视频 128MB、壁纸 16MB，其
 test('入口 content-length 预检按真实路由放行大请求，普通 API 返回 413', async () => {
   const sandbox = bodySandbox();
   const MB = 1024 * 1024;
-  for (const [pathname, bytes] of [['/api/theme-video/upload', 20 * MB], ['/api/custom-wallpapers', 10 * MB], ['/api/sessions/import', 20 * MB]]) {
+  for (const [pathname, bytes] of [['/api/custom-wallpapers', 10 * MB], ['/api/sessions/import', 20 * MB]]) {
     const result = runBodyPrecheck(sandbox, pathname, bytes);
     assert.deepEqual([result.status, result.destroyed], [0, 0], pathname);
   }

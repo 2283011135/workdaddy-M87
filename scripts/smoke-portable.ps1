@@ -262,40 +262,20 @@ foreach ($product in $products) {
     $status = Wait-SmokeStatus $uiPort $StartupTimeoutSeconds
     if ($status -and $status.ok -eq $true -and $status.profile.id -eq $profileId) {
       $result.status = 'ok'
-      if ($status.cdp.connected -eq $true) {
-        $wsModule = Join-Path $appDir 'scripts/node_modules/ws'
-        $result.panel = 'not-found'
-        # /api/inject 现在要求 token（无 Origin 也不例外），必须带当前实例的凭证。
-        $injectHeaders = @{}
-        $tokenFile = Join-Path $dataDir '.api-token'
-        if (Test-Path -LiteralPath $tokenFile) {
-          $token = Get-Content -LiteralPath $tokenFile -Raw -ErrorAction SilentlyContinue
-          if ($token) { $injectHeaders['X-WorkDaddy-Token'] = $token.Trim() }
+      # 独立应用模式：面板由守护进程直接提供，携带数据目录里的面板票据请求 /panel。
+      $result.panel = 'not-found'
+      try {
+        $panelUri = "http://127.0.0.1:{0}/panel" -f $uiPort
+        $ticketFile = Join-Path $dataDir '.panel-ticket'
+        if (Test-Path -LiteralPath $ticketFile) {
+          $ticket = (Get-Content -LiteralPath $ticketFile -Raw).Trim()
+          if ($ticket) { $panelUri += '?ticket=' + [uri]::EscapeDataString($ticket) }
         }
-        for ($attempt = 0; $attempt -lt 3; $attempt++) {
-          try {
-            Invoke-WebRequest -Uri ("http://127.0.0.1:{0}/api/inject" -f $uiPort) -Method POST -Headers $injectHeaders -UseBasicParsing -TimeoutSec 30 | Out-Null
-          } catch {}
-          if ((Test-Path -LiteralPath $node) -and (Test-Path -LiteralPath $wsModule)) {
-            $output = & $node $cdpScript $cdpPort $wsModule 2>$null | Select-Object -Last 1
-            if ($output) {
-              $check = $output | ConvertFrom-Json
-              if ($check.mounted -eq $true) {
-                $result.panel = 'ok'
-                break
-              }
-              if ($check.skipped -eq $true) {
-                $result.panel = 'skip-no-page'
-                break
-              }
-            }
-          }
-          Start-Sleep -Seconds 2
+        $panelResponse = Invoke-WebRequest -Uri $panelUri -UseBasicParsing -TimeoutSec 30
+        if ($panelResponse.StatusCode -eq 200 -and $panelResponse.Content -and $panelResponse.Content.Length -gt 10000 -and $panelResponse.Content.Contains('wbs-root')) {
+          $result.panel = 'ok'
         }
-      } else {
-        # CI 没有安装客户端时 CDP 不可达，只验证服务端；面板检查记录为跳过。
-        $result.panel = 'skip-no-renderer'
-      }
+      } catch {}
     } else {
       # 失败时把启动器 / watchdog / daemon 的日志尾部打到 CI 输出里，
       # 否则只剩一行 status=fail，无法判断是没启动、启动报错还是端口不对。

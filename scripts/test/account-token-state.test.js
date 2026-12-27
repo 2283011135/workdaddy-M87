@@ -120,6 +120,40 @@ test('旧版本拒绝记录缺少凭据指纹时，签名变化也保守保持�
   assert.equal(sandbox.persistedAccountRejection('uid-old', 'new-sig'), null, '显式新登录/清除记录后才解除');
 });
 
+test('旧版无感登录签发且从未被客户端换发的凭据按已吊销处理，换发或重新登录后自动解除', (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'uid-legacy.info');
+  // notBeforePolicy 只有旧版无感登录入库函数会写；签发时间等于认证时间说明此后从未被换发。
+  const jwt = (iat, authTime) => `h.${Buffer.from(JSON.stringify({ iat, auth_time: authTime }), 'utf8').toString('base64')}.s`;
+  const write = (auth) => fs.writeFileSync(file, JSON.stringify({ account: { uid: 'uid-legacy' }, auth }));
+  let signature = 'sig-1';
+  write({ accessToken: jwt(1000, 1000), refreshToken: 'refresh-legacy', notBeforePolicy: 0 });
+  const sandbox = {
+    fs, crypto: require('node:crypto'), Buffer, JSON, String, Date,
+    loadTokenRefreshState: () => ({ accounts: {} }),
+    saveTokenRefreshState: () => {},
+    accountBackupFile: () => file,
+    accountBackupSignature: () => signature,
+    wdCompatDecryptAuthJson: (value) => value,
+    redactDiagnosticText: (value) => String(value || ''),
+    log: () => {},
+  };
+  sliceSandbox('/* [account-token-state] begin', '/* [account-token-state] end */', sandbox, '');
+  const rejection = sandbox.persistedAccountRejection('uid-legacy', 'sig-1');
+  assert.equal(rejection.authRejected, true);
+  assert.equal(rejection.rejectedReason, 'seamless-unbound');
+  assert.equal(rejection.rejectedAt, null, '没有真正发起过换发，不显示吊销时间');
+
+  // 备份换成客户端重新登录的链：没有该字段，签名变化后自动恢复可用。
+  signature = 'sig-2';
+  write({ accessToken: jwt(5000, 1000), refreshToken: 'refresh-new' });
+  assert.equal(sandbox.persistedAccountRejection('uid-legacy', 'sig-2'), null);
+  // 字段还在但令牌已被客户端换发过（签发时间晚于认证时间）：这条链已由客户端接手。
+  signature = 'sig-3';
+  write({ accessToken: jwt(5000, 1000), refreshToken: 'refresh-rotated', notBeforePolicy: 0 });
+  assert.equal(sandbox.persistedAccountRejection('uid-legacy', 'sig-3'), null);
+});
+
 function refreshSandbox(initialRejection, extra) {
   const start = daemonSource.indexOf('async function performAccountTokenRefresh(uid, options) {');
   const end = daemonSource.indexOf('async function refreshAllAccountTokensOnPanelOpen() {');
@@ -218,6 +252,22 @@ test('换发安全边界：新签名只允许刷新一次，401 重新标记；�
 });
 
 const ctxFileHolder = { value: '' };
+
+test('宿主登出标记生效且登录文件已删除时不再重放备份 refresh token', async (t) => {
+  const ctx = refreshSandbox(null, {
+    liveSessionPath: () => path.join(os.tmpdir(), `wbs-host-logged-out-${process.pid}-missing.info`),
+    isLogoutMarkerActive: () => true,
+  });
+  t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
+  for (const options of [{}, { force: true }, { dailyKeepalive: true }]) {
+    const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', options);
+    assert.equal(result.skipped, true);
+    assert.equal(result.reason, 'host-logged-out');
+    assert.equal(result.rejected, false, '宿主登出不是服务端吊销结论，不写死拒绝标记');
+  }
+  assert.equal(ctx.refreshCalls.length, 0, '宿主登出后不得再发换发请求');
+  assert.equal(ctx.marked.length, 0);
+});
 
 function keepaliveSandbox(refreshImpl) {
   const start = daemonSource.indexOf('async function refreshAllAccountTokensOnPanelOpen() {');

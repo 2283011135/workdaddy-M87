@@ -253,7 +253,6 @@ test('空壳清理：索引不完整时跳过未索引会话，完整索引下�
 });
 
 test('daemon 与面板接线：记录、清理、回收站到期删除与 CodeDaddy 直接删除', () => {
-  assert.match(daemonSource, /automationSessionRetention\.recordSession\(DATA_DIR/);
   assert.match(daemonSource, /markRunResult\(DATA_DIR, \{ taskId: task\.id, runId: id, status: run\.status \}\)/);
   assert.match(daemonSource, /reconcileRunning\(DATA_DIR\)/); assert.match(daemonSource, /pruneAutomationSessionsForTask\(task\.id/);
   assert.match(daemonSource, /p === '\/api\/automations\/session-retention'/); assert.match(daemonSource, /p === '\/api\/sessions\/cleanup-empty'/);

@@ -53,7 +53,7 @@
   color-scheme: light;
 }
 
-:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id="cyber-purple"], html[data-wbs-theme-id="nebula"], body[data-vscode-theme-name*="dark" i]) :is(.wbs-session-usage-popover, .wbs-usage-slider-config, .wbs-usage-model-menu) {
+:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id$="-dark"], html[data-wbs-theme-id="nebula"], html[data-wbs-theme-id$="-dark"], body[data-vscode-theme-name*="dark" i]) :is(.wbs-session-usage-popover, .wbs-usage-slider-config, .wbs-usage-model-menu) {
   --wbs-ui-accent-ink: var(--wbs-ui-accent);
   --wbs-ui-shadow: 0 2px 6px rgba(0, 0, 0, .22), 0 20px 44px -18px rgba(0, 0, 0, .62);
   color-scheme: dark;
@@ -62,24 +62,24 @@
 /* 显示内容（显示 | 隐藏 双框）与打开方式的深浅色适配。
    浅色是「淡底框 + 白卡片」，深色换成「白 4.5% 薄底 + 白 6% 卡片」，
    不能直接用宿主 --wb-bg-popover，深色下那块白底就是一块刺眼的亮片。 */
-:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id="cyber-purple"], html[data-wbs-theme-id="nebula"], body[data-vscode-theme-name*="dark" i]) .wbs-usage-transfer-col {
+:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id$="-dark"], html[data-wbs-theme-id="nebula"], html[data-wbs-theme-id$="-dark"], body[data-vscode-theme-name*="dark" i]) .wbs-usage-transfer-col {
   border-color: rgba(255, 255, 255, .07);
   background: rgba(255, 255, 255, .035);
 }
-:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id="cyber-purple"], html[data-wbs-theme-id="nebula"], body[data-vscode-theme-name*="dark" i]) .wbs-usage-transfer-item {
+:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id$="-dark"], html[data-wbs-theme-id="nebula"], html[data-wbs-theme-id$="-dark"], body[data-vscode-theme-name*="dark" i]) .wbs-usage-transfer-item {
   background: rgba(255, 255, 255, .07);
   box-shadow: none;
 }
-:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id="cyber-purple"], html[data-wbs-theme-id="nebula"], body[data-vscode-theme-name*="dark" i]) [data-usage-transfer="off"] .wbs-usage-transfer-item {
+:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id$="-dark"], html[data-wbs-theme-id="nebula"], html[data-wbs-theme-id$="-dark"], body[data-vscode-theme-name*="dark" i]) [data-usage-transfer="off"] .wbs-usage-transfer-item {
   background: transparent;
   color: rgba(255, 255, 255, .46);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .08);
 }
-:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id="cyber-purple"], html[data-wbs-theme-id="nebula"], body[data-vscode-theme-name*="dark" i]) .wbs-usage-mode-seg {
+:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id$="-dark"], html[data-wbs-theme-id="nebula"], html[data-wbs-theme-id$="-dark"], body[data-vscode-theme-name*="dark" i]) .wbs-usage-mode-seg {
   background: rgba(255, 255, 255, .05);
   box-shadow: none;
 }
-:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id="cyber-purple"], html[data-wbs-theme-id="nebula"], body[data-vscode-theme-name*="dark" i]) .wbs-usage-model-pick-tag {
+:is(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id$="-dark"], html[data-wbs-theme-id="nebula"], html[data-wbs-theme-id$="-dark"], body[data-vscode-theme-name*="dark" i]) .wbs-usage-model-pick-tag {
   opacity: .9;
 }
 
@@ -100,8 +100,8 @@
   font-size: 12px;
   line-height: 1.45;
   box-shadow: var(--wbs-ui-shadow);
-  backdrop-filter: blur(20px) saturate(1.08);
-  -webkit-backdrop-filter: blur(20px) saturate(1.08);
+  backdrop-filter: blur(16px) saturate(1.08);
+  -webkit-backdrop-filter: blur(16px) saturate(1.08);
   transition: border-color .18s ease, box-shadow .18s ease, background-color .18s ease;
 }
 .wbs-session-usage-popover.wbs-session-usage-popover::before {
@@ -1421,7 +1421,7 @@ html[data-wbs-language="en"] .wbs-session-usage-popover .wbs-session-usage-legen
 }
 /* 深色不是把浅色加深，而是换一套层级：弹层靠更实的底色和 1px 亮边分离，
    阴影只负责压住背后的正文。:where 让状态规则（hover / 钉住）始终能覆盖。 */
-:where(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id="nebula"], body[data-vscode-theme-name*="dark" i]) .wbs-message-usage.wbs-message-usage {
+:where(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id="nebula"], html[data-wbs-theme-id$="-dark"], body[data-vscode-theme-name*="dark" i]) .wbs-message-usage.wbs-message-usage {
   --wbs-message-muted: rgba(235, 236, 240, .68);
   --wbs-message-ink: var(--wbs-message-accent);
   --wbs-card-pop-border: color-mix(in srgb, var(--wbs-message-accent) 30%, rgba(255, 255, 255, .1));
@@ -1431,7 +1431,7 @@ html[data-wbs-language="en"] .wbs-session-usage-popover .wbs-session-usage-legen
   background: linear-gradient(135deg, color-mix(in srgb, var(--wbs-message-accent) 8%, transparent), transparent 62%), var(--wb-bg-popover, #202126);
   color: var(--wb-color-text-primary, #f2f3f5);
 }
-:where(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id="nebula"], body[data-vscode-theme-name*="dark" i]) .wbs-message-usage .wbs-message-usage-model-head {
+:where(html[data-theme="dark"], html.cb-dark, html[data-wbs-theme-id="dark"], html[data-wbs-theme-id="nebula"], html[data-wbs-theme-id$="-dark"], body[data-vscode-theme-name*="dark" i]) .wbs-message-usage .wbs-message-usage-model-head {
   background: color-mix(in srgb, var(--wbs-message-accent) 9%, rgba(255, 255, 255, .04));
 }
 

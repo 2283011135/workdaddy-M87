@@ -223,19 +223,13 @@ test('官方 CLI 主动退出标记：不算持有者、自动同步不登回，
   assert.equal(fs.existsSync(file + '.logged-out'), false);
 });
 
-test('切换前停止当前账号对话：点击停止生成、等消失，停不下来拒绝切换', async () => {
+test('切换前停止当前账号对话：独立应用无可注入窗口直接放行', async () => {
   const blockSource = block('codebuddy-switch-guard');
-  const make = (evaluate) => { const logs = []; const sandbox = { PROFILE: { kind: 'codebuddy' }, fs, path, JSON, String, Number, Object, Array, Date, Promise, Math, process, activeIdePages: () => [{ id: 'wb-1' }], ideSend: async () => evaluate(), waitMs: async () => {}, log: (line) => logs.push(line) }; vm.runInNewContext(blockSource, sandbox); return { sandbox, logs }; };
-  const expression = make(() => null).sandbox.codeBuddyStopGenerationExpression();
-  assert.match(expression, /cr-send-button--stop/); assert.match(expression, /\.agents-split-pane\[data-conversation-id\]/); assert.match(expression, /\.wbs-root/, '排除 WorkDaddy 注入面板里的停止按钮');
-  const stops = [{ busy: 1, clicked: 1 }, { busy: 0, clicked: 0 }]; let index = 0;
-  const ok = make(() => ({ result: { value: stops[Math.min(index++, stops.length - 1)] } }));
-  const result = await ok.sandbox.stopActiveCodeBuddyConversations('account-switch', { intervalMs: 1, maxAttempts: 4 });
-  assert.equal(result.stopped, true); assert.equal(result.clicked, 1); assert.match(ok.logs.join('\n'), /切换前已停止当前账号进行中的对话/);
-  const stuck = make(() => ({ result: { value: { busy: 1, clicked: 0 } } }));
-  await assert.rejects(() => stuck.sandbox.stopActiveCodeBuddyConversations('account-switch', { intervalMs: 1, maxAttempts: 3 }), (error) => error && error.code === 'ACCOUNT_CONVERSATION_RUNNING');
-  const wb = make(() => { throw new Error('should not evaluate'); }); wb.sandbox.PROFILE = { kind: 'workbuddy' };
-  const skipped = await wb.sandbox.stopActiveCodeBuddyConversations('account-switch'); assert.equal(skipped.stopped, true); assert.equal(skipped.pages, 0);
+  const sandbox = { PROFILE: { kind: 'codebuddy' }, log: () => {} };
+  vm.runInNewContext(blockSource, sandbox);
+  const skipped = await sandbox.stopActiveCodeBuddyConversations('account-switch');
+  assert.deepEqual({ ...skipped }, { stopped: true, pages: 0, clicked: 0 });
+  assert.ok(!/activeIdePages|ideSend|codeBuddyStopGenerationExpression/.test(blockSource), '独立应用不再注入 IDE 页面停止生成');
 });
 
 test('切号失败后按宿主持有态对齐 CLI，读不到宿主则恢复切换前快照', async (t) => {

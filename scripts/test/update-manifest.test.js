@@ -96,6 +96,16 @@ test('generateManifestFromDir 与 CLI 入口跨目录生成清单', async (t) =>
   assert.equal(main(['--version', VERSION]), 2, '缺少 --dir 返回用法错误');
 });
 
+test('独立应用改版版本只发布完整安装包，不带轻量更新槽位', () => {
+  const names = expectedAssetNames('5.2.0.22');
+  assert.equal(manifestSlots('5.2.0.22').length, 20, '5.2.0.22 不应有 runtime 槽位');
+  assert.ok(!names.some((name) => /-Runtime-5\.2\.0\.22\.zip$/.test(name)), '旧客户端不能拿到只换脚本的轻量包');
+  assert.ok(names.includes('WorkDaddy-CN-Setup-5.2.0.22.exe'));
+  const next = manifestSlots('5.2.0.23');
+  assert.equal(next.length, 24, '后续版本恢复轻量更新槽位');
+  assert.ok(next.some((slot) => slot.slot === 'runtime'));
+});
+
 test('parseUpdateManifest 严格校验，任一槽位不合法整份拒绝', () => {
   const valid = sampleManifest();
   assert.deepEqual(parseUpdateManifest(JSON.stringify(valid)), valid);

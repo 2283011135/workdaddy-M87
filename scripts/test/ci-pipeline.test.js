@@ -158,7 +158,7 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   assert.equal(inventory.MAX_TEST_LINES, 400, '单文件测试行数上限固定为 400');
   // 基线数量必须写死：只断言 >0 时，删掉一整个测试文件仍然全绿，
   // 覆盖会静默退化。新增/删除测试文件时同步改这个数字。
-  assert.equal(result.count, 152, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
+  assert.equal(result.count, 155, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
 
   // .gitignore 必须保留白名单与临时脚本前缀，否则规则随一次提交失效。
   const ignore = read('.gitignore');
@@ -202,16 +202,17 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   }
 });
 
-test('原生启动入口先拉起后台服务再探测客户端，保证无客户端环境冒烟可验证', () => {
+test('原生启动入口先拉起后台服务再后台启动宿主，保证无客户端环境冒烟可验证', () => {
   const launcher = read('scripts/win-launcher.js');
   const start = launcher.indexOf('async function nativeStartupMain()');
   const end = launcher.indexOf('// ---------- legacy script entry ----------');
   assert.ok(start > 0 && end > start, '必须能定位 nativeStartupMain');
   const body = launcher.slice(start, end);
   const daemonAt = body.indexOf('await ensureDaemonNative(nodeBin)');
-  const discoverAt = body.indexOf('findWorkBuddyNative()');
+  const hostAt = body.indexOf('spawnHostClientInBackground()');
   assert.ok(daemonAt > 0, '原生入口必须调用 ensureDaemonNative');
-  assert.ok(discoverAt > daemonAt, '必须先启动 daemon 再探测客户端（CI 冒烟环境未安装客户端）');
+  assert.ok(hostAt > daemonAt, '必须先启动 daemon 再后台启动宿主（CI 冒烟环境未安装客户端）');
+  assert.ok(body.indexOf('openStandaloneWindow(') > hostAt, '最后打开独立应用窗口');
 });
 
 test('macOS 单作业固定 Intel runner 并复用运行时缓存，避免 arm64 队列耗尽与最高压缩', () => {

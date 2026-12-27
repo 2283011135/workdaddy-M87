@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
   [string]$OutputPath = '',
   [string]$GoPath = ''
@@ -35,24 +35,32 @@ if ([int]$matches.major -lt 1 -or ([int]$matches.major -eq 1 -and [int]$matches.
 
 $outputDir = Split-Path -Parent $OutputPath
 New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
-# 必须用目录模式（GO111MODULE=off + 包目录）编译，不能传 main.go：
-# 传 .go 文件走的是「文件列表」模式，会静默忽略同目录的 rsrc.syso，
-# 打出来的 EXE 就没有图标。与 scripts/build-win-zip.sh 的编译方式保持一致。
+# 必须用包目录模式编译，不能传 main.go：文件列表模式会静默忽略同目录的 rsrc.syso，
+# 打出来的 EXE 就没有图标。依赖已 vendor 到 scripts/windows-native/vendor（WebView2 绑定），
+# 离线可构建。与 scripts/build-win-zip.sh 的编译方式保持一致。
 if (-not (Test-Path -LiteralPath (Join-Path $packageDir 'rsrc.syso') -PathType Leaf)) {
   throw "Missing rsrc.syso in $packageDir; the launcher EXE would lose its icon."
 }
+if (-not (Test-Path -LiteralPath (Join-Path $packageDir 'vendor') -PathType Container)) {
+  throw "Missing vendor directory in $packageDir; WebView2 dependencies are required."
+}
 $env:CGO_ENABLED = '0'
-$env:GO111MODULE = 'off'
+$env:GO111MODULE = 'on'
 $env:GOOS = 'windows'
 $env:GOARCH = 'amd64'
-Push-Location -LiteralPath $repoRoot
+Push-Location -LiteralPath $packageDir
 try {
-  & $GoPath build -trimpath -ldflags '-s -w -H=windowsgui' -o $OutputPath './scripts/windows-native'
+  & $GoPath build -mod=vendor -trimpath -ldflags '-s -w -H=windowsgui' -o $OutputPath .
 } finally {
   Pop-Location
 }
 if ($LASTEXITCODE -ne 0) { throw "Native launcher build failed with exit code $LASTEXITCODE." }
 if (-not (Test-Path -LiteralPath $OutputPath -PathType Leaf) -or (Get-Item -LiteralPath $OutputPath).Length -le 0) {
   throw "Native launcher output is missing: $OutputPath"
+}
+# 独立面板只接受启动器票据：编译产物必须带票据读取与查询参数逻辑，否则面板会落在 403 提示页。
+$launcherText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($OutputPath))
+if (-not $launcherText.Contains('.panel-ticket') -or -not $launcherText.Contains('?ticket=')) {
+  throw "Native launcher is missing panel ticket support: $OutputPath"
 }
 Write-Host "Created $OutputPath"

@@ -100,7 +100,7 @@ test('便携布局没有启动桩时不被判成外来安装', (t) => {
   assert.equal(boundary.isForeignProductInstall(portable, { profileId: 'workbuddy-cn', profiles: PROFILES }), false);
 });
 
-test('daemon 接入路径自愈，启动器异常重试一次并回收固定 CDP 端口', () => {
+test('daemon 接入路径自愈，启动器走独立应用窗口且不再回收 CDP 端口', () => {
   const read = (file) => fs.readFileSync(path.join(__dirname, '..', file), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   const daemon = read('daemon.js');
   for (const expected of [
@@ -112,12 +112,7 @@ test('daemon 接入路径自愈，启动器异常重试一次并回收固定 CDP
     'WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序 登录信息未修改',
   ]) assert.ok(daemon.includes(expected), expected);
   const launcher = read('win-launcher.js');
-  assert.equal((launcher.match(/retriedAfterAbnormalExit = true/g) || []).length, 1);
-  assert.equal((launcher.match(/async function reclaimFixedCdpPort\(/g) || []).length, 1);
-  const stopped = launcher.indexOf('WorkBuddy 已运行但没有 CDP');
-  assert.ok(stopped > 0);
-  const stopAt = launcher.indexOf('await stopNativeWorkBuddy();', stopped);
-  const reclaimAt = launcher.indexOf('await reclaimFixedCdpPort();', stopped);
-  assert.ok(stopAt > 0 && reclaimAt > stopAt);
-  assert.ok(reclaimAt < launcher.indexOf('const ok = await waitForWorkBuddyCdpNative(wb)'));
+  assert.ok(launcher.includes('openStandaloneWindow('), '启动器直接打开独立应用窗口');
+  assert.ok(!launcher.includes('reclaimFixedCdpPort'), '不再回收固定 CDP 端口');
+  assert.ok(!launcher.includes('--remote-debugging-port'), '启动器不再传调试端口参数');
 });

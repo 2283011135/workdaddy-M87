@@ -13,16 +13,13 @@ function makeSandbox(overrides = {}) {
   const state = { logs: [], busySeq: [false], busyCalls: 0, codeBuddyItems: overrides.codeBuddyItems || [] };
   const sandbox = {
     PROFILE: { kind: 'workbuddy' },
-    cdp: { connected: true },
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     log: (line) => state.logs.push(line),
-    cdpSend: async () => {
+    workBuddyStandaloneSessionBusy: () => {
       state.busyCalls += 1;
       const value = state.busySeq.length > 1 ? state.busySeq.shift() : state.busySeq[0];
       if (value instanceof Error) throw value;
-      if (value === 'INVALID_RESULT') return { result: { value: null } };
-      if (value === 'EXCEPTION') return { exceptionDetails: { text: 'boom' }, result: {} };
-      return { result: { value } };
+      return value;
     },
     codeBuddyNative: { sessionItems: async () => state.codeBuddyItems.map((item) => ({ value: JSON.stringify(item) })) },
     ...overrides,
@@ -67,13 +64,10 @@ test('持续忙碌到超时报错，取消钩子尽快退出', async () => {
 });
 
 test('无法确认会话状态时立即抛错，不空等', async () => {
-  const disconnected = makeSandbox({ cdp: { connected: false } });
+  const disconnected = makeSandbox({ workBuddyStandaloneSessionBusy: undefined });
   await assert.rejects(() => disconnected.sandbox.assertSessionSyncIdle(['s1'], { timeoutMs: 100 }), /无法确认会话状态 请连接客户端后重试/);
-  for (const marker of ['INVALID_RESULT', 'EXCEPTION']) {
-    const { sandbox } = makeSandbox();
-    sandbox.cdpSend = async () => marker === 'INVALID_RESULT' ? { result: { value: null } } : { exceptionDetails: { text: 'boom' }, result: {} };
-    await assert.rejects(() => sandbox.assertSessionSyncIdle(['s1'], { timeoutMs: 100 }), /无法确认会话状态 请等待面板加载后重试/);
-  }
+  const failing = makeSandbox({ workBuddyStandaloneSessionBusy: () => { throw new Error('无法确认会话状态'); } });
+  await assert.rejects(() => failing.sandbox.assertSessionSyncIdle(['s1'], { timeoutMs: 100 }), /无法确认会话状态/);
 });
 
 test('CodeDaddy 分支同样等待与超时，非目标产品直接跳过', async () => {

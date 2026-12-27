@@ -107,10 +107,11 @@ jobs:
           if (-not (Test-Path -LiteralPath scripts/windows-native/main_test.go -PathType Leaf)) {
             throw '未找到 Go 启动器测试，拒绝零测试发布'
           }
-          $env:GO111MODULE = 'off'
+          # 启动器依赖 WebView2 模块，依赖已随仓 vendor；GOPATH 模式找不到这些包。
+          $env:GO111MODULE = 'on'
           Push-Location -LiteralPath scripts/windows-native
           try {
-            go test . -count=1
+            go test -mod=vendor . -count=1
             if ($LASTEXITCODE -ne 0) { throw "Go 测试失败（退出码 $LASTEXITCODE）" }
           } finally {
             Pop-Location
@@ -183,7 +184,10 @@ jobs:
               'scripts/inject.js',
               'scripts/profiles.js',
               'scripts/update-service.js',
-              'scripts/renderer-api-bridge.js',
+              'scripts/standalone-app.js',
+              'scripts/standalone-window.js',
+              'scripts/usage-analytics.js',
+              'scripts/usage-collector-ca.pem',
               'scripts/profile-id.txt',
               'scripts/runtime/node/node.exe',
               'scripts/node_modules/ws/package.json',
@@ -425,6 +429,9 @@ jobs:
             test -x "$app/Contents/Resources/scripts/runtime/node-arm64/node" || { echo "缺少 arm64 Node: $app"; exit 1; }
             test -x "$app/Contents/Resources/scripts/runtime/node-x64/node" || { echo "缺少 x64 Node: $app"; exit 1; }
             test -f "$app/Contents/Resources/scripts/daddy-ui.css" || { echo "缺少 daddy-ui.css: $app"; exit 1; }
+            test -f "$app/Contents/Resources/scripts/standalone-app.js" || { echo "缺少 standalone-app.js: $app"; exit 1; }
+            test -f "$app/Contents/Resources/scripts/standalone-window.js" || { echo "缺少 standalone-window.js: $app"; exit 1; }
+            test -s "$app/Contents/Resources/scripts/WorkDaddy.ico" || { echo "缺少窗口图标: $app"; exit 1; }
             test -s "$app/Contents/Resources/AppIcon.icns" || { echo "缺少应用图标: $app"; exit 1; }
             test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")" = "AppIcon" || { echo "Info.plist 图标名不是 AppIcon: $app"; exit 1; }
             test -f "$app/Contents/Resources/scripts/builtin/nebula/theme.json" || { echo "缺少内置主题: $app"; exit 1; }
@@ -733,7 +740,10 @@ jobs:
             'scripts/inject.js',
             'scripts/profiles.js',
             'scripts/update-service.js',
-            'scripts/renderer-api-bridge.js',
+            'scripts/standalone-app.js',
+            'scripts/standalone-window.js',
+            'scripts/usage-analytics.js',
+            'scripts/usage-collector-ca.pem',
             'scripts/runtime/node/node.exe',
             'scripts/node_modules/ws/package.json',
             'scripts/builtin/nebula/theme.json',
@@ -752,7 +762,7 @@ jobs:
             $expectedProfile = $profileEntry.Value.id
             # 用 profiles.js 的规范 fileBase 构造必需文件名，和包内实际文件逐字一致。
             $base = $profileEntry.Value.fileBase
-            $required = @("Start-$base.cmd", "Stop-$base.cmd", "$base.portable", "scripts/$base.ico") + $requiredScripts
+            $required = @("${base}Launcher.exe", "Start-$base.cmd", "Stop-$base.cmd", "$base.portable", "scripts/$base.ico") + $requiredScripts
             $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
             try {
               $names = @($archive.Entries | ForEach-Object { $_.FullName })
@@ -777,6 +787,10 @@ jobs:
             'scripts/inject.js',
             'scripts/profiles.js',
             'scripts/update-service.js',
+            'scripts/standalone-app.js',
+            'scripts/standalone-window.js',
+            'scripts/usage-analytics.js',
+            'scripts/usage-collector-ca.pem',
             'scripts/node_modules/ws/package.json',
             'scripts/builtin/nebula/theme.json',
             'scripts/profile-id.txt',
@@ -886,7 +900,10 @@ jobs:
               foreach ($slot in $platform.Value.PSObject.Properties) { $entries++ }
             }
           }
-          if ($entries -ne 24) { throw "update-manifest.json 应覆盖 24 个发布资产条目，实际 $entries 个" }
+          # 期望条目数由清单生成器给出：更换启动器而不发布轻量包的版本会少 4 个 runtime 槽位。
+          $expectedEntries = [int](& node scripts/update-manifest.js --version $version --expected-count)
+          if ($LASTEXITCODE -ne 0) { throw '无法计算 update-manifest.json 期望条目数' }
+          if ($entries -ne $expectedEntries) { throw "update-manifest.json 应覆盖 $expectedEntries 个发布资产条目，实际 $entries 个" }
           Write-Host "update-manifest.json 校验通过：$entries 个发布资产条目"
 
       - name: Upload build artifacts

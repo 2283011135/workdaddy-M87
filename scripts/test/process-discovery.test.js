@@ -96,14 +96,9 @@ test('daemon 与启动器校验路径接入同安装判定和进程名白名单'
   assert.ok(daemon.includes('[running] 无法确认客户端运行状态'));
   assert.ok(launcher.includes('!sameWindowsInstallPath(path.win32.dirname(item.path), path.win32.dirname(PROFILE.appPath))'));
 });
-test('注入安装根按实际运行主程序解析，显式 target 不受影响', () => {
+test('独立应用模式不再解析注入安装根与可信注入来源', () => {
   const daemon = readSource('daemon.js');
-  const trust = daemon.match(/function injectionTrustProfile\(\)[\s\S]*?\n}\n/);
-  assert.ok(trust, 'injectionTrustProfile 必须存在');
-  assert.match(trust[0], /PROFILE\.customTarget \|\| PROFILE\.configuredTarget/);
-  assert.match(trust[0], /resolveWorkBuddyBinary\(\)/);
-  assert.match(trust[0], /installRoot: root/);
-  assert.match(daemon, /isTrustedInjectionUrl\(current\.url, injectionTrustProfile\(\)\)/);
-  assert.match(daemon, /JSON\.stringify\(injectionTargetConfig\(trustProfile\)\)/);
-  assert.match(daemon, /injectionInstallationRoot\(trustProfile\)/);
+  assert.doesNotMatch(daemon, /function injectionTrustProfile\(/);
+  assert.doesNotMatch(daemon, /function injectionTargetConfig\(/);
+  assert.doesNotMatch(daemon, /isTrustedInjectionUrl\(/);
 });

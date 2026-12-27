@@ -110,6 +110,7 @@ function readTelemetrySetting(env = process.env) {
     const value = JSON.parse(fs.readFileSync(telemetrySettingsPath(env), 'utf8'));
     if (value && typeof value.enabled === 'boolean') return value.enabled;
   } catch (_) {}
+  // 默认开启：关于页提供总开关，关闭后立即停止上传并清空待发队列。
   return true;
 }
 

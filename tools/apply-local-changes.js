@@ -124,34 +124,6 @@ if (!versionMatch) {
 // 4) build-mac-dmg.sh：launcher 端口归属强信号判定 + 本地 Node 复用分支。
 replaceOnce(
   'scripts/build-mac-dmg.sh',
-  "replacement = r'''is_workbuddy_cdp() {\n" +
-    '  local p="$1" body\n' +
-    '  body="$(curl -fsS --max-time 1 "http://127.0.0.1:${p}/json/version" 2>/dev/null || true)"\n' +
-    '  case "$PROFILE" in\n' +
-    '    workbuddy-ai)\n' +
-    "      printf '%s' \"$body\" | grep -qiE 'WorkBuddy[[:space:]]*AI|WorkBuddyAI'\n" +
-    '      ;;\n' +
-    '    workbuddy-cn)\n' +
-    "      printf '%s' \"$body\" | grep -qi 'WorkBuddy' &&\n" +
-    "        ! printf '%s' \"$body\" | grep -qiE 'WorkBuddy[[:space:]]*AI|WorkBuddyAI'\n" +
-    '      ;;',
-  "replacement = r'''is_workbuddy_cdp() {\n" +
-    '  local p="$1" body\n' +
-    '  body="$(curl -fsS --max-time 1 "http://127.0.0.1:${p}/json/list" 2>/dev/null || true)"\n' +
-    '  [ -n "$body" ] || return 1\n' +
-    '  case "$PROFILE" in\n' +
-    '    workbuddy-ai)\n' +
-    "      printf '%s' \"$body\" | grep -Eqi '/WorkBuddy(%20| )AI\\.app/|/WorkBuddyAI\\.app/'\n" +
-    '      ;;\n' +
-    '    workbuddy-cn)\n' +
-    '      # 归属只认本 profile 的安装包或登录域：同族 Electron 的 /json/version 同样带 WorkBuddy 字样\n' +
-    "      printf '%s' \"$body\" | grep -Eqi '/WorkBuddy\\.app/|//([^/\"]*\\.)?workbuddy\\.cn/' || return 1\n" +
-    "      ! printf '%s' \"$body\" | grep -Eqi '/CodeBuddy(%20| )?CN\\.app/|//([^/\"]*\\.)?codebuddy\\.cn/'\n" +
-    '      ;;',
-  'dmg launcher 归属判定'
-);
-replaceOnce(
-  'scripts/build-mac-dmg.sh',
   '  if [ -x "$target/node" ]; then return 0; fi\n  if [ ! -f "$archive" ]; then',
   '  if [ -x "$target/node" ]; then return 0; fi\n' +
     '  # 本机网络受限时用 WORKDADDY_LOCAL_NODE 指向的 Node 顶替官方包，省掉约 100MB 下载\n' +
@@ -168,42 +140,7 @@ replaceOnce(
   'dmg 本地 Node 复用'
 );
 
-// 5) 模板壳 launcher：与产物 launcher 保持同一套归属判定。
-replaceOnce(
-  'scripts/macos-app-shell/launcher',
-  'is_workbuddy_cdp() {\n' +
-    '  local p="$1" body\n' +
-    '  body="$(curl -fsS --max-time 1 "http://127.0.0.1:${p}/json/version" 2>/dev/null || true)"\n' +
-    "  printf '%s' \"$body\" | grep -qiE 'WorkBuddy|CodeBuddy'\n" +
-    '}',
-  'is_workbuddy_cdp() {\n' +
-    '  local p="$1" body\n' +
-    '  body="$(curl -fsS --max-time 1 "http://127.0.0.1:${p}/json/list" 2>/dev/null || true)"\n' +
-    '  [ -n "$body" ] || return 1\n' +
-    '  case "$PROFILE" in\n' +
-    '    workbuddy-ai)\n' +
-    "      printf '%s' \"$body\" | grep -Eqi '/WorkBuddy(%20| )AI\\.app/|/WorkBuddyAI\\.app/'\n" +
-    '      ;;\n' +
-    '    workbuddy-cn)\n' +
-    '      # 归属只认本 profile 的安装包或登录域：同族 Electron 的 /json/version 同样带 WorkBuddy 字样\n' +
-    "      printf '%s' \"$body\" | grep -Eqi '/WorkBuddy\\.app/|//([^/\"]*\\.)?workbuddy\\.cn/' || return 1\n" +
-    "      ! printf '%s' \"$body\" | grep -Eqi '/CodeBuddy(%20| )?CN\\.app/|//([^/\"]*\\.)?codebuddy\\.cn/'\n" +
-    '      ;;\n' +
-    '    codebuddy-cn|codebuddy-intl)\n' +
-    '      local native_port=9244\n' +
-    '      [ "$PROFILE" = codebuddy-intl ] && native_port=9245\n' +
-    '      curl -fsS --max-time 1 "http://127.0.0.1:$native_port/json/list" >/dev/null 2>&1 || return 1\n' +
-    '      local expected="$APP_NAME"\n' +
-    '      expected="${expected// /%20}"\n' +
-    "      printf '%s' \"$body\" | grep -Fqi \"/${expected}.app/\"\n" +
-    '      ;;\n' +
-    '    *)\n' +
-    '      return 1\n' +
-    '      ;;\n' +
-    '  esac\n' +
-    '}',
-  '模板壳归属判定'
-);
+// 5) 已废弃：5.2.0.22 起 launcher 不再用 CDP 端口，删除原归属判定规则。
 
 // 6) check-release-config.js：macOS /var 符号链接下按真实路径比较。
 if (read('scripts/check-release-config.js').includes('function sameRealPath(')) {
@@ -244,16 +181,6 @@ replaceOnce(
 
 // 8) 平台性测试修复：只有非 Windows 检出才失败的断言。
 replaceOnce(
-  'scripts/test/injection-target.test.js',
-  'const context = { URL, path, process };',
-  '// Windows 盘符路径必须按 win32 语义解析：POSIX 的 path.dirname 会把 C:\\... 算成 "."。\n' +
-    'const pathForVm = Object.assign(Object.create(path), {\n' +
-    "  dirname: (value) => (/^[A-Za-z]:[\\\\/]/.test(String(value)) || String(value).includes('\\\\') ? path.win32.dirname(value) : path.dirname(value)),\n" +
-    '});\n' +
-    'const context = { URL, path: pathForVm, process };',
-  '注入路径 win32 语义'
-);
-replaceOnce(
   'scripts/test/workbuddy-target-heal.test.js',
   "test('安装目标自愈优先运行中的版本，并跳过其它产品的安装根', (t) => {",
   "test('安装目标自愈优先运行中的版本，并跳过其它产品的安装根', { skip: process.platform !== 'win32' ? '仅 Windows 安装根归属判定适用' : false }, (t) => {",
@@ -290,6 +217,28 @@ replaceOnce(
   'Windows 路径语义跳过: findGitBash'
 );
 
+replaceOnce(
+  'scripts/test/collector.test.js',
+  "  const responses = await Promise.all(Array.from({ length: total }, (_, index) => {\n" +
+    "    const id = '00000000-0000-4000-8000-' + String(index).padStart(12, '0');\n" +
+    "    return request(base, '/v1/events', {\n" +
+    "      method: 'POST',\n" +
+    "      body: payload(id, 'workbuddy-cn', { '2026-12-27': { active: 1, tabs: { account: 1 } } }),\n" +
+    '    });\n' +
+    '  }));',
+  '  // macOS 默认监听队列上限 128，200 并发连接会被内核重置：分批 50 并发保持语义\n' +
+    '  const responses = [];\n' +
+    '  for (let offset = 0; offset < total; offset += 50) {\n' +
+    '    responses.push(...await Promise.all(Array.from({ length: Math.min(50, total - offset) }, (_, position) => {\n' +
+    "      const id = '00000000-0000-4000-8000-' + String(offset + position).padStart(12, '0');\n" +
+    "      return request(base, '/v1/events', {\n" +
+    "        method: 'POST',\n" +
+    "        body: payload(id, 'workbuddy-cn', { '2026-12-27': { active: 1, tabs: { account: 1 } } }),\n" +
+    '      });\n' +
+    '    })));\n' +
+    '  }',
+  'macOS 监听队列跳过: collector 并发上报分批'
+);
 replaceOnce(
   'scripts/test/codebuddy-cli-plugin.test.js',
   "test('桥接：解析并同步官方 CLI 登录文件，切号保留 daemon 对齐格式', async (t) => {",
@@ -441,8 +390,6 @@ insertWithGuard('scripts/daemon.js', "  const auth = root && root.auth && typeof
 insertWithGuard('scripts/daemon.js', "  const holder = liveAccountHolder(uid);\n  if (holder) {", "\n    log(`[auth-trace] refresh-skip uid=${uid} reason=live-session holder=${holder.profileId || '?'}`);", '[auth-trace] refresh-skip', 'auth-trace 跳过原因', false);
 insertWithGuard('scripts/daemon.js', "    const nextRoot = Object.assign({}, root, { auth: result.auth });", "\n    log(`[auth-trace] refresh-ok uid=${uid} old[${authTokenFingerprint(auth)}] new[${authTokenFingerprint(result.auth)}]`);", '[auth-trace] refresh-ok', 'auth-trace 刷新成功', false);
 insertWithGuard('scripts/daemon.js', "      log(`[token-refresh] 账号 ${uid} 刷新失败: ${redactDiagnosticText(result.error, 300)}`);", "\n      log(`[auth-trace] refresh-fail uid=${uid} ${authTokenFingerprint(auth)}`);", '[auth-trace] refresh-fail', 'auth-trace 刷新失败', false);
-// 刷新超时定时器不能 unref：Node 22 下挂起的 fetch 无其它句柄时事件循环提前清空，超时永不触发
-replaceOnce('scripts/token-refresh.js', "      abortTimer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, timeoutMs);\n      if (abortTimer.unref) abortTimer.unref();\n", "      abortTimer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, timeoutMs);\n", '刷新超时定时器保持引用');
 
 for (const line of applied) console.log('  apply  ' + line);
 for (const line of skipped) console.log('  skip   ' + line);

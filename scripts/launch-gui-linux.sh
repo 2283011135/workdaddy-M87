@@ -4,11 +4,10 @@
 # 用途：一个图标搞定两个渠道（国内版 / 国际版）的启动与面板启用。
 #
 # 它做的事很薄——只负责「选渠道 + 显示状态 + 必要的确认」，真正的启停逻辑全部
-# 复用已有脚本（relaunch-with-cdp-linux.sh / install-linux.sh / workbuddy-ai-linux.sh），
+# 复用已有脚本（relaunch-linux.sh / install-linux.sh / workbuddy-ai-linux.sh），
 # 避免把端口分配、归属判定、启动器还原 HOME 这些坑再实现一遍。
 #
-# 关键行为：如果目标渠道的面板（CDP）已经在跑，**完全不碰应用窗口**，只确保后台服务；
-# 只有在「应用在跑但没开面板」时才需要重启，并且会先弹窗征求同意。
+# 关键行为：面板由守护进程直接提供，不再向宿主客户端注入，也不再重启已有应用窗口。
 #
 # 用法: bash scripts/launch-gui-linux.sh
 set -uo pipefail
@@ -21,7 +20,7 @@ if [ -z "${HOME:-}" ]; then
 fi
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
-REL="$DIR/scripts/relaunch-with-cdp-linux.sh"
+REL="$DIR/scripts/relaunch-linux.sh"
 AI_WRAPPER="$DIR/scripts/workbuddy-ai-linux.sh"
 INSTALL="$DIR/scripts/install-linux.sh"
 
@@ -70,13 +69,13 @@ probe_ai() {
 field() { printf '%s' "$1" | sed -n "s/^$2=//p" | head -1; }
 
 describe() {  # $1=status 输出  $2=渠道名
-  local st="$1" name="$2" daemon app cdp
-  daemon="$(field "$st" daemon)"; app="$(field "$st" app)"; cdp="$(field "$st" cdp)"
+  local st="$1" name="$2" daemon app port panel
+  daemon="$(field "$st" daemon)"; app="$(field "$st" app)"; port="$(field "$st" ui_port)"; panel="$(field "$st" panel)"
   local d_txt a_txt c_txt
   case "$daemon" in up) d_txt="后台服务 运行中" ;; *) d_txt="后台服务 已停止" ;; esac
-  case "$cdp" in
-    ""|none) c_txt="面板 未开启" ;;
-    *)       c_txt="面板 已开启（端口 $cdp）" ;;
+  case "$panel" in
+    ready) c_txt="面板 已开启（端口 $port）" ;;
+    *)     c_txt="面板 未开启" ;;
   esac
   case "$app" in running) a_txt="应用 运行中" ;; *) a_txt="应用 未运行" ;; esac
   printf '%s：%s ｜ %s ｜ %s' "$name" "$a_txt" "$c_txt" "$d_txt"
@@ -127,42 +126,18 @@ fail_result() {  # $1=标题
   fi
 }
 
-confirm_restart() {  # $1=渠道名
-  if [ -z "$ZENITY" ]; then return 0; fi
-  "$ZENITY" --question --title="需要重启应用" --width=500 \
-    --ok-label="重启并启用面板" --cancel-label="取消" \
-    --text="<b>$1 当前没有开启面板端口。</b>\n\n必须重启它才能注入面板，重启会关闭当前窗口。\n请先保存正在进行的对话，包括正在聊的内容。\n\n（不想重启的话，可以改选「只启动后台服务」）"
-}
-
 # ---------------- 渠道动作 ----------------
 activate_cn() {
-  CN_STATUS="$(probe_cn)"
-  if [ "$(field "$CN_STATUS" cdp_ready)" = "yes" ]; then
-    run_action "正在确保国内版后台服务" \
-      env -u WBSWITCH_DATA_DIR -u WBSWITCH_CDP_PORT HOME="$REAL_HOME" WBSWITCH_PROFILE=workbuddy-cn \
-      bash "$REL" --ensure || { fail_result "国内版启动失败"; return 1; }
-    show_result "国内版已就绪 ✅" "面板入口：WorkBuddy 右下角机器人按钮。\n（应用本来就在跑，没有重启它）"
-    return 0
-  fi
-  confirm_restart "国内版 WorkBuddy" || { show_result "已取消" "没有做任何改动。"; return 0; }
-  run_action "正在重启国内版并启用面板" \
+  run_action "正在启动国内版" \
     env -u WBSWITCH_DATA_DIR -u WBSWITCH_CDP_PORT HOME="$REAL_HOME" WBSWITCH_PROFILE=workbuddy-cn \
     bash "$REL" --ensure || { fail_result "国内版启动失败"; return 1; }
-  show_result "国内版已启动 ✅" "面板入口：WorkBuddy 右下角机器人按钮（几秒内出现）。"
+  show_result "国内版已就绪 ✅" "面板已在独立应用窗口打开。"
 }
 
 activate_ai() {
-  AI_STATUS="$(probe_ai)"
-  if [ "$(field "$AI_STATUS" cdp_ready)" = "yes" ]; then
-    run_action "正在确保国际版后台服务" bash "$AI_WRAPPER" relaunch --ensure \
-      || { fail_result "国际版启动失败"; return 1; }
-    show_result "国际版已就绪 ✅" "面板入口：WorkBuddy AI 右下角机器人按钮。\n（应用本来就在跑，没有重启它）"
-    return 0
-  fi
-  confirm_restart "国际版 WorkBuddy AI" || { show_result "已取消" "没有做任何改动。"; return 0; }
-  run_action "正在重启国际版并启用面板" bash "$AI_WRAPPER" relaunch --ensure \
+  run_action "正在启动国际版" bash "$AI_WRAPPER" relaunch --ensure \
     || { fail_result "国际版启动失败"; return 1; }
-  show_result "国际版已启动 ✅" "面板入口：WorkBuddy AI 右下角机器人按钮（几秒内出现）。"
+  show_result "国际版已就绪 ✅" "面板已在独立应用窗口打开。"
 }
 
 start_services_only() {
@@ -171,7 +146,7 @@ start_services_only() {
     || { fail_result "国内版后台服务启动失败"; return 1; }
   run_action "正在启动国际版后台服务" bash "$AI_WRAPPER" install \
     || { fail_result "国际版后台服务启动失败"; return 1; }
-  show_result "后台服务已启动 ✅" "应用窗口没有被重启。\n面板会在应用下次带 CDP 启动后出现。"
+  show_result "后台服务已启动 ✅" "应用窗口没有被重启。\n面板可在独立应用窗口打开。"
 }
 
 open_status_page() {
@@ -200,13 +175,13 @@ main_menu() {
 
   local choice
   choice="$("$ZENITY" --list --title="WorkDaddy 启动器" --width=680 --height=460 \
-    --text="<b>选择要启动的渠道</b>\n\n${cn_line}\n${ai_line}\n\n启动会自动确保后台服务，并让 WorkBuddy 开启右下角面板。\n若应用正在运行但没开面板，需要重启它（会先征求你同意）。" \
+    --text="<b>选择要启动的渠道</b>\n\n${cn_line}\n${ai_line}\n\n启动会自动确保后台服务并打开独立应用窗口，不会重启已运行的客户端。" \
     --column="id" --column="操作" --hide-column=1 --print-column=1 \
-    "CN"   "启动 国内版 WorkBuddy（需要时自动重启并开启面板）" \
-    "AI"   "启动 国际版 WorkBuddy AI（需要时自动重启并开启面板）" \
+    "CN"   "启动 国内版 WorkBuddy（确保后台服务并打开独立应用窗口）" \
+    "AI"   "启动 国际版 WorkBuddy AI（确保后台服务并打开独立应用窗口）" \
     "BOTH" "两个都启动" \
-    "SVC"  "只启动后台服务（不重启应用窗口）" \
-    "INFO" "打开面板状态页" \
+    "SVC"  "只启动后台服务（不打开应用窗口）" \
+    "INFO" "查看状态页" \
     "QUIT" "取消")"
 
   case "$choice" in
@@ -230,10 +205,6 @@ esac
 case "$REQUEST" in
   codebuddy-cn|codebuddy-intl)
     CODE_NAME="WorkBuddy Code"; [ "$REQUEST" = codebuddy-cn ] && CODE_NAME="WorkBuddy Code CN"
-    CODE_STATUS="$(env WBSWITCH_PROFILE="$REQUEST" bash "$REL" --status 2>/dev/null)"
-    if [ "$(field "$CODE_STATUS" app)" = running ] && [ "$(field "$CODE_STATUS" cdp_ready)" != yes ]; then
-      confirm_restart "$CODE_NAME" || exit 0
-    fi
     run_action "正在启动 $CODE_NAME" env WBSWITCH_PROFILE="$REQUEST" bash "$REL" --ensure
     exit $? ;;
 esac
@@ -241,11 +212,11 @@ case "$REQUEST" in
   ""|cn|ai|both|services|info) ;;
   -h|--help)
     echo "用法: bash scripts/launch-gui-linux.sh [cn|ai|both|services|info]"
-    echo "  cn        启动国内版（需要时重启并开启面板）"
-    echo "  ai        启动国际版 WorkBuddy AI（同上）"
+    echo "  cn        启动国内版（确保后台服务并打开独立应用窗口）"
+    echo "  ai        启动国际版（同上）"
     echo "  both      两个都启动"
-    echo "  services  只启动后台服务（不重启应用窗口）"
-    echo "  info      打开面板状态页"
+    echo "  services  只启动后台服务（不打开应用窗口）"
+    echo "  info      查看状态页"
     echo "  不带参数   弹出选择框（桌面图标默认用法）"
     exit 0 ;;
   *)
@@ -268,11 +239,11 @@ else
   echo "  $(describe "$CN_STATUS" "国内版")"
   echo "  $(describe "$AI_STATUS" "国际版")"
   echo ""
-  echo "  1) 启动 国内版（需要时重启并开启面板）"
-  echo "  2) 启动 国际版（需要时重启并开启面板）"
+  echo "  1) 启动 国内版（确保后台服务并打开独立应用窗口）"
+  echo "  2) 启动 国际版（确保后台服务并打开独立应用窗口）"
   echo "  3) 两个都启动"
-  echo "  4) 只启动后台服务（不重启应用窗口）"
-  echo "  5) 打开面板状态页"
+  echo "  4) 只启动后台服务（不打开应用窗口）"
+  echo "  5) 查看状态页"
   echo "  6) 退出"
   read -r -p "请输入选项 [1]: " c
   case "${c:-1}" in

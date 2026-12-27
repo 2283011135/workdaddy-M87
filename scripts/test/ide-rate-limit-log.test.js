@@ -144,7 +144,7 @@ test('daemon 由 modelRateLimitSource 能力启用观察器并登记来源差异
   const profiles = fs.readFileSync(path.join(dir, 'profiles.js'), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   assert.match(daemon, /if \(PROFILE\.capabilities\.modelRateLimitSource === 'ide-log'\)[\s\S]{0,320}createCodeBuddyRateLimitLogWatcher\(\{/);
   assert.match(daemon, /logsRoot: path\.join\(PROFILE\.dataRoot, 'logs'\)/);
-  assert.match(daemon, /function notifyAccountsUpdated\(\) \{[\s\S]{0,400}activeIdePages\(\)/);
+  assert.match(daemon, /function notifyAccountsUpdated\(\) \{ return Promise\.resolve\(\); \}/);
   assert.equal((daemon.match(/noteAccountSwitchWatermark\(switchStartedAt\);/g) || []).length, 2, '两个切号分支都要更新水位');
   assert.match(profiles, /modelRateLimitSource: \{[\s\S]{0,500}defaultValue: 'renderer'[\s\S]{0,500}'codebuddy-cn': 'ide-log'[\s\S]{0,500}reason:/);
   assert.match(profiles, /'codebuddy-rate-limit-log\.js'/, '模块必须进入构建清单');

@@ -116,6 +116,7 @@ test('渲染日志写入前脱敏，合并表达到上限后仍继续落盘', (t
   assert.match(text, /unique-noise-299/);
 });
 
-test('CDP 渲染事件改走独立渲染日志通道', () => {
-  for (const re of [/logRendererEvent\(type, args\.join\(' '\)\)/, /logRendererEvent\('exception', desc \|\| d\.text \|\| ''\)/, /rendererLogFile: rendererLogFile\(DATA_DIR\)/]) assert.match(daemonSource, re);
+test('渲染日志通道保留独立文件与脱敏入口，宿主 CDP 事件已移除', () => {
+  assert.match(daemonSource, /rendererLogFile: rendererLogFile\(DATA_DIR\)/);
+  assert.doesNotMatch(daemonSource, /logRendererEvent\(type, args\.join\(' '\)\)/);
 });

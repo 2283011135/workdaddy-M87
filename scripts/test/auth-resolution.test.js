@@ -200,8 +200,6 @@ test('关键接线与提示文案契约', () => {
     [libSource, /WD_COMPAT\.keyFailAt > 0 \|\| WD_COMPAT\.keyMismatchAt > 0/],
     [daemon, /degradedReason: c\.degradedReason \|\| ''/],
     [daemon, /accountContextGuardError\(/],
-    [daemon, /startScheduledScopedRun\(task, event\)/],
-    [daemon, /restoreAuthSnapshot\(snapshot/],
     [daemon, /属于登录文件冲突/],
     [inject, /automationAccountContextNotice/],
     [inject, /automationState\.accountContext = accountContext/],

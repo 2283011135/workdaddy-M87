@@ -36,6 +36,11 @@ desktop_dir() {
 
 entry_body() {  # $1=Name  $2=Comment  $3=Exec 参数  $4=Icon  $5=Keywords
   local extra="${3:-}"
+  local wm=""
+  case "$extra" in
+    cn) wm="workdaddy-workbuddy-cn" ;;
+    ai) wm="workdaddy-workbuddy-ai" ;;
+  esac
   cat <<EOF
 [Desktop Entry]
 Type=Application
@@ -44,6 +49,7 @@ Name=$1
 Comment=$2
 Exec=bash $LAUNCHER${extra:+ $extra}
 Icon=$4
+${wm:+StartupWMClass=$wm}
 Terminal=false
 StartupNotify=true
 Categories=Utility;

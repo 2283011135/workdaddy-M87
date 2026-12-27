@@ -6,17 +6,6 @@ const path = require('node:path');
 const test = require('node:test');
 const { probeCodeBuddySessionReceipt, receiptState, receiptComplete } = require('../automation-runtime.js');
 const compat = require('../workbuddy-compat.js');
-const daemonSource = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8').replace(/\r\n/g, '\n');
-function extract(startMarker, endMarker) {
-  const start = daemonSource.indexOf(startMarker);
-  const end = daemonSource.indexOf(endMarker, start + startMarker.length);
-  assert.ok(start > 0 && end > start, `切片失败：${startMarker}`);
-  return daemonSource.slice(start, end);
-}
-function surfaceExpression(focusComposer = false) {
-  const source = extract('function automationCodeBuddySurfaceExpression', 'async function readAutomationAgentSurface');
-  return new Function(source + '\nreturn automationCodeBuddySurfaceExpression;')()(focusComposer);
-}
 function node(attrs, options = {}) {
   const attributes = { ...attrs };
   const has = (name) => Object.prototype.hasOwnProperty.call(attributes, name);
@@ -81,16 +70,6 @@ function receiptDocument(options = {}) {
 function probe(documentValue, expected = null) {
   return new Function('document', 'return (' + probeCodeBuddySessionReceipt.toString() + ')(' + JSON.stringify(expected) + ')')(documentValue);
 }
-test('CodeDaddy 新建任务页与会话页的输入区和新建按钮解析', () => {
-  const style = () => ({ display: 'block', visibility: 'visible' });
-  const evaluate = (value) => new Function('document', 'getComputedStyle', 'return ' + surfaceExpression(false))(value, style);
-  const newTask = evaluate(queryMap(surfaceDocument({ newTaskSelected: true, composerText: '用户草稿' }).map));
-  assert.deepEqual({ newTaskReady: newTask.newTaskReady, hasComposer: newTask.hasComposer, ready: newTask.ready, composerText: newTask.composerText, button: newTask.button },
-    { newTaskReady: true, hasComposer: true, ready: true, composerText: '用户草稿', button: null });
-  const session = evaluate(queryMap(surfaceDocument({ newTaskSelected: false, conversationId: 'conv-42' }).map));
-  assert.deepEqual({ ready: session.newTaskReady, conversationId: session.conversationId, button: session.button, composerText: session.composerText },
-    { ready: false, conversationId: 'conv-42', button: { x: 139.5, y: 96 }, composerText: '' });
-});
 test('CodeDaddy 回执：生成中 busy、完成后带助手标识，无助手或无容器不判完成', () => {
   const streaming = probe(receiptDocument({
     conversationId: 'conv-a', userIds: ['user-1'], streaming: true, assistants: [{ id: 'asst-1', requestId: 'req-1', text: '正在生成' }],
@@ -122,11 +101,6 @@ test('CodeDaddy 发送按钮：在输入区内按 aria-label 解析，忽略面�
   panelSend.closest = (selector) => (selector === '.wbs-root,.wbs-stash-inline' ? {} : null);
   assert.equal(compat.findCodeBuddySendButton(queryMap({ '[data-cb-composer-main]': [node({}, { extra: { querySelectorAll: () => [panelSend] } })] })), null);
 });
-test('daemon 按 profile kind 分叉到 CodeDaddy 适配', () => {
-  assert.match(extract('async function readAutomationAgentSurface', '// 归一化工作目录'), /isCodeBuddyProfile\(\)\s*\?\s*automationCodeBuddySurfaceExpression/);
-  assert.match(extract('async function ensureAutomationNewTask', 'let automationAgentCreating'), /if \(isCodeBuddyProfile\(\)\) return ensureCodeBuddyNewTask\(options\)/);
-});
-
 // 回执状态机：空回执可重试、回复完成才算完成、换会话或失败即中断。
 const RECEIPT = { accountUid: 'account-a', conversationId: 'conv-1', userMessageId: 'user-1', requestId: 'req-1', baselineAssistantId: '' };
 const doneSnapshot = { conversationId: 'conv-1', userMessageId: 'user-1', requestId: 'req-1', assistantId: 'assistant-1', assistantRequestId: 'req-1', complete: true, busy: false, error: false, cancelled: false };

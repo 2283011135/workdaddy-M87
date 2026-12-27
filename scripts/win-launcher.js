@@ -2,10 +2,10 @@
 /**
  * WorkDaddy Windows 启动器（macOS launcher 的 Windows 对应物，node 实现）
  *
- * 冷启动流程：
+ * 冷启动流程（独立应用模式，四产品一致）：
  *   1) 确保 daemon 运行 —— watchdog 常驻（崩溃自动拉起）；daemon 版本与内置不一致时强制重启
- *   2) 若当前 profile 的 WorkBuddy 已在运行但没有 CDP，先按已验证 PID 重启
- *   3) 以自动选择的 CDP 端口启动 → 等端口 → 注入
+ *   2) 后台探测并正常启动宿主客户端（不带调试参数，不注入任何页面）
+ *   3) 打开整窗独立应用窗口（原生启动器内嵌 WebView2 或系统浏览器应用窗口）
  *
  * 由 launcher.cmd 调用（cmd 负责兜底找 node），也可 node win-launcher.js 直接运行。
  * 默认按普通用户运行；用户明确以管理员身份启动时，先通过桌面 Shell
@@ -14,7 +14,6 @@
 'use strict';
 
 const fs = require('fs');
-const { readWorkBuddyInstallation, waitForStableWorkBuddyInstallation } = require('./windows-startup-recovery');
 const path = require('path');
 const os = require('os');
 const net = require('net');
@@ -62,14 +61,13 @@ if (process.platform === 'win32' && !process.argv.includes('--discover')) {
 }
 const { captureMessage, captureException } = require('./sentry-report.js');
 const { getProfile, profileDataDir, isCodeBuddyBinary, PROFILES } = require('./profiles.js');
-const { isTargetForProfile } = require('./cdp-targets.js');
 const { replaceFileWithRetry } = require('./atomic-file-write.js');
 const { parseUiPortState, profileUiPortCandidates } = require('./ui-port.js');
 const { getClientLaunchArgs } = require('./client-launch-settings.js');
 const { getCodeBuddyLaunchWorkspaceArgs } = require('./codebuddy-launch-workspace.js');
 const { getWorkBuddyLaunchEnv } = require('./workbuddy-launch-env.js');
-const { officialProfileDefaults } = require('./workbuddy-target.js');
 const { runPendingClientTempCleanup } = require('./client-temp.js');
+const { openStandaloneWindow } = require('./standalone-window.js');
 
 const SCRIPTS_DIR = __dirname;
 const WORKDADDY_APP_DIR = path.resolve(SCRIPTS_DIR, '..');
@@ -78,6 +76,7 @@ const HOST = '127.0.0.1';
 const PROFILE_ID = process.env.WBSWITCH_PROFILE || 'workbuddy-cn';
 if (!process.env.WBSWITCH_PROFILE) process.env.WBSWITCH_PROFILE = PROFILE_ID;
 const PROFILE = getProfile(PROFILE_ID);
+// 四个产品统一为独立应用：不再使用调试端口，也不再向宿主客户端注入任何页面。
 // 产品显示名的唯一来源是 PROFILES[id].appName（WorkDaddy / WorkDaddy AI / CodeDaddy CN /
 // CodeDaddy）。启动器里所有面向用户的提示都走这里，不写死品牌名。优先级：显式
 // profileId → WBSWITCH_PROFILE → workbuddy-cn。
@@ -102,32 +101,12 @@ let UI_PORT = REQUESTED_UI_PORT;
 // Make the profile's initial UI port available to every child process immediately.
 // configureUiPort() may replace it with a persisted fallback later.
 process.env.WBSWITCH_PORT = String(UI_PORT);
-const UI_PORT_FILE = path.join(DATA_DIR, 'ui-port.json');
-const PROFILE_CDP_PORTS = {
-  'workbuddy-cn': [officialProfileDefaults('workbuddy-cn').cdp.port, 9226, 9227, 9228, 9229, 9230, 9231, 9232],
-  'workbuddy-ai': [officialProfileDefaults('workbuddy-ai').cdp.port, 9233, 9234, 9235, 9236, 9237, 9238, 9239],
-  'codebuddy-cn': [9224],
-  'codebuddy-intl': [9225],
-};
-const DEFAULT_CDP_PORT = Number(PROFILE.cdp && PROFILE.cdp.port) || (PROFILE_CDP_PORTS[PROFILE.id] || [9222])[0];
-const cliCdpPort = process.argv.find((arg) => /^--cdp-port=\d+$/i.test(arg));
-const HAS_EXPLICIT_CDP_PORT = Boolean(process.env.WBSWITCH_CDP_PORT || cliCdpPort);
-let CDP_PORT = parseInt(process.env.WBSWITCH_CDP_PORT || (cliCdpPort ? cliCdpPort.split('=')[1] : '') || String(DEFAULT_CDP_PORT), 10);
-process.env.WBSWITCH_CDP_PORT = String(CDP_PORT);
-let CDP_PORT_DYNAMIC = false;
-const CDP_PORT_FILE = path.join(DATA_DIR, 'cdp-port.json');
-// 便携版/低速磁盘上的 WorkBuddy 首次启动可能超过 20 秒；超时只应在足够长的窗口后报告。
-const CDP_STARTUP_TIMEOUT_MS = 60000;
-// Electron/ShellExecute 冷启动可能超过 5 秒；过早换端口会让首个实例与重试实例发生单实例冲突。
-const CDP_PORT_RETRY_GRACE_MS = 15000;
-const INJECT_REQUEST_TIMEOUT_MS = 5000;
 // daemon 的 /api/status 可能等待后台客户端进程枚举（Windows 上旧实现曾达数秒）。
 // 启动器的 UI 端口发现与 daemon 状态读取必须容忍这种慢响应：预算过短会把仍在
 // 监听的 daemon 误判为不存在，进而误选备用端口并以「daemon 未绑定当前 UI 端口」
 // 失败退出。与 daemon 侧 spawnSync 的 10s 进程查询预算保持同量级并留出余量。
 const HTTP_GET_TIMEOUT_MS = 8000;
-const INJECT_MAX_ATTEMPTS = 6;
-const INJECT_RETRY_DELAY_MS = 1000;
+const UI_PORT_FILE = path.join(DATA_DIR, 'ui-port.json');
 // 每个 profile 只查询自己的主程序镜像；其他 CodeBuddy/WorkBuddy profile 不参与退出判定。
 const PROFILE_BINARY_NAME_LIST = PROFILE.binaryNames || (PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe'] :
   PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe']);
@@ -272,37 +251,6 @@ async function reportAndExit(code, message, stage = 'windows-launcher') {
   process.exit(code);
 }
 
-function validCdpPort(port) {
-  return Number.isInteger(port) && port >= 1024 && port <= 65535;
-}
-
-function readCdpPortFile() {
-  try {
-    const port = JSON.parse(fs.readFileSync(CDP_PORT_FILE, 'utf8')).port;
-    return validCdpPort(port) ? port : 0;
-  } catch (_) { return 0; }
-}
-
-function writeCdpPortFile(port) {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = CDP_PORT_FILE + '.tmp.' + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify({ port, updatedAt: new Date().toISOString() }) + '\n');
-    fs.renameSync(tmp, CDP_PORT_FILE);
-  } catch (e) { log('保存 CDP 端口配置失败: ' + e.message); }
-}
-
-function cdpPortCandidates() {
-  const result = [];
-  const profilePorts = PROFILE_CDP_PORTS[PROFILE.id] || [DEFAULT_CDP_PORT];
-  const add = (port) => { if (validCdpPort(port) && !result.includes(port)) result.push(port); };
-  if (HAS_EXPLICIT_CDP_PORT || profilePorts.includes(CDP_PORT) || CDP_PORT_DYNAMIC) add(CDP_PORT);
-  const savedPort = readCdpPortFile();
-  if (profilePorts.includes(savedPort)) add(savedPort);
-  for (const port of profilePorts) add(port);
-  return result;
-}
-
 function portOpen(port) {
   return new Promise((resolve) => {
     const s = net.connect({ port, host: HOST });
@@ -331,23 +279,6 @@ function isLocalPortAvailable(port) {
   });
 }
 
-function reserveEphemeralCdpPort() {
-  return new Promise((resolve) => {
-    const server = net.createServer();
-    let settled = false;
-    const finish = (port) => {
-      if (settled) return;
-      settled = true;
-      try { server.close(() => resolve(validCdpPort(port) ? port : 0)); } catch (_) { resolve(validCdpPort(port) ? port : 0); }
-    };
-    server.once('error', () => finish(0));
-    server.listen({ host: HOST, port: 0 }, () => {
-      const address = server.address();
-      finish(address && typeof address === 'object' ? Number(address.port) : 0);
-    });
-  });
-}
-
 function httpGet(port, p, headers = {}) {
   return new Promise((resolve) => {
     const req = http.get({ host: HOST, port, path: p, headers, timeout: HTTP_GET_TIMEOUT_MS }, (res) => {
@@ -358,105 +289,6 @@ function httpGet(port, p, headers = {}) {
     req.on('timeout', () => { req.destroy(); resolve(null); });
     req.on('error', () => resolve(null));
   });
-}
-
-function httpPost(port, p, timeoutMs = INJECT_REQUEST_TIMEOUT_MS, headers = {}) {
-  return new Promise((resolve) => {
-    const req = http.request({ host: HOST, port, path: p, method: 'POST', headers, timeout: timeoutMs }, (res) => {
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => { body += chunk; if (body.length > 20000) body = body.slice(0, 20000); });
-      res.on('end', () => resolve({ status: res.statusCode, body }));
-    });
-    req.on('timeout', () => { req.destroy(); resolve(null); });
-    req.on('error', () => resolve(null));
-    req.end();
-  });
-}
-
-async function isWorkBuddyCdp() {
-  return isWorkBuddyCdpAt(CDP_PORT);
-}
-
-async function isWorkBuddyCdpAt(port, binary = null) {
-  if (PROFILE.nativeDebugPort) {
-    const native = await httpGet(PROFILE.nativeDebugPort, '/json/list');
-    if (!native || native.status !== 200) return false;
-  }
-  const [version, targets] = await Promise.all([
-    httpGet(port, '/json/version'),
-    httpGet(port, '/json/list'),
-  ]);
-  if (!version || version.status !== 200 || !targets || targets.status !== 200) return false;
-  let list;
-  try {
-    JSON.parse(version.body || '{}');
-    list = JSON.parse(targets.body || '[]');
-  } catch (_) {
-    return false;
-  }
-  if (Array.isArray(list) && list.some((target) => isTargetForProfile(target, PROFILE))) return true;
-  // 某些版本隐藏页面强信号；只有同安装目录进程的精确参数带着该端口时才允许兜底。
-  // CIM 查询错误由共享边界直接抛出，不能伪装成“没有目标进程”。
-  return Boolean(binary && workBuddyProcesses(binary).some((p) => processCdpPort(p) === Number(port)));
-}
-
-async function configureCdpPort() {
-  for (const port of cdpPortCandidates()) {
-    if (await isWorkBuddyCdpAt(port)) {
-      CDP_PORT = port;
-      process.env.WBSWITCH_CDP_PORT = String(port);
-      writeCdpPortFile(port);
-      log('发现 WorkBuddy CDP 端口: ' + port);
-      return port;
-    }
-  }
-  for (const port of cdpPortCandidates()) {
-    // TCP connect 对无响应的残留 socket 可能返回超时并误报空闲；bind 才能确认新进程能否监听。
-    if (await isLocalPortAvailable(port)) {
-      CDP_PORT = port;
-      process.env.WBSWITCH_CDP_PORT = String(port);
-      writeCdpPortFile(port);
-      log('选择可绑定 CDP 端口: ' + port);
-      return port;
-    }
-  }
-  const ephemeralPort = await reserveEphemeralCdpPort();
-  if (ephemeralPort) {
-    CDP_PORT = ephemeralPort;
-    CDP_PORT_DYNAMIC = true;
-    process.env.WBSWITCH_CDP_PORT = String(ephemeralPort);
-    writeCdpPortFile(ephemeralPort);
-    log('固定 CDP 端口均不可用，选择系统动态端口: ' + ephemeralPort);
-    return ephemeralPort;
-  }
-  throw new Error('当前 profile 的固定 CDP 端口均不可用，且无法分配备用端口，无法启动 ' + PROFILE.name);
-}
-
-// 固定端口被「运行中但没有 CDP」的旧实例占着时，configureCdpPort() 只能退到系统动态端口，
-// 而端口探测发生在结束旧实例之前（顺序不能反：先确认已有 CDP 才能幂等跳过重启）。旧实例
-// 被杀掉后固定端口立刻空出来，此时不回探就会整轮挂在随机端口上：真机 2026-12-12 的
-// CodeDaddy 就是这样落到 49712，cdp-port.json 被写成随机值，端口契约与外部排障全部失真。
-// 这里只回收「固定候选里的端口」，动态端口自身不参与，避免又把随机端口选回来。
-async function reclaimFixedCdpPort() {
-  if (!CDP_PORT_DYNAMIC) return false;
-  const dynamicPort = CDP_PORT;
-  const fixedPorts = cdpPortCandidates().filter((port) => port !== dynamicPort);
-  // 结束进程后 socket 释放有毫秒级延迟，bind 探针首次失败很常见，给共 3 秒的回收窗口。
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    for (const port of fixedPorts) {
-      if (!(await isLocalPortAvailable(port))) continue;
-      CDP_PORT = port;
-      CDP_PORT_DYNAMIC = false;
-      process.env.WBSWITCH_CDP_PORT = String(port);
-      writeCdpPortFile(port);
-      log('旧实例退出后回收固定 CDP 端口: ' + port + '（放弃动态端口 ' + dynamicPort + '）');
-      return true;
-    }
-    await sleep(300);
-  }
-  log('固定 CDP 端口仍未释放，继续使用动态端口: ' + dynamicPort);
-  return false;
 }
 
 function strictPowerShellLines(cmd) {
@@ -638,16 +470,6 @@ function tasklistProcessIds(names = PROFILE_PROCESS_NAMES) {
   return ids;
 }
 
-function processCdpPort(process) {
-  const commandLine = String(process && process.CommandLine || '');
-  const match = commandLine.match(/(?:^|\s)--remote-debugging-port(?:=|\s+)(\d+)(?:\s|$)/i);
-  return match ? Number(match[1]) : 0;
-}
-
-function processHasCdpArg(process, port = CDP_PORT) {
-  return processCdpPort(process) === Number(port);
-}
-
 function diagnosticRows(processes) {
   return processes.map((p) => ({
     pid: Number(p.ProcessId),
@@ -655,9 +477,6 @@ function diagnosticRows(processes) {
     name: String(p.Name || ''),
     executable: path.basename(String(p.ExecutablePath || '')),
     hasCommandLine: Boolean(String(p.CommandLine || '').trim()),
-    hasCdpArg: processCdpPort(p) > 0,
-    cdpPort: processCdpPort(p) || null,
-    hasExpectedCdpArg: processHasCdpArg(p),
   }));
 }
 
@@ -1281,263 +1100,60 @@ function workBuddyRunning(binary = null) {
   return workBuddyProcesses(binary).length > 0;
 }
 
-function runTaskkill(args) {
-  return new Promise((resolve) => {
-    let settled = false;
-    let timer = null;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve(result);
-    };
-    const p = spawn('taskkill', args, { stdio: 'ignore', windowsHide: true });
-    p.on('error', (error) => finish({ code: null, error }));
-    p.on('exit', (code, signal) => finish({ code, signal, error: null }));
-    timer = setTimeout(() => finish({ code: null, error: new Error('taskkill 超时') }), 10000);
-  });
-}
-
-async function waitForWorkBuddyExit(timeoutMs, binary = null) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!workBuddyRunning(binary)) return true;
-    await sleep(200);
-  }
-  return !workBuddyRunning(binary);
-}
-
-function exitSnapshot(binary = null) {
-  return {
-    binary: binary ? path.basename(binary) : null,
-    processes: processDiagnostics(binary),
-    unverifiedTasklistPids: Array.from(tasklistProcessIds()),
-  };
-}
-
-async function killForExit(args, stage, verifyGone) {
-  const result = await runTaskkill(args);
-  const error = result.error ? result.error.message : '';
-  log(`[exit] ${stage} taskkill=${args.join(' ')} code=${result.code == null ? 'null' : result.code}${error ? ' error=' + error : ''}`);
-  if (result.error || result.code !== 0) {
-    // Windows may report ERRORLEVEL 128 when the target exits between the
-    // caller's identity re-check and taskkill. Accept it only when this exact
-    // target PID has disappeared.
-    if (verifyGone && await verifyGone()) {
-      log(`[exit] ${stage} taskkill 非零但目标 PID 已消失，按竞态成功处理`);
-      return result;
-    }
-    throw result.error || new Error(`${stage} taskkill 失败 (code=${result.code})`);
-  }
-  return result;
-}
-
-async function killVerifiedWorkBuddyProcess(binary, process, force, stage) {
-  const pid = Number(process.ProcessId);
-  const current = workBuddyProcesses(binary).find((item) => Number(item.ProcessId) === pid);
-  if (!current) return false;
-  assertSameProcessIdentity(process, current);
-  await killForExit(
-    [...(force ? ['/F'] : []), '/PID', String(pid)],
-    stage,
-    async () => {
-      const after = workBuddyProcesses(binary).find((item) => Number(item.ProcessId) === pid);
-      if (!after) return true;
-      assertSameProcessIdentity(process, after);
-      return false;
-    }
-  );
-  return true;
-}
-
-async function quitWorkBuddy(binary) {
-  const initial = workBuddyProcesses(binary);
-  if (!initial.length && !workBuddyRunning(binary)) return true;
-
-  if (!initial.length) {
-    throw new Error(`${PROFILE.name} 正在运行，但无法验证其绝对可执行路径；为避免误杀，已停止重启`);
-  }
-
-  log(`[exit] 开始确认退出 profile=${PROFILE.id} snapshot=${JSON.stringify(exitSnapshot(binary))}`);
-  // 按实际 PID 精确结束安装目录中的进程树：每个成员都先经 CIM 路径验证，
-  // 再逐 PID 结束，不按镜像名或未验证 PID 兜底。
-  for (const process of initial) {
-    await killVerifiedWorkBuddyProcess(binary, process, false, '结束已验证进程');
-  }
-  if (await waitForWorkBuddyExit(2500, binary)) {
-    log(`[exit] 已确认退出 profile=${PROFILE.id} snapshot=${JSON.stringify(exitSnapshot(binary))}`);
-    return true;
-  }
-
-  // 单实例宿主可能在第一次 taskkill 后重新生成辅助进程；刷新并重新验证 PID 后强杀两轮。
-  for (let round = 1; round <= 2; round++) {
-    const current = workBuddyProcesses(binary);
-    log(`[exit] 强制结束第 ${round} 轮 snapshot=${JSON.stringify(exitSnapshot(binary))}`);
-    for (const process of current) {
-      await killVerifiedWorkBuddyProcess(binary, process, true, `强制结束第${round}轮`);
-    }
-    if (await waitForWorkBuddyExit(2500, binary)) {
-      log(`[exit] 强制结束后已确认退出 profile=${PROFILE.id} snapshot=${JSON.stringify(exitSnapshot(binary))}`);
-      return true;
-    }
-  }
-
-  const final = exitSnapshot(binary);
-  log(`[exit] 无法确认退出 profile=${PROFILE.id} final=${JSON.stringify(final)}`);
-  const names = final.processes.map((p) => p.name).filter(Boolean).join(',') || 'unknown';
-  const pidsLeft = final.processes.map((p) => p.pid).filter(Boolean).join(',') || 'unknown';
-  throw new Error(`${PROFILE.name} 无法在当前权限模式下安全退出（剩余镜像=${names}; PID=${pidsLeft}）。请手动关闭该程序，并用相同权限重新启动 ${WBS_BRAND}`);
-}
-
-function launchWorkBuddy(wb) {
-  const environmentMode = !!(PROFILE.cdp && PROFILE.cdp.mode === 'environment');
-  const args = environmentMode ? [] : ['--remote-debugging-port=' + CDP_PORT];
-  if (PROFILE.nativeDebugPort) args.push('--inspect=127.0.0.1:' + PROFILE.nativeDebugPort);
-  args.push(...getClientLaunchArgs(DATA_DIR, PROFILE.id, process.platform));
-  // CodeBuddy 空窗口启动会自动新建 ~/CodeBuddy/<时间戳>-<随机码> 工作区；
-  // 带上上次真正打开过的项目文件夹即可避免每次打开都多一个空工作区。
+// 启动器带动宿主客户端正常启动（不带调试参数 不注入任何页面）。
+function launchWorkBuddyHost(wb) {
+  const args = [...getClientLaunchArgs(DATA_DIR, PROFILE.id, process.platform)];
   if (PROFILE.kind === 'codebuddy') {
     args.push(...getCodeBuddyLaunchWorkspaceArgs(PROFILE.userDataRoot, process.platform));
   }
   const env = getWorkBuddyLaunchEnv(PROFILE, DATA_DIR, process.platform, process.env);
-  if (environmentMode) env.WORKBUDDY_REMOTE_DEBUGGING_PORT = String(CDP_PORT);
   const child = spawn(wb, args, {
-    // WorkBuddy 是 GUI 程序：windowsHide:true 会把 STARTUPINFO 的 wShowWindow 置为 SW_HIDE，
-    // 新版 Electron 主窗口显示走 ShowWindow(SW_SHOWDEFAULT) 会继承该值，导致主窗口隐藏启动、
-    // 只剩托盘图标。windowsHide 只应用于控制台子进程防黑窗。
     cwd: path.dirname(wb), detached: true, stdio: 'ignore', windowsHide: false, env,
   });
-  const state = { method: 'node-spawn', pid: Number.isSafeInteger(child.pid) ? child.pid : null, errorCode: null, exitCode: null, signal: null };
-  child.on('error', (e) => {
-    state.errorCode = String(e && e.code || 'spawn-error').slice(0, 80);
-    log('启动 WorkBuddy 失败: ' + e.message);
-  });
-  child.on('exit', (code, signal) => {
-    state.exitCode = Number.isInteger(code) ? code : null;
-    state.signal = signal ? String(signal).slice(0, 32) : null;
-  });
+  const state = { method: 'node-spawn', pid: Number.isSafeInteger(child.pid) ? child.pid : null };
+  child.on('error', (e) => log('启动 ' + PROFILE.name + ' 失败: ' + e.message));
   child.unref();
   return state;
 }
 
-async function waitForWorkBuddyCdp(binary) {
-  await runPendingClientTempCleanup(DATA_DIR, PROFILE, {
-    isStopped: () => getWorkBuddyProcesses().length === 0,
-  });
-  const deadline = Date.now() + CDP_STARTUP_TIMEOUT_MS;
-  let retryWithoutCdpArg = false;
-  let retryOnNextPort = false;
-  let lastDiagnosticAt = 0;
-  let launchStartedAt = Date.now();
-
-  const start = () => {
-    const launched = launchWorkBuddy(binary);
-    launchStartedAt = Date.now();
-    log('WorkBuddy 启动请求已派发 method=' + launched.method + ' expectedPort=' + CDP_PORT +
-      (launched.pid ? ' pid=' + launched.pid : ''));
-  };
-  start();
-
-  while (Date.now() < deadline) {
-    await sleep(1000);
-    if (await isWorkBuddyCdpAt(CDP_PORT, binary)) return true;
-
-    const elapsed = Date.now() - launchStartedAt;
-    const diagnostics = processDiagnostics(binary);
-    const hasProcessWithoutArg = diagnostics.length > 0 && !diagnostics.some((p) => p.hasCdpArg);
-    if (!retryOnNextPort && Date.now() - launchStartedAt >= CDP_PORT_RETRY_GRACE_MS && diagnostics.length === 0 &&
-        await isLocalPortAvailable(CDP_PORT)) {
-      const nextPort = await findNextAvailableCdpPort(CDP_PORT);
-      if (nextPort) {
-        retryOnNextPort = true;
-        CDP_PORT = nextPort;
-        process.env.WBSWITCH_CDP_PORT = String(nextPort);
-        writeCdpPortFile(nextPort);
-        log('当前 CDP 端口未成功监听，改用备用端口重试: ' + nextPort);
-        start();
-        continue;
-      }
-    }
-    if (!(PROFILE.cdp && PROFILE.cdp.mode === 'environment') &&
-        hasProcessWithoutArg && elapsed >= 5000 && !retryWithoutCdpArg) {
-      // 单实例宿主可能接管了第一次启动请求；精确结束该安装目录的进程树后只重试一次。
-      logProcessDiagnostics(binary, '启动后进程未携带 CDP 参数，准备重试');
-      retryWithoutCdpArg = true;
-      await quitWorkBuddy(binary);
-      await sleep(1000);
-      start();
-      continue;
-    }
-    if (Date.now() - lastDiagnosticAt >= 5000) {
-      lastDiagnosticAt = Date.now();
-      log('等待 WorkBuddy CDP: ' + Math.min(Date.now() - (deadline - CDP_STARTUP_TIMEOUT_MS), CDP_STARTUP_TIMEOUT_MS) +
-        'ms/' + CDP_STARTUP_TIMEOUT_MS + 'ms');
-      if (diagnostics.length) logProcessDiagnostics(binary, '等待期间');
-    }
+async function ensureHostClientForStandalone() {
+  let running = false;
+  try {
+    running = nativeWorkBuddyRunning();
+  } catch (e) {
+    log('检测宿主运行状态失败: ' + (e && e.message || e));
   }
-
-  // 端口可能在启动后被系统/其他进程抢占；超时前再扫描候选端口一次，避免只盯着旧的 9222。
-  for (const port of cdpPortCandidates()) {
-    if (port === CDP_PORT) continue;
-    if (await isWorkBuddyCdpAt(port, binary)) {
-      CDP_PORT = port;
-      process.env.WBSWITCH_CDP_PORT = String(port);
-      writeCdpPortFile(port);
-      log('超时前发现 WorkBuddy 使用备用 CDP 端口: ' + port);
-      return true;
-    }
+  if (running) {
+    log(PROFILE.name + ' 已在运行 无需重复启动');
+    return;
   }
-  logProcessDiagnostics(binary, 'CDP 超时最终诊断');
-  return false;
+  notifyFirstWorkBuddyDiscovery();
+  let wb = null;
+  try {
+    wb = findWorkBuddyNative();
+  } catch (e) {
+    log('定位宿主客户端失败: ' + (e && e.message || e));
+  }
+  if (!wb) {
+    log('未找到 ' + PROFILE.name + ' 客户端 跳过宿主启动');
+    return;
+  }
+  const launched = launchWorkBuddyHost(wb);
+  log(PROFILE.name + ' 启动请求已派发 method=' + launched.method + (launched.pid ? ' pid=' + launched.pid : ''));
 }
 
-async function findNextAvailableCdpPort(exclude) {
-  for (const port of cdpPortCandidates()) {
-    if (port === exclude) continue;
-    if (await isWorkBuddyCdpAt(port)) return port;
-    if (await isLocalPortAvailable(port)) return port;
+// 宿主探测可能较慢（首次扫盘） 放到独立后台进程里做 不阻塞启动器弹出独立应用窗口。
+function spawnHostClientInBackground() {
+  try {
+    const child = spawn(process.execPath, [path.join(SCRIPTS_DIR, 'win-launcher.js'), '--standalone-host-only'], {
+      cwd: SCRIPTS_DIR, detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env },
+    });
+    child.on('error', () => {});
+    child.unref();
+    log('已派发后台宿主启动任务');
+  } catch (e) {
+    log('派发后台宿主启动任务失败: ' + (e && e.message || e));
   }
-  return 0;
-}
-
-async function injectNow() {
-  // daemon 的 /api/inject 可能需要等待 renderer 完成首屏；客户端断开不代表 daemon 停止注入。
-  let lastError = '注入请求无响应';
-  for (let attempt = 1; attempt <= INJECT_MAX_ATTEMPTS; attempt += 1) {
-    const response = await httpPost(UI_PORT, '/api/inject', INJECT_REQUEST_TIMEOUT_MS, localApiHeaders());
-    if (!response) {
-      lastError = '注入请求超时，daemon 仍可能在后台重试';
-    } else {
-      let payload = null;
-      try { payload = JSON.parse(response.body || '{}'); } catch (_) {}
-      if (response.status === 200 && payload && payload.ok === true && payload.mounted === true) {
-        return payload;
-      }
-      if (response.status === 401 || response.status === 404) {
-        const detail = payload && payload.error ? ': ' + payload.error : ` (HTTP ${response.status})`;
-        throw new Error(WBS_BRAND + ' 组件注入失败' + detail);
-      }
-      lastError = payload && payload.error
-        ? payload.error
-        : `注入响应未完成 (HTTP ${response.status})`;
-    }
-    if (attempt < INJECT_MAX_ATTEMPTS) {
-      log(`[inject] 第 ${attempt}/${INJECT_MAX_ATTEMPTS} 次未完成：${lastError}；${INJECT_RETRY_DELAY_MS}ms 后重试`);
-      await sleep(INJECT_RETRY_DELAY_MS);
-    }
-  }
-  return { pending: true, error: lastError };
-}
-
-async function injectNowOrPending() {
-  const result = await injectNow();
-  if (!result || result.pending) {
-    const detail = result && result.error ? `（${result.error}）` : '';
-    log(`[inject] launcher 放弃等待，后台继续注入${detail}`);
-    console.log(WBS_BRAND + '：后台正在注入组件，' + PROFILE.name + ' 页面就绪后会自动生效。');
-    return false;
-  }
-  return true;
 }
 
 function hasElevatedSessionConsent() {
@@ -1812,31 +1428,6 @@ async function nativeDaemonDiagnostics() {
   return result;
 }
 
-async function nativeCdpDiagnostics() {
-  const ports = await Promise.all(cdpPortCandidates().map(async (port) => {
-    const [version, targets] = await Promise.all([httpGet(port, '/json/version'), httpGet(port, '/json/list')]);
-    let targetCount = null;
-    let profileTarget = false;
-    if (targets && targets.status === 200) {
-      try {
-        const rows = JSON.parse(targets.body || '[]');
-        if (Array.isArray(rows)) {
-          targetCount = rows.length;
-          profileTarget = rows.some((target) => isTargetForProfile(target, PROFILE));
-        }
-      } catch (_) {}
-    }
-    return {
-      port,
-      versionStatus: version ? version.status : null,
-      targetsStatus: targets ? targets.status : null,
-      targetCount,
-      profileTarget,
-    };
-  }));
-  return { ports, launch: nativeLaunchState ? { ...nativeLaunchState } : null };
-}
-
 function nativeDaemonStatusMatches(status) {
   const identity = readDaemonIdentity();
   return Boolean(
@@ -1938,111 +1529,6 @@ async function ensureDaemonNative(nodeBin) {
   throw error;
 }
 
-async function waitForWorkBuddyCdpNative(binary) {
-  await runPendingClientTempCleanup(DATA_DIR, PROFILE, {
-    // Cleanup is optional: if CIM cannot verify even a headless/prewarm process,
-    // defer it rather than relying only on the native installation-path filter.
-    isStopped: () => !nativeWorkBuddyRunning() && getWorkBuddyProcesses().length === 0,
-  });
-  let restartedAfterHandoff = false;
-  let retriedAfterUpdate = false;
-  let retriedAfterAbnormalExit = false;
-  let installationChanged = false;
-  let launchInstallation = null;
-  let launchStartedAt = 0;
-  const start = () => {
-    launchInstallation = readWorkBuddyInstallation(binary);
-    installationChanged = false;
-    nativeLaunchState = launchWorkBuddy(binary);
-    launchStartedAt = Date.now();
-    log('WorkBuddy 启动请求已派发 method=' + nativeLaunchState.method + ' expectedPort=' + CDP_PORT +
-      (nativeLaunchState.pid ? ' pid=' + nativeLaunchState.pid : ''));
-  };
-  start();
-  const deadline = Date.now() + CDP_STARTUP_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    await sleep(1000);
-    for (const port of cdpPortCandidates()) {
-      if (await isWorkBuddyCdpAt(port)) {
-        CDP_PORT = port;
-        process.env.WBSWITCH_CDP_PORT = String(port);
-        writeCdpPortFile(port);
-        return true;
-      }
-    }
-    const installation = readWorkBuddyInstallation(binary);
-    installationChanged = installationChanged || installation.signature !== launchInstallation.signature;
-    const launchFailed = nativeLaunchFailed(nativeLaunchState);
-    const handoffExited = Number.isInteger(nativeLaunchState && nativeLaunchState.exitCode) &&
-      Date.now() - launchStartedAt >= 5000;
-    if (installationChanged && !retriedAfterUpdate && (launchFailed || handoffExited)) {
-      retriedAfterUpdate = true;
-      // A changed executable/archive during this attempt is evidence of an
-      // installation write, even when the launching child exits successfully
-      // after a single-instance handoff. Keep the original startup deadline
-      // and exact-process checks for both exit paths.
-      log('启动期间安装文件发生变化，等待稳定后重试一次');
-      await waitForStableWorkBuddyInstallation(binary, deadline);
-      // The official updater may have already restarted a usable instance.
-      // Reuse its verified CDP endpoint instead of stopping it again.
-      for (const port of cdpPortCandidates()) {
-        if (await isWorkBuddyCdpAt(port)) {
-          CDP_PORT = port;
-          process.env.WBSWITCH_CDP_PORT = String(port);
-          writeCdpPortFile(port);
-          return true;
-        }
-      }
-      if (nativeWorkBuddyRunning()) await stopNativeWorkBuddy();
-      start();
-      continue;
-    }
-    if (launchFailed) {
-      if (!restartedAfterHandoff && !retriedAfterUpdate && nativeWorkBuddyRunning()) {
-        restartedAfterHandoff = true;
-        log('WorkBuddy 启动进程异常退出但同 profile 进程仍在运行，精确停止后重试一次');
-        await stopNativeWorkBuddy();
-        await sleep(1000);
-        start();
-        continue;
-      }
-      // 客户端偶尔在原生初始化阶段就带着异常码秒退（典型是 STATUS_BREAKPOINT
-      // 0x80000003），同 profile 也没有残留进程：多见于上一次会话留下的单实例锁
-      // 或用户目录锁竞争，重试一次通常就能起来。直接把异常抛给用户会让一次偶发
-      // 变成「产品坏了」的错觉，所以这里再给一次机会，但仍只重试一次。
-      if (!retriedAfterAbnormalExit) {
-        retriedAfterAbnormalExit = true;
-        const code = Number.isInteger(nativeLaunchState && nativeLaunchState.exitCode)
-          ? '0x' + (nativeLaunchState.exitCode >>> 0).toString(16).toUpperCase().padStart(8, '0')
-          : String((nativeLaunchState && nativeLaunchState.errorCode) || 'unknown');
-        log('WorkBuddy 启动进程异常退出（' + code + '）且无残留进程，重试一次');
-        await sleep(1500);
-        start();
-        continue;
-      }
-      const error = new Error(PROFILE.name + ' 启动进程异常退出' +
-        (nativeLaunchState.errorCode ? '（' + nativeLaunchState.errorCode + '）' : '（退出码 ' + nativeLaunchState.exitCode + ' / 0x' + (nativeLaunchState.exitCode >>> 0).toString(16).toUpperCase().padStart(8, '0') + '）'));
-      error.exitCode = 14;
-      error.sentryStage = 'windows-native-launcher-workbuddy-exit';
-      error.sentryExtra = {
-        cdpPort: CDP_PORT,
-        launch: { ...nativeLaunchState },
-        processes: nativeWorkBuddyProcessSummary(),
-        discovery: nativeWorkBuddyDiscoverySummary(),
-      };
-      throw error;
-    }
-    if (!restartedAfterHandoff && !retriedAfterUpdate && handoffExited && nativeWorkBuddyRunning()) {
-      restartedAfterHandoff = true;
-      log('WorkBuddy 启动请求已被无 CDP 的单实例接管，精确停止后重试一次');
-      await stopNativeWorkBuddy();
-      await sleep(1000);
-      start();
-    }
-  }
-  return false;
-}
-
 function nativeLaunchFailed(state) {
   return Boolean(state && (
     state.errorCode ||
@@ -2071,81 +1557,18 @@ async function nativeStartupMain() {
   if (!nodeBin) throw new Error('未找到 Node 运行时');
   if (nodeBin !== path.join(SCRIPTS_DIR, 'runtime', 'node', 'node.exe')) log('未找到内置 Node.js，改用当前运行时: ' + nodeBin);
 
-  await configureCdpPort();
   await configureUiPort();
-  // 先拉起后台 daemon 再探测客户端，与旧版入口的顺序保持一致：CI 冒烟环境
-  // 没有安装 WorkBuddy/CodeBuddy，仍应能通过 /api/status 验证便携包的后台服务；
-  // 早期把客户端探测放在前面，会让无客户端环境下 daemon 根本没启动就报错退出。
+  // 先拉起后台 daemon 再探测客户端：CI 冒烟环境没有安装 WorkBuddy/CodeBuddy，
+  // 仍应能通过 /api/status 验证便携包的后台服务。
   await ensureDaemonNative(nodeBin);
-  let wb = null;
-  if (!(await isWorkBuddyCdp())) {
-    // 首次启动需要在同步的 findWorkBuddyNative 中做注册表/常见目录探测（兜底还有全盘扫描），
-    // 该同步调用期间无法再调度定时器，因此先立即发一次非阻塞气泡提示。
-    notifyFirstWorkBuddyDiscovery();
-    wb = findWorkBuddyNative();
-    if (!wb) {
-      const error = new Error('未找到 ' + PROFILE.name + ' 客户端；请先安装 ' + PROFILE.name + '，或用环境变量 WBSWITCH_WORKBUDDY_BIN 指定 ' + (PROFILE_BINARY_NAME_LIST[0] || '客户端') + ' 的完整路径');
-      error.sentryStage = 'windows-native-launcher-workbuddy-path';
-      error.sentryExtra = {
-        discovery: nativeWorkBuddyDiscoverySummary(),
-        processes: nativeWorkBuddyProcessSummary(),
-      };
-      throw error;
-    }
-  }
-
-  if (await isWorkBuddyCdp()) {
-    await injectNowOrPending();
-    log('WorkBuddy 已在 CDP 模式，组件注入已请求');
+  spawnHostClientInBackground();
+  if (process.env.WBSWITCH_NATIVE_WINDOW === '1') {
+    log('独立应用由原生启动器窗口承载 跳过浏览器窗口');
     return 0;
   }
-
-  // 第一次 isWorkBuddyCdp() 成功时不会解析 wb；若随后 CDP 消失（客户端退出/更新），
-  // 这里必须重新解析客户端路径。解析放在结束进程之前：便携版可能只能从运行中的
-  // 进程映像发现路径，先 stop 再找会丢失唯一线索。
-  if (!wb) {
-    notifyFirstWorkBuddyDiscovery();
-    wb = findWorkBuddyNative();
-    if (!wb) {
-      const error = new Error('未找到 ' + PROFILE.name + ' 客户端；请先安装 ' + PROFILE.name + '，或用环境变量 WBSWITCH_WORKBUDDY_BIN 指定 ' + (PROFILE_BINARY_NAME_LIST[0] || '客户端') + ' 的完整路径');
-      error.sentryStage = 'windows-native-launcher-workbuddy-path';
-      error.sentryExtra = {
-        discovery: nativeWorkBuddyDiscoverySummary(),
-        processes: nativeWorkBuddyProcessSummary(),
-      };
-      throw error;
-    }
-  }
-  if (nativeWorkBuddyRunning()) {
-    log('WorkBuddy 已运行但没有 CDP，按当前 profile 的唯一真实路径精确重启');
-    // 刚关闭客户端时进程还在收尾，先等它自己退出；继续强杀只会得到权限错误。
-    if (!(await waitForNativeWorkBuddyGone(2000))) {
-      await stopNativeWorkBuddy();
-      await sleep(1000);
-    }
-    // 端口探测早于这里，旧实例占着的固定端口当时只能判为不可用而退到动态端口；
-    // 现在旧实例已退出，回探一次把 profile 的固定端口要回来。
-    await reclaimFixedCdpPort();
-  }
-
-  const ok = await waitForWorkBuddyCdpNative(wb);
-  if (!ok) {
-    await captureMessage('等待 WorkBuddy CDP 端口超时', {
-      stage: 'windows-native-launcher-cdp-timeout',
-      extra: {
-        cdpPort: CDP_PORT,
-        timeoutMs: CDP_STARTUP_TIMEOUT_MS,
-        cdp: await nativeCdpDiagnostics(),
-        processes: nativeWorkBuddyProcessSummary(),
-        discovery: nativeWorkBuddyDiscoverySummary(),
-      },
-    }).catch(() => {});
-    return 3;
-  }
-  await sleep(1200);
-  await injectNowOrPending();
-  log('WorkBuddy 已由原生入口启动，组件注入已请求');
-  return 0;
+  const opened = openStandaloneWindow({ port: UI_PORT, dataDir: DATA_DIR, iconPath: path.join(SCRIPTS_DIR, FILE_BASE + '.ico') });
+  log('独立应用窗口已打开: ' + JSON.stringify(opened));
+  return opened.ok ? 0 : 6;
 }
 
 // ---------- legacy script entry ----------
@@ -2154,7 +1577,18 @@ async function nativeStartupMain() {
 // 诊断入口：只解析客户端路径并打印每个来源的发现摘要，不启动任何进程。
 // 排障用 `node scripts/win-launcher.js --discover`，能直接看出是哪个来源找到了客户端、
 // 哪些来源失败（PowerShell/注册表/盘符扫描），避免只能靠「启动失败 错误码 4」猜。
-if (require.main === module && process.argv.includes('--discover')) {
+// 后台宿主启动入口：独立应用窗口弹出后 在后台探测并拉起宿主客户端（不阻塞窗口）。
+if (require.main === module && process.argv.includes('--standalone-host-only')) {
+  (async () => {
+    try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
+    try {
+      await ensureHostClientForStandalone();
+    } catch (e) {
+      log('后台启动宿主失败: ' + (e && e.message || e));
+    }
+    process.exit(0);
+  })();
+} else if (require.main === module && process.argv.includes('--discover')) {
   (async () => {
     try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
     const found = findWorkBuddyNative();
@@ -2208,53 +1642,16 @@ if (require.main === module && process.argv.includes('--discover')) {
     showWindowsMessageBox(WBS_BRAND, '无法自动降回普通用户权限，已拒绝启动管理员权限 ' + WBS_BRAND + '。请重新运行新版安装程序确认兼容安装；普通电脑请开启 UAC 后双击快捷方式重试。');
     process.exit(5);
   }
-  await configureCdpPort();
   await configureUiPort();
-
   await ensureDaemon(nodeBin);
-
-  // 已在 CDP 模式 → 幂等注入
-  if (await isWorkBuddyCdp()) {
-    if (!(await injectNowOrPending())) process.exit(0);
-    log('WorkBuddy 已在调试模式（端口 ' + CDP_PORT + '），组件已注入');
-    console.log(WBS_BRAND + '：' + PROFILE.name + ' 已在调试模式，组件已注入 ✓');
+  spawnHostClientInBackground();
+  if (process.env.WBSWITCH_NATIVE_WINDOW === '1') {
+    log('独立应用由原生启动器窗口承载 跳过浏览器窗口');
     process.exit(0);
   }
-
-  // 未开 CDP → 需要重启 WorkBuddy 带调试端口
-  const wb = findWorkBuddy();
-  if (!wb) {
-    console.error('未找到 WorkBuddy.exe。可用环境变量 WBSWITCH_WORKBUDDY_BIN 指定完整路径。');
-    log('未找到 WorkBuddy.exe');
-    await reportAndExit(2, '未找到 WorkBuddy.exe', 'windows-launcher-workbuddy-path');
-    return;
-  }
-
-  console.log('正在以调试模式重启 ' + PROFILE.name + '（约几秒）...');
-  showWindowsNotification(WBS_BRAND, '正在打开 ' + WBS_BRAND + '，请稍等…');
-
-  // 只在当前普通权限上下文中结束经过绝对路径验证的 PID。若目标以更高完整性
-  // 运行或 CIM 无法证明路径，quitWorkBuddy 会 fail closed，不再执行用户可写的 UAC 脚本。
-  await quitWorkBuddy(wb);
-  await sleep(1000);
-  // 旧实例退出后固定端口才空出来；回探一次，避免整轮落在随机端口上。
-  await reclaimFixedCdpPort();
-  log('重启 WorkBuddy（带 --remote-debugging-port=' + CDP_PORT + '，GUI 继承当前启动权限）: ' + wb);
-  const ok = await waitForWorkBuddyCdp(wb);
-  if (ok) {
-    await sleep(1500);
-    if (!(await injectNowOrPending())) process.exit(0);
-    log('WorkBuddy 已启动（调试模式），组件已注入');
-    console.log(WBS_BRAND + '：' + PROFILE.name + ' 已启动（调试模式），组件已注入 ✓');
-  } else {
-    log('等待 ' + (CDP_STARTUP_TIMEOUT_MS / 1000) + ' 秒未检测到调试端口 ' + CDP_PORT);
-    console.log('等待超时：未检测到调试端口 ' + CDP_PORT + '。可手动执行：cd /d ' + path.dirname(wb) + ' && "' + wb + '" --remote-debugging-port=' + CDP_PORT);
-    await captureMessage('等待 ' + (CDP_STARTUP_TIMEOUT_MS / 1000) + ' 秒未检测到 WorkBuddy CDP 端口', {
-      stage: 'windows-launcher-cdp-timeout',
-      extra: { cdpPort: CDP_PORT, workBuddy: wb, timeoutMs: CDP_STARTUP_TIMEOUT_MS, processes: processDiagnostics(wb) },
-    }).catch(() => {});
-  }
-  process.exit(ok ? 0 : 3);
+  const opened = openStandaloneWindow({ port: UI_PORT, dataDir: DATA_DIR, iconPath: path.join(SCRIPTS_DIR, FILE_BASE + '.ico') });
+  log('独立应用窗口已打开: ' + JSON.stringify(opened));
+  process.exit(opened.ok ? 0 : 6);
 })().catch((e) => {
   log('launcher 异常: ' + (e && e.stack || e));
   console.error(WBS_BRAND + ' 启动异常: ' + (e && e.message || e));
@@ -2273,7 +1670,5 @@ module.exports = {
   showWindowsNotification,
   tasklistProcessIds,
   workBuddyRunning,
-  cdpPortCandidates,
-  reserveEphemeralCdpPort,
   httpGet,
 };

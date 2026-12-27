@@ -101,6 +101,12 @@ cp scripts/builtin/nebula/theme.json "$APP/Contents/Resources/scripts/builtin/ne
 # Injection reads the wordmark at runtime; keep brand assets in both profiles.
 mkdir -p "$APP/Contents/Resources/scripts/assets"
 cp scripts/assets/workdaddy-logo.svg scripts/assets/workdaddy-app-icon.svg scripts/assets/workdaddy-app-icon-source.svg scripts/assets/workbuddy-buddy-mark.svg "$APP/Contents/Resources/scripts/assets/"
+# 窗口与标题栏图标：/panel/icon.ico 与浏览器应用窗口任务栏使用产品图标
+if [ -f release/WorkDaddy.ico ]; then
+  cp release/WorkDaddy.ico "$APP/Contents/Resources/scripts/WorkDaddy.ico"
+elif [ -f scripts/WorkDaddy-1.2.23.ico ]; then
+  cp scripts/WorkDaddy-1.2.23.ico "$APP/Contents/Resources/scripts/WorkDaddy.ico"
+fi
 # Presets are runtime source, independent of the reusable wallpaper/theme shell.
 mkdir -p "$APP/Contents/Resources/scripts/builtin/automations"
 cp scripts/builtin/automations/*.json "$APP/Contents/Resources/scripts/builtin/automations/"
@@ -208,7 +214,6 @@ chmod 755 "$APP/Contents/Resources/scripts/daemon.js" \
   "$APP/Contents/Resources/scripts/lib.js" \
   "$APP/Contents/Resources/scripts/sentry-report.js" \
   "$APP/Contents/Resources/scripts/install.sh" \
-  "$APP/Contents/Resources/scripts/relaunch-with-cdp.sh" \
   "$APP/Contents/Resources/scripts/uninstall.sh" \
   "$APP/Contents/Resources/scripts/apply-update.sh"
 chmod 644 "$APP/Contents/Resources/scripts/session-db.js" \
@@ -279,7 +284,7 @@ if [ "$BUILT_ARCH_PRIORITY" != "$LS_ARCH_PRIORITY" ]; then exit 3; fi
 sed -i.bak "s|^PROFILE=.*|PROFILE=\"${PROFILE}\"|" "$PACKAGE_APP/Contents/MacOS/launcher"
 rm -f "$PACKAGE_APP/Contents/MacOS/launcher.bak"
 # macOS launcher 缺少 profile 环境变量兜底修复：launchd 注册失败时仍必须让
-# daemon 看到与 plist 相同的 profile/data/port，否则 cdp-targets.js 无法归属企业版页面。
+# daemon 看到与 plist 相同的 profile/data/port。
 python3 - "$PACKAGE_APP/Contents/MacOS/launcher" <<'PY'
 from pathlib import Path
 import sys
@@ -296,7 +301,7 @@ path.write_text(source, encoding='utf-8', newline='')
 PY
 # 企业版可能在 /Applications 下使用不同的 .app 名称。把官方路径优先、
 # profile 过滤的自动发现逻辑同步进产物 launcher；这样壳内 launcher 与
-# scripts/relaunch-with-cdp.sh 的行为一致。
+# 独立应用窗口的启动行为一致。
 python3 - "$PACKAGE_APP/Contents/MacOS/launcher" <<'PY'
 import re
 import sys
@@ -404,58 +409,8 @@ APPLESCRIPT
 fi
 '''
 source = source.replace('\n# 清理旧版常驻服务和旧 profile 自启项', chooser + '\n# 清理旧版常驻服务和旧 profile 自启项', 1)
-source = source.replace('for i in $(seq 1 15); do', 'for i in $(seq 1 60); do')
-source = source.replace('等待 15 秒未检测到调试端口', '等待 60 秒未检测到调试端口')
-source = source.replace('osascript -e "quit app \\\"${APP_NAME}\\\"" >/dev/null 2>&1 || true\nsleep 3\npkill -f "$APP_BIN" 2>/dev/null || true',
-                        'if [ -n "$APP_NAME" ]; then osascript -e "quit app \\\"${APP_NAME}\\\"" >/dev/null 2>&1 || true; fi\nsleep 3\nif [ -n "$APP_BIN" ]; then pkill -f "$APP_BIN" 2>/dev/null || true; fi')
-source = source.replace('if pgrep -f "$APP_BIN" >/dev/null 2>&1; then',
-                        'if [ -n "$APP_BIN" ] && pgrep -f "$APP_BIN" >/dev/null 2>&1; then')
-source = source.replace('  notify "WorkDaddy" "未找到 WorkBuddy 应用，启动失败"\n  exit 1',
-                        '  echo "[$(date -u +%FT%TZ)] ${APP_DISCOVERY_ERROR:-未找到 WorkBuddy 应用}: APP_NAME=${APP_NAME} APP_BIN=${APP_BIN}"\n  notify "WorkDaddy" "未找到 WorkBuddy 应用，启动失败"\n  exit 1')
 with open(path, 'w', encoding='utf-8', newline='') as f:
     f.write(source)
-PY
-# 启动器只能复用当前 profile 的 WorkBuddy CDP；否则 CN 包会把 WorkBuddy AI 的端口
-# 当成可复用目标，随后 daemon 按 CN profile 拒绝连接，用户看到的是启动器快速失败。
-python3 - "$PACKAGE_APP/Contents/MacOS/launcher" <<'PY'
-import re
-import sys
-
-path = sys.argv[1]
-with open(path, encoding='utf-8') as f:
-    source = f.read()
-replacement = r'''is_workbuddy_cdp() {
-  local p="$1" body
-  body="$(curl -fsS --max-time 1 "http://127.0.0.1:${p}/json/list" 2>/dev/null || true)"
-  [ -n "$body" ] || return 1
-  case "$PROFILE" in
-    workbuddy-ai)
-      printf '%s' "$body" | grep -Eqi '/WorkBuddy(%20| )AI\.app/|/WorkBuddyAI\.app/'
-      ;;
-    workbuddy-cn)
-      # 归属只认本 profile 的安装包或登录域：同族 Electron 的 /json/version 同样带 WorkBuddy 字样
-      printf '%s' "$body" | grep -Eqi '/WorkBuddy\.app/|//([^/"]*\.)?workbuddy\.cn/' || return 1
-      ! printf '%s' "$body" | grep -Eqi '/CodeBuddy(%20| )?CN\.app/|//([^/"]*\.)?codebuddy\.cn/'
-      ;;
-    codebuddy-cn|codebuddy-intl)
-      local native_port=9244
-      [ "$PROFILE" = codebuddy-intl ] && native_port=9245
-      curl -fsS --max-time 1 "http://127.0.0.1:$native_port/json/list" >/dev/null 2>&1 || return 1
-      body="$(curl -fsS --max-time 1 "http://127.0.0.1:${p}/json/list" 2>/dev/null || true)"
-      local expected="$APP_NAME"
-      expected="${expected// /%20}"
-      printf '%s' "$body" | grep -Fqi "/${expected}.app/"
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}'''
-updated, count = re.subn(r'is_workbuddy_cdp\(\) \{.*?\n\}', replacement, source, count=1, flags=re.S)
-if count != 1:
-    raise SystemExit('macOS launcher 缺少可替换的 profile CDP 判定函数')
-with open(path, 'w', encoding='utf-8', newline='') as f:
-    f.write(updated)
 PY
 python3 - "$PACKAGE_APP/Contents/MacOS/launcher" "$PACKAGE_APP_NAME" <<'PYBRAND'
 from pathlib import Path
@@ -478,59 +433,6 @@ PYBRAND
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $PACKAGE_APP_NAME" "$PACKAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $PACKAGE_APP_NAME" "$PACKAGE_APP/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $PACKAGE_APP_NAME" "$PACKAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $MAC_BUNDLE_ID" "$PACKAGE_APP/Contents/Info.plist"
-# LaunchServices must own the target app identity, rather than inheriting the shell launcher.
-python3 - "$PACKAGE_APP/Contents/MacOS/launcher" <<'PY'
-import sys
-from pathlib import Path
-p = Path(sys.argv[1])
-s = p.read_text()
-old = 'nohup "$APP_BIN" --remote-debugging-port="$PORT" >/dev/null 2>&1 &\ndisown 2>/dev/null || true'
-new = '''TARGET_APP_BUNDLE="${APP_BIN%/Contents/MacOS/*}"
-if [ "$TARGET_APP_BUNDLE" = "$APP_BIN" ] || [ ! -d "$TARGET_APP_BUNDLE" ]; then
-  notify "WorkDaddy" "WorkBuddy 应用路径无效，启动失败"
-  exit 1
-fi
-OPEN_ARGS=(--args "--remote-debugging-port=$PORT")
-case "$PROFILE" in
-  codebuddy-cn) OPEN_ARGS+=(--inspect=127.0.0.1:9244) ;;
-  codebuddy-intl) OPEN_ARGS+=(--inspect=127.0.0.1:9245) ;;
-esac
-if ! /usr/bin/open -a "$TARGET_APP_BUNDLE" "${OPEN_ARGS[@]}"; then
-  notify "WorkDaddy" "无法启动 WorkBuddy，请重试"
-  exit 1
-fi'''
-# 模板壳可能已自带 /usr/bin/open 启动块，并在其中加入额外逻辑（如 CodeBuddy
-# 工作区复用）；只要启动锚点已存在就视为已修复，不能再按旧文本整段比对。
-if '/usr/bin/open -a "$TARGET_APP_BUNDLE"' not in s:
-    if old not in s:
-        raise SystemExit('macOS launcher 缺少应用启动锚点')
-    s = s.replace(old, new)
-p.write_text(s)
-PY
-# 注入完成后把目标 WorkBuddy 置前台，避免复用已有 CDP 时 Dock 仍停留在启动器上。
-python3 - "$PACKAGE_APP/Contents/MacOS/launcher" <<'PY'
-import re
-import sys
-
-path = sys.argv[1]
-with open(path, encoding='utf-8') as f:
-    source = f.read()
-activation = '''activate_target_app() {
-  # WorkDaddy 只负责启动/注入；前台归属应回到用户实际使用的 WorkBuddy。
-  osascript -e "tell application \\\"${APP_NAME}\\\" to activate" >/dev/null 2>&1 || true
-}
-'''
-if 'activate_target_app() {' not in source:
-    source, count = re.subn(r'(notify\(\) \{[^\n]*\}\n)', r'\1\n' + activation, source, count=1)
-    if count != 1:
-        raise SystemExit('macOS launcher 缺少可插入激活函数的位置')
-source = source.replace('  echo "[$(date -u +%FT%TZ)] manual inject result: ${INJECT_RESULT:0:500}"\n  exit 0',
-                        '  echo "[$(date -u +%FT%TZ)] manual inject result: ${INJECT_RESULT:0:500}"\n  activate_target_app\n  exit 0')
-source = source.replace('  echo "[$(date -u +%FT%TZ)] manual inject result: ${INJECT_RESULT:0:500}"\nelse',
-                        '  echo "[$(date -u +%FT%TZ)] manual inject result: ${INJECT_RESULT:0:500}"\n  activate_target_app\nelse')
-with open(path, 'w', encoding='utf-8', newline='') as f:
-    f.write(source)
-PY
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$PACKAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "$PACKAGE_APP/Contents/Info.plist"
 # 无论源码壳当前版本如何，每次产物都必须让 daemon 版本与安装包版本一致。

@@ -84,6 +84,12 @@ test('清理只删旧包清单差集与已知历史包残留，绝不碰用户�
   const staleFiles = [
     'removed-module.js', 'removed-dir/helper.js', 'credit-rotation.js',
     'rotation-plan.js', 'third-party-models.js', 'builtin/automations/keep-accounts-active.json',
+    'growth-plane.js', 'growth-resource-cleanup.js', 'growth-session-cleanup.js',
+    'autostart.js', 'session-backup-housekeeping.js',
+    'builtin/automations/growth-one-click-all-full.json',
+    'builtin/automations/growth-one-click-all.json',
+    'builtin/automations/growth-one-click-current-full.json',
+    'builtin/automations/growth-one-click-current.json',
   ];
   for (const rel of staleFiles) writeFile(appDir, 'scripts/' + rel, 'stale:' + rel);
   const accountBridge = writeFile(appDir, 'scripts/account-bridge.js', 'legacy account-bridge');
@@ -136,6 +142,46 @@ test('清理只删旧包清单差集与已知历史包残留，绝不碰用户�
   });
   assert.equal(third.removedCount, 0, '重新引入同名包文件且在新清单中时必须保留');
   assert.equal(fs.existsSync(path.join(scripts, 'account-bridge.js')), true);
+});
+
+test('从 5.2.0.21 状态升级时，旧版遗留的 5 个脚本与 4 个自动化 JSON 由历史清单兜底清理（#140）', async (t) => {
+  const legacyLeftovers = [
+    'growth-plane.js', 'growth-resource-cleanup.js', 'growth-session-cleanup.js',
+    'autostart.js', 'session-backup-housekeeping.js',
+    'builtin/automations/growth-one-click-all-full.json',
+    'builtin/automations/growth-one-click-all.json',
+    'builtin/automations/growth-one-click-current-full.json',
+    'builtin/automations/growth-one-click-current.json',
+  ];
+  for (const rel of legacyLeftovers) {
+    assert.ok(C.LEGACY_REMOVED_FILES.includes(rel), rel + ' 必须纳入历史清理清单');
+  }
+
+  const appDir = tempDir(t);
+  const dataDir = path.join(appDir, '..', path.basename(appDir) + '-data');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const scripts = path.join(appDir, 'scripts');
+  const newFiles = ['daemon.js', 'package-cleanup.js', 'builtin/automations/daily-account-checkin.json'];
+  for (const rel of [...newFiles, ...legacyLeftovers]) writeFile(appDir, 'scripts/' + rel, 'x:' + rel);
+  const userFiles = ['growth-plane.js.bak', 'my-growth-notes.json'];
+  for (const rel of userFiles) writeFile(appDir, 'scripts/' + rel, 'user:' + rel);
+  writeManifest(appDir, newFiles);
+  // 5.2.0.21 写下的状态只记录当时清单内的文件，这 9 个残留不在其中，只能靠历史清单兜底。
+  writeFile(dataDir, 'update/package-files-state.json', JSON.stringify({
+    schema: 1, version: '5.2.0.21', files: newFiles,
+  }));
+
+  const result = await C.cleanupStalePackageFiles({ appDir, dataDir, currentVersion: '5.2.0.22' });
+  assert.equal(result.failedCount, 0, JSON.stringify(result.failed));
+  assert.deepEqual(new Set(result.removed), new Set(legacyLeftovers));
+  for (const rel of legacyLeftovers) {
+    assert.equal(fs.existsSync(path.join(scripts, ...rel.split('/'))), false, rel + ' 应被删除');
+  }
+  for (const rel of [...newFiles, ...userFiles]) {
+    assert.equal(fs.existsSync(path.join(scripts, ...rel.split('/'))), true, rel + ' 不应被删除');
+  }
+  const backupDir = path.join(dataDir, 'update', 'cleanup-backup', '5.2.0.22', 'scripts');
+  assert.equal(fs.readFileSync(path.join(backupDir, 'growth-plane.js'), 'utf8'), 'x:growth-plane.js');
 });
 
 test('manifest 缺失/损坏跳过清理，备份失败时不删原文件，CLI 异常也返回 0', async (t) => {

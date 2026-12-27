@@ -388,12 +388,9 @@ test('流式签名逐秒变化并识别 complete:true + isRequestTerminal:false'
   assert.doesNotMatch(injectSource, /tail\.complete !== true && tail\.isEnd !== true/);
 });
 
-test('浮层挂到持久层，缓存命中项移除，README 提示不与 wb-capsule 同装', () => {
+test('浮层挂到持久层，缓存命中项移除', () => {
   assert.doesNotMatch(injectSource, /data-usage-metric="cache"/);
   assert.doesNotMatch(injectSource, /applyUsageCacheRow|cacheLastPct|cacheTotalPct/);
   assert.match(injectSource, /conversationUsage\.popover = popover;\s*mountPersistentOverlay\(popover\)/);
   assert.match(injectSource, /slot\.parentNode\.insertBefore\(unit, slot\)/);
-  const readme = read('README.md');
-  assert.match(readme, /wb-capsule/);
-  assert.match(readme, /不建议[^。\n]*wb-capsule[^。\n]*同装|不建议与 wb-capsule/);
 });

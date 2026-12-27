@@ -153,13 +153,13 @@ function loadDaemonPinBlock(options) {
   const end = daemon.indexOf('async function captureSessionPins()', start);
   assert.ok(start > 0 && end > start, 'daemon 置顶同步代码块必须存在');
   const context = {
-    createSessionPinSync, readPinsInRenderer, applyPinsInRenderer, path, DATA_DIR: os.tmpdir(), PROFILE: { kind: options.kind },
-    cdp: { connected: true }, log: () => {}, currentAccount: () => ({ uid: options.currentUid, rawUid: options.currentUid, type: 'personal', enterpriseId: '' }),
+    createSessionPinSync, path, DATA_DIR: os.tmpdir(), PROFILE: { kind: options.kind },
+    log: () => {}, currentAccount: () => ({ uid: options.currentUid, rawUid: options.currentUid, type: 'personal', enterpriseId: '' }),
     sessionAccountAmbiguous: () => false, sqliteQuery: options.query, sqliteRun: options.run || (async () => ({ changes: 0 })),
     sqlPlaceholders: (values) => values.map(() => '?').join(','), isValidSessionId: (id) => typeof id === 'string' && /^[A-Za-z0-9_-]+$/.test(id),
     invalidateSpaceIndexCache: () => {}, workspaceKeyOf: (value) => String(value || '').replace(/\\/g, '/').toLowerCase(),
     sharedSessionPoolEnabled: () => !!options.pool, resolveAutoCopyTargetId: (source, target, id) => (options.mapTarget ? options.mapTarget(source, target, id) : ''),
-    cdpSend: options.cdpSend || (async () => ({ result: { value: null } })), setTimeout, clearTimeout,
+    setTimeout, clearTimeout,
   };
   vm.createContext(context);
   vm.runInContext(daemon.slice(start, end) +
@@ -217,23 +217,30 @@ test('写入校验拒绝归属不符，CodeDaddy 会话置顶与 WorkBuddy 工�
   assert.equal(await code.applyPinActions('target', { pinSessions: [], unpinSessions: [], pinSpaces: ['sp1'], unpinSpaces: [] }), false, 'CodeDaddy 没有工作区置顶');
   assert.deepEqual(clone(await code.readPinSnapshotForAccount('target')), { sessions: [], spaces: [] });
   const spaces = new Map([['sp1', { id: 'sp1', user_id: 'source', pinned: 0 }]]);
-  const cdpExpressions = [];
+  const pinRows = new Map([['s1', { id: 's1', user_id: 'target', pin_order: 0 }]]);
   const wb = loadDaemonPinBlock({
     kind: 'workbuddy', pool: true, currentUid: 'target',
-    query: async (sql, params) => (/SELECT id FROM spaces WHERE user_id/.test(sql)
-      ? [...spaces.values()].filter((row) => row.user_id === params[0] && row.pinned !== 0).map((row) => ({ id: row.id }))
-      : /SELECT id, pinned FROM spaces WHERE id IN/.test(sql)
-        ? [...spaces.values()].filter((row) => params.slice(0, -1).includes(row.id) && row.user_id === params.at(-1)).map((row) => ({ id: row.id, pinned: row.pinned })) : []),
-    run: async (sql, params) => { if (/UPDATE spaces SET pinned/.test(sql)) { const row = spaces.get(params[2]); if (row && row.user_id === params[3]) row.pinned = params[0]; } },
-    cdpSend: async (method, payload) => { cdpExpressions.push(payload.expression); return { result: { value: /applyPinsInRenderer/.test(payload.expression) ? true : [] } }; },
+    query: async (sql, params) => {
+      if (/SELECT id FROM spaces WHERE user_id/.test(sql)) return [...spaces.values()].filter((row) => row.user_id === params[0] && row.pinned !== 0).map((row) => ({ id: row.id }));
+      if (/SELECT id, pinned FROM spaces WHERE id IN/.test(sql)) return [...spaces.values()].filter((row) => params.slice(0, -1).includes(row.id) && row.user_id === params.at(-1)).map((row) => ({ id: row.id, pinned: row.pinned }));
+      if (/SELECT COALESCE\(MAX\(pin_order\)/.test(sql)) return [{ maxPin: Math.max(0, ...[...pinRows.values()].filter((row) => row.user_id === params[0]).map((row) => row.pin_order)) }];
+      if (/SELECT id, pin_order FROM sessions WHERE id IN/.test(sql)) return [...pinRows.values()].filter((row) => params.slice(0, -1).includes(row.id) && row.user_id === params.at(-1)).map((row) => ({ id: row.id, pin_order: row.pin_order }));
+      if (/pin_order > 0/.test(sql)) return [...pinRows.values()].filter((row) => row.user_id === params[0] && row.pin_order > 0).map((row) => ({ id: row.id }));
+      return [];
+    },
+    run: async (sql, params) => {
+      if (/UPDATE spaces SET pinned/.test(sql)) { const row = spaces.get(params[2]); if (row && row.user_id === params[3]) row.pinned = params[0]; }
+      else if (/UPDATE sessions SET pin_order = 0/.test(sql)) { const row = pinRows.get(params[0]); if (row && row.user_id === params[1]) row.pin_order = 0; }
+      else if (/UPDATE sessions SET pin_order = \?/.test(sql)) { const row = pinRows.get(params[1]); if (row && row.user_id === params[2]) row.pin_order = params[0]; }
+    },
   });
   assert.equal(await wb.applyPinActions('target', { pinSessions: [], unpinSessions: [], pinSpaces: ['sp1'], unpinSpaces: [] }), false, '归属未迁移写 0 行必须失败');
   spaces.get('sp1').user_id = 'target';
   assert.equal(await wb.applyPinActions('target', { pinSessions: [], unpinSessions: [], pinSpaces: ['sp1'], unpinSpaces: [] }), true);
   assert.deepEqual(clone(await wb.readPinSnapshotForAccount('target')), { sessions: [], spaces: ['sp1'] });
   assert.equal(await wb.applyPinActions('target', { pinSessions: ['s1'], unpinSessions: [], pinSpaces: [], unpinSpaces: [] }), true);
-  assert.match(cdpExpressions.at(-1), /applyPinsInRenderer/);
-  assert.match(cdpExpressions.at(-1), /"pinSessions":\["s1"\]/);
+  assert.equal(pinRows.get('s1').pin_order, 1);
+  assert.deepEqual(clone(await wb.readPinSnapshotForAccount('target')), { sessions: ['s1'], spaces: ['sp1'] });
 });
 test('CodeDaddy 会话存储视图暴露 pinned/pinned_at 并把置顶差异写回', async () => {
   const { createCodeBuddySessionStore } = require('../codebuddy-session-store.js');

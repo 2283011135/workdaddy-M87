@@ -86,12 +86,9 @@ test('凭据入口防线：不重放、不覆盖正在使用的登录位', () =>
   assert.match(switchRoute, /sourceUid && sourceUid === uid[\s\S]{0,260}unchanged: true/, '同账号切号直接返回无操作');
   const del = slice("if (req.method === 'POST' && p === '/api/delete')", "if (req.method === 'POST' && p === '/api/logout')");
   assert.match(del, /String\(active\.uid \|\| ''\) === uid[\s\S]{0,180}ACCOUNT_ACTIVE/, '当前账号不可删除');
-  const imp = slice("if (req.method === 'POST' && p === '/api/accounts/import')", '// 清空输入框');
+  const imp = slice("if (req.method === 'POST' && p === '/api/accounts/import')", '  // 主题列表（内置 + 用户自定义）');
   assert.match(imp, /const holder = liveAccountHolder\(uid\)[\s\S]{0,500}sameSessionCredential\(holder\.session\.auth/, '导入不得覆盖本地持有的不同链');
   const cli = slice("if (req.method === 'POST' && p === '/api/cli/switch')", "if (req.method === 'GET' && p === '/api/accounts')");
   assert.match(cli, /releaseCliSwitch = await assertAccountSwitchIdle\(\)/);
-  const restore = slice('async function restoreScheduledScopedAuth() {', 'function enqueueScheduledScopedRun(');
-  assert.match(restore, /persistedAccountRejection\(originalUid[\s\S]{0,260}跳过恢复旧登录快照[\s\S]{0,300}restoreAuthSnapshot\(snapshot/, '被吊销原账号不得恢复旧快照');
-  assert.match(restore, /releaseRestoreSwitch = await assertAccountSwitchIdle\(\)/);
   assert.match(fs.readFileSync(path.join(scriptsDir, 'lib.js'), 'utf8'), /function parseAuthFile\(file, options = \{\}\) \{[\s\S]{0,300}isLogoutMarkerActive\(file\)[\s\S]{0,80}return null/, '解析登录文件必须尊重 .logged-out 标记');
 });

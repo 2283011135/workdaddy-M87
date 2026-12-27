@@ -140,8 +140,8 @@ test('三端启动脚本都带上次项目，四个产品包共用同一构建�
   const macApp = read('scripts/macos-app-shell/launcher');
   assert.match(macApp, /codebuddy-launch-workspace\.js/, 'macOS 应用壳接上新模块');
   assert.match(macApp, /--platform=darwin/, 'macOS 传 darwin');
-  assert.match(read('scripts/relaunch-with-cdp.sh'), /--platform=darwin/, 'macOS 命令行启动同样处理');
-  assert.match(read('scripts/relaunch-with-cdp-linux.sh'), /--platform=linux/, 'Linux 启动脚本同样处理');
+  assert.match(read('scripts/relaunch.sh'), /--platform=darwin/, 'macOS 命令行启动同样处理');
+  assert.match(read('scripts/relaunch-linux.sh'), /--platform=linux/, 'Linux 启动脚本同样处理');
   const products = Object.keys(profiles.BUILD_PRODUCTS || {});
   assert.deepEqual(products.sort(), ['codebuddy-cn', 'codebuddy-intl', 'workbuddy-ai', 'workbuddy-cn'], '四个产品包都要覆盖');
 });

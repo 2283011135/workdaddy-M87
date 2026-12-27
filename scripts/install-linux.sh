@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# WorkDaddy Linux 安装脚本（CDP 版）
+# WorkDaddy Linux 安装脚本（独立应用版）
 #
 # 上游只发布了 macOS(.dmg) / Windows(.exe) 两个包，本脚本补齐 Linux：
 #   1) 解析 XDG 数据目录并创建备份目录
 #   2) 写入 workbuddy-target.json（把 Linux 可执行文件路径固定下来）
 #   3) 首次同步当前登录账号
 #   4) 用 setsid 脱离 WorkBuddy 进程树后台启动守护进程
-#   5) 等待 /api/status 就绪并打印后续步骤
+#   5) 等待 /api/status 就绪并打开独立应用窗口
 #
 # 用法:
 #   bash scripts/install-linux.sh
@@ -17,7 +17,6 @@
 #   WBSWITCH_PROFILE       客户端 profile（默认 workbuddy-cn）
 #   WBSWITCH_DATA_DIR      备份数据目录（默认 $XDG_CONFIG_HOME/WorkDaddy[/profiles/<id>]）
 #   WBSWITCH_PORT          Web 管理界面端口
-#   WBSWITCH_CDP_PORT      指定 CDP 端口
 #   WBSWITCH_WORKBUDDY_BIN 直接指定 WorkBuddy 可执行文件
 set -euo pipefail
 
@@ -214,7 +213,7 @@ fi
 [ -n "${WBSWITCH_WORKBUDDY_LAUNCHER:-}" ] && echo "==> 启动器: $WBSWITCH_WORKBUDDY_LAUNCHER"
 
 if [ "${NO_START:-0}" = "1" ]; then
-  echo "==> --no-start：跳过启动守护进程（可稍后用 relaunch-with-cdp-linux.sh 启动）"
+  echo "==> --no-start：跳过启动守护进程（可稍后用 relaunch-linux.sh 启动）"
 else
 # 关键：用 setsid 脱离当前会话/进程组。
 # 若从 WorkBuddy 内置终端启动，守护进程会挂在 WorkBuddy 进程树下，
@@ -243,32 +242,36 @@ echo "=============================================="
 if [ "${NO_START:-0}" = "1" ]; then
   echo "✅ 准备完成（--no-start：守护进程未启动）"
   echo "   数据目录与客户端配置已就绪，可直接执行下面的「下一步」；"
-  echo "   该脚本会先启动守护进程，再带 CDP 重启 WorkBuddy。"
+  echo "   该脚本会启动守护进程并打开独立应用窗口。"
 elif [ "$UI_UP" = "1" ]; then
   echo "✅ 安装完成！"
 else
   echo "⚠️  守护进程已启动，但 20 秒内未响应 /api/status"
   echo "   请查看日志: tail -50 \"$DATA_DIR/daemon.log\""
 fi
-echo "   Web 界面 : http://127.0.0.1:${UI_PORT}"
+echo "   服务状态 : http://127.0.0.1:${UI_PORT}"
 echo "   备份目录 : ${DATA_DIR}"
 echo "   客户端   : ${PROFILE}"
-echo "   CDP 端口 : ${WBSWITCH_CDP_PORT:-自动选择 (9222-9232/9333)}"
 echo "   开机自启 : 已禁用（需要时手动启动）"
 echo ""
-echo "下一步：让 CDP 生效（必须，否则无法注入组件）"
+echo "下一步：打开独立应用窗口"
 if [ "$PROFILE" = "workbuddy-ai" ]; then
   echo "   海外版必须走封装脚本（它会设好隔离 HOME，数据根才不会指错）："
   echo "     bash \"$DIR/scripts/workbuddy-ai-linux.sh\" relaunch"
 else
-  echo "   bash \"$DIR/scripts/relaunch-with-cdp-linux.sh\""
+  echo "   bash \"$DIR/scripts/relaunch-linux.sh\""
 fi
-echo "   该脚本会退出并以 --remote-debugging-port 重启 WorkBuddy，"
-echo "   之后右下角会出现账号切换组件。"
+echo "   该脚本会确保后台服务并打开独立应用窗口，"
+echo "   账号切换与登录备份在独立窗口内完成，不修改官方客户端。"
 echo "=============================================="
 
-# 尝试打开管理界面（无图形会话时静默失败）
-if command -v xdg-open >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-  xdg-open "http://127.0.0.1:${UI_PORT}" >/dev/null 2>&1 || true
+# 尝试打开独立应用窗口（没有 Chromium 内核浏览器时退回默认浏览器打开同一面板）
+if [ "${NO_START:-0}" != "1" ] && [ "$UI_UP" = "1" ]; then
+  if ! "$NODE" "$DIR/scripts/standalone-window.js" --port "$UI_PORT" --data-dir "$DATA_DIR" --profile "$PROFILE"; then
+    if command -v xdg-open >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+      PANEL_TICKET="$(cat "${DATA_DIR}/.panel-ticket" 2>/dev/null | tr -d '\r\n')"
+      xdg-open "http://127.0.0.1:${UI_PORT}/panel?window=1${PANEL_TICKET:+&ticket=$PANEL_TICKET}" >/dev/null 2>&1 || true
+    fi
+  fi
 fi
 exit 0

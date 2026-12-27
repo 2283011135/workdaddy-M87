@@ -23,7 +23,7 @@ function injectSlice(from, to) {
 
 function createInjectBuilder() {
   const start = daemonSource.indexOf('const INJECT_SOURCE_FILES = [');
-  const end = daemonSource.indexOf('function injectWidgetManual()', start);
+  const end = daemonSource.indexOf('function readLogTail(maxLines = 120) {', start);
   assert.ok(start > 0 && end > start, '注入组装器必须保持独立边界');
   const cssPath = path.join(scriptsDir, 'daddy-ui.css');
   const reads = [];
@@ -181,7 +181,7 @@ function stashPanelHarness() {
   return { sandbox, card, list, scope, count };
 }
 
-test('暂存卡片真实渲染：按账号与会话过滤，跨会话发送禁用并说明原因', () => {
+test('暂存卡片真实渲染：按账号与会话过滤，不提供发送入口', () => {
   const h = stashPanelHarness();
   h.sandbox.renderStashRecords({
     current: 'U1',
@@ -197,7 +197,7 @@ test('暂存卡片真实渲染：按账号与会话过滤，跨会话发送禁�
   assert.equal(h.scope.textContent, '当前会话');
   assert.match(h.list.innerHTML, /data-key="k1"/);
   assert.match(h.list.innerHTML, /class="wbs-stash-row is-queue" data-key="k2"/, '官方队列暂存带队列标记');
-  assert.match(h.list.innerHTML, /data-stash-send="k2">发送</, '当前会话队列条目可发送');
+  assert.doesNotMatch(h.list.innerHTML, /data-stash-send/, '独立应用没有宿主输入框 不提供发送按钮');
   assert.doesNotMatch(h.list.innerHTML, /data-key="k3"/, '别的账号的暂存不显示');
   assert.doesNotMatch(h.list.innerHTML, /data-key="k4"/, '当前会话范围不显示别的会话');
 
@@ -206,7 +206,7 @@ test('暂存卡片真实渲染：按账号与会话过滤，跨会话发送禁�
   assert.equal(h.scope.textContent, '全部会话');
   assert.match(h.list.innerHTML, /data-key="k4"/, '切到全部会话后显示当前账号其他会话');
   assert.doesNotMatch(h.list.innerHTML, /data-key="k3"/, '切到全部会话也不显示别的账号');
-  assert.match(h.list.innerHTML, /data-stash-send="k4" disabled title="请先切换到对应会话再发送"/, '跨会话发送禁用并说明原因');
+  assert.doesNotMatch(h.list.innerHTML, /data-stash-send/, '全部会话范围同样没有发送按钮');
 
   h.sandbox.sessState.stash = false;
   h.list.innerHTML = 'stale';

@@ -1,6 +1,7 @@
 # 运行时与安装产物（可重新获取或构建）
 scripts/runtime/
 *.exe
+*.exe.old
 # 构建必需的第三方二进制，随源码携带（electron/rcedit，供自定义图标功能改写 exe 图标资源）
 !scripts/rcedit-x64.exe
 *.msi
@@ -68,6 +69,9 @@ scripts/WorkDaddy.ico
 # GitHub Actions 工作流需要纳入版本控制
 !.github/
 !.github/**
+
+# 匿名使用统计接收端本地数据（SQLite 数据库与 WAL 文件）
+collector/data/
 
 # 推送前钩子（pre-push 执行版本检查与单元测试）
 !.githooks/

@@ -30,27 +30,27 @@ function capsFor(id, overrides) {
   return { ...profile.capabilities, appName: profile.appName, ...(overrides || {}) };
 }
 function renderThemePane(caps) {
-  const sandbox = { CAPS: caps, WBS_BRAND: caps.appName || 'WorkDaddy', WBS_PROFILE_IS_AI: false, themePane: { dataset: {}, innerHTML: '' }, wireThemePane() {}, applyAvatar() {}, esc: String, escAttr: String, toast() {}, root: {} };
+  const sandbox = { CAPS: caps, WDD_STANDALONE: false, WBS_BRAND: caps.appName || 'WorkDaddy', WBS_PROFILE_IS_AI: false, themePane: { dataset: {}, innerHTML: '' }, wireThemePane() {}, applyAvatar() {}, esc: String, escAttr: String, toast() {}, root: {} };
   vm.createContext(sandbox);
   vm.runInContext(THEME_SOURCE + '\nbuildThemePane();', sandbox);
   return sandbox.themePane.innerHTML;
 }
 function renderEnhancePane(caps) {
-  const sandbox = { CAPS: caps, MODEL_COPY_SVG: '<svg data-icon="copy"></svg>', EXPORT_ICON: '<svg data-icon="export"></svg>', IMPORT_ICON: '<svg data-icon="import"></svg>',
+  const sandbox = { CAPS: caps, WDD_STANDALONE: false, MODEL_COPY_SVG: '<svg data-icon="copy"></svg>', EXPORT_ICON: '<svg data-icon="export"></svg>', IMPORT_ICON: '<svg data-icon="import"></svg>',
     enhancePane: { dataset: {}, innerHTML: '', children: [], querySelector: () => null, querySelectorAll: () => [] }, wireEnhancePane() {}, wireSessionControls() {}, esc: String, escAttr: String, toast() {}, root: {} };
   vm.createContext(sandbox);
   vm.runInContext(ENHANCE_SOURCE + '\nbuildEnhancePane();', sandbox);
   return sandbox.enhancePane.innerHTML;
 }
 function renderPcPane(caps, platform) {
-  const sandbox = { CAPS: caps, WBS_PLATFORM: platform || 'win32', WBS_LANGUAGE: 'zh', pcPane: { dataset: {}, innerHTML: '' }, wirePcPane() {}, esc: String, escAttr: String, root: {} };
+  const sandbox = { CAPS: caps, WDD_STANDALONE: false, WBS_PLATFORM: platform || 'win32', WBS_LANGUAGE: 'zh', pcPane: { dataset: {}, innerHTML: '' }, wirePcPane() {}, esc: String, escAttr: String, root: {} };
   vm.createContext(sandbox);
   vm.runInContext(PC_SOURCE + '\nbuildPcPane();', sandbox);
   return sandbox.pcPane.innerHTML;
 }
 function renderAboutPane(caps, platform) {
-  const sandbox = { CAPS: caps, WBS_BRAND: caps.appName || 'WorkDaddy', WBS_PLATFORM: platform || 'win32', WBS_VERSION: '1.2.34', WBS_LANGUAGE: 'zh', hiddenToolsUnlocked: false,
-    aboutPane: { dataset: {}, innerHTML: '', querySelector: () => null }, esc: String, escAttr: String, api: () => Promise.resolve({ ok: false }), setLanguage() {}, toast() {}, root: {}, resumePendingUpdateCheck() {}, wireClientLaunchSettings() {}, wireStorageUsage() {}, acRenderMonitorLogModal() {}, checkForUpdate() {} };
+  const sandbox = { CAPS: caps, WDD_STANDALONE: false, WBS_BRAND: caps.appName || 'WorkDaddy', WBS_PLATFORM: platform || 'win32', WBS_VERSION: '1.2.34', WBS_LANGUAGE: 'zh', hiddenToolsUnlocked: false,
+    aboutPane: { dataset: {}, innerHTML: '', querySelector: () => null }, esc: String, escAttr: String, api: () => Promise.resolve({ ok: false }), setLanguage() {}, toast() {}, root: {}, resumePendingUpdateCheck() {}, wireClientLaunchSettings() {}, wireStorageUsage() {}, wireUsageAnalyticsSetting() {}, acRenderMonitorLogModal() {}, checkForUpdate() {} };
   vm.createContext(sandbox);
   vm.runInContext(ABOUT_SOURCE + '\nbuildAboutPane();', sandbox);
   return sandbox.aboutPane.innerHTML;
@@ -68,16 +68,16 @@ const EXPECTATIONS = [
   ['theme', '.wbs-avatar-card', PRODUCTS, 'programIcon'], ['theme', '#wbs-avatar-edit', PRODUCTS, 'programIcon'], ['theme', '#wbs-avatar-upload', PRODUCTS, 'programIcon'],
   ['theme', '.wbs-fab-settings', PRODUCTS], ['theme', 'input[name=wbs-robot-style][value=black]', PRODUCTS],
   ['theme', 'input[name=wbs-robot-style][value=glass]', WORKBUDDY, 'glassRobot'],
-  ['theme', '#wbs-theme-takeover', WORKBUDDY, 'themeTakeover'], ['theme', '#wbs-theme-appearance-options', WORKBUDDY, 'themeTakeover'],
-  ['theme', '#wbs-native-theme-card', CODEDADDY, 'nativeComposer'],
-  ['theme', '#wbs-wallpaper-card', WORKBUDDY, 'videoWallpaper'], ['theme', '#wbs-text-shadow-card', WORKBUDDY, 'videoWallpaper'],
+  ['theme', '#wbs-theme-takeover', PRODUCTS], ['theme', '#wbs-theme-appearance-options', PRODUCTS],
+  ['theme', '#wbs-native-theme-card', []],
+  ['theme', '#wbs-wallpaper-card', PRODUCTS], ['theme', '#wbs-text-shadow-card', PRODUCTS],
   ['theme', '.wbs-lite-card', PRODUCTS], ['theme', '#wbs-lite-mode', PRODUCTS], ['theme', '.wbs-usage-card', PRODUCTS],
   ['enhance', '#wbs-sess-fork', WORKBUDDY, 'sessionFork'],
   ['enhance', '#wbs-no-disturb-card', PRODUCTS], ['enhance', '#wbs-ac-card', PRODUCTS], ['enhance', '#wbs-sess-stash', PRODUCTS], ['enhance', '#wbs-sess-phrase', PRODUCTS], ['enhance', '#wbs-devtools-card', PRODUCTS],
   ['pc', '#wbs-storage-card', PRODUCTS], ['pc', '#wbs-storage-refresh', PRODUCTS], ['pc', '#wbs-storage-total', PRODUCTS], ['pc', '#wbs-storage-breakdown', PRODUCTS], ['pc', '#wbs-storage-bar', PRODUCTS],
   ['pc', '#wbs-storage-cleanrows', PRODUCTS], ['pc', '#wbs-storage-row-temp', PRODUCTS], ['pc', '#wbs-storage-row-logs', PRODUCTS], ['pc', '#wbs-storage-row-backups', PRODUCTS], ['pc', '#wbs-storage-client-data', PRODUCTS], ['pc', '#wbs-storage-goto-sessions', PRODUCTS],
   ['about', '#wbs-software-rendering', ['workbuddy-ai'], 'softwareRendering', 'win32'], ['about', '.wbs-rendering-card', ['workbuddy-ai'], 'softwareRendering', 'win32'],
-  ['about', '#wbs-background-throttling', PRODUCTS, null, 'win32'], ['about', '#wbs-update-check-card', PRODUCTS, null, 'win32'], ['about', '.wbs-language-card', PRODUCTS, null, 'win32'], ['about', '#wbs-about-badge', PRODUCTS, null, 'win32'],
+  ['about', '#wbs-background-throttling', PRODUCTS, null, 'win32'], ['about', '#wbs-update-check-card', PRODUCTS, null, 'win32'], ['about', '.wbs-language-card', PRODUCTS, null, 'win32'], ['about', '#wbs-usage-analytics', PRODUCTS, null, 'win32'],
   ['about', '#wbs-software-rendering', [], null, 'darwin'], ['about', '#wbs-background-throttling', [], null, 'darwin'], ['about', '#wbs-storage-card', [], null, 'win32'],
 ];
 
@@ -107,7 +107,7 @@ test('外框页签集合与顺序四产品一致，且不按能力增删', () =>
       return name && list.includes(name) ? { remove() { list.splice(list.indexOf(name), 1); }, classList: { add() {} } } : null;
     };
     const rootStub = { querySelector(selector) { return query('tab', tabs)(selector) || query('pane', panes)(selector); } };
-    vm.runInNewContext(removalSource, { CAPS: capsFor(productId), root: rootStub });
+    vm.runInNewContext(removalSource, { CAPS: capsFor(productId), WDD_STANDALONE: false, root: rootStub });
     assert.deepEqual(tabs, tabOrder, `${productId} 的页签不能被能力项删掉`);
     assert.deepEqual(panes, paneOrder, `${productId} 的 pane 不能被能力项删掉`);
   }

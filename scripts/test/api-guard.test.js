@@ -93,10 +93,9 @@ function bodySandbox() {
   const jsonStart = daemon.indexOf('function json(res, code, obj) {');
   const jsonEnd = daemon.indexOf('\n}', jsonStart) + 2;
   assert.ok(bodyStart >= 0 && readStart > bodyStart && jsonStart > 0 && jsonEnd > jsonStart);
-  const { VIDEO_MAX_BYTES } = require('../wallpaper-video.js');
   const sandbox = { Buffer, setImmediate };
   vm.createContext(sandbox);
-  vm.runInContext(`const VIDEO_MAX_BYTES = ${VIDEO_MAX_BYTES};\n` + daemon.slice(bodyStart, readEnd) + '\n' +
+  vm.runInContext(daemon.slice(bodyStart, readEnd) + '\n' +
     daemon.slice(jsonStart, jsonEnd) + '\nthis.readBody = readBody; this.json = json;', sandbox);
   return sandbox;
 }
@@ -127,8 +126,8 @@ test('请求体 JSON：非法返回 400 并覆盖后续 500，合法与空 body 
   assert.equal(JSON.stringify(await empty.pending), '{}');
   assert.deepEqual([valid.res.__wbsInvalidJsonBody, empty.res.__wbsInvalidJsonBody], [undefined, undefined]);
 });
-test('relaunch-with-cdp.sh 的账号恢复默认凭据优先新位置', () => {
-  const script = fs.readFileSync(path.join(__dirname, '..', 'relaunch-with-cdp.sh'), 'utf8')
+test('relaunch.sh 的账号恢复默认凭据优先新位置', () => {
+  const script = fs.readFileSync(path.join(__dirname, '..', 'relaunch.sh'), 'utf8')
     .replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   assert.match(script, /workbuddy_default_auth\(\)/);
   assert.match(script, /AUTH_DEFAULT="\$\(workbuddy_default_auth "\$HOME\/\.workbuddy" workbuddy-desktop\.info /);

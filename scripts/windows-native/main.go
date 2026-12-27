@@ -1050,14 +1050,16 @@ func terminateExactNode(pid int, expectedNode string) (bool, int, error) {
 
 func stopInstalledLauncher(profile, appDir string, elevated bool) int {
 	// 启动器文件名跟随产品（WorkDaddyLauncher.exe / CodeDaddyCNLauncher.exe …），
-	// 用自身可执行文件推断，避免写死旧名后 CodeDaddy 的 --stop-lifecycle 永远
-	// 找不到正在运行的启动器。
+	// 用自身可执行文件推断。--stop-lifecycle 由安装器从临时目录解出的 helper 执行，
+	// helper 路径与被安装的启动器不同，因此比对目标必须是安装目录里的同名启动器，
+	// 否则覆盖安装时旧的启动器一直占着 EXE，文件替换失败。
 	expectedLauncher, selfErr := os.Executable()
 	if selfErr != nil {
 		fmt.Fprintln(os.Stderr, selfErr)
 		return exitFailure
 	}
 	launcherName := filepath.Base(expectedLauncher)
+	targetLauncher := filepath.Join(appDir, launcherName)
 	records, err := enumerateProcesses()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -1071,7 +1073,7 @@ func stopInstalledLauncher(profile, appDir string, elevated bool) int {
 		if record.PID == uint32(os.Getpid()) {
 			continue
 		}
-		if strings.EqualFold(record.Name, launcherName) && samePath(record.Path, expectedLauncher) {
+		if strings.EqualFold(record.Name, launcherName) && samePath(record.Path, targetLauncher) {
 			matches = append(matches, record)
 		}
 	}
@@ -1086,7 +1088,7 @@ func stopInstalledLauncher(profile, appDir string, elevated bool) int {
 		fmt.Fprintln(os.Stderr, "installed WorkDaddy launcher is still running; lifecycle stop requires standard user privilege")
 		return exitAccessDenied
 	}
-	_, code, stopErr := terminateExactProcess(int(matches[0].PID), expectedLauncher, "launcher")
+	_, code, stopErr := terminateExactProcess(int(matches[0].PID), targetLauncher, "launcher")
 	if stopErr != nil {
 		fmt.Fprintln(os.Stderr, stopErr)
 		return code
@@ -1571,7 +1573,7 @@ func runNodeLauncher(appDir, profile string) int {
 	for {
 		cmd := exec.Command(node, launcher)
 		cmd.Dir = filepath.Join(appDir, "scripts")
-		cmd.Env = append(os.Environ(), "WBSWITCH_NATIVE_LAUNCHER=1", "WBSWITCH_PROFILE="+profile, "WBSWITCH_APP_DIR="+appDir)
+		cmd.Env = append(os.Environ(), "WBSWITCH_NATIVE_LAUNCHER=1", "WBSWITCH_NATIVE_WINDOW=1", "WBSWITCH_PROFILE="+profile, "WBSWITCH_APP_DIR="+appDir)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		if logFile != nil {
 			cmd.Stdout = io.MultiWriter(logFile)
@@ -1799,7 +1801,19 @@ func main() {
 	}
 	defer syscall.CloseHandle(mutex)
 	if alreadyRunning {
+		if isStandaloneAppProfile(profile) {
+			activateExistingStandaloneWindow(profile)
+		}
 		os.Exit(0)
 	}
-	os.Exit(runNodeLauncher(appDir, profile))
+	code := runNodeLauncher(appDir, profile)
+	if code != 0 {
+		os.Exit(code)
+	}
+	if isStandaloneAppProfile(profile) {
+		// 独立应用：守护进程就绪后由启动器自己弹出原生应用窗口（内嵌 WebView2），
+		// 不再是额外的浏览器窗口，任务栏图标就是 WorkDaddyLauncher.exe 自己。
+		os.Exit(runStandaloneAppWindow(appDir, profile))
+	}
+	os.Exit(0)
 }

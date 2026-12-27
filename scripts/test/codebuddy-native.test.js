@@ -31,23 +31,10 @@ test('认证服务发现、会话总线与写入入口的结构守卫', () => {
   assert.match(nativeSource, /broadcastCatalogInvalidation\(/);
   assert.ok(nativeSource.indexOf('const moves = new Map();') < nativeSource.indexOf("return call(writeSessionBusChanges,[changes],'sessions',"));
 });
-test('宿主外观镜像覆盖 workbench 标记，翻转时才接管并登记句柄', () => {
-  assert.match(injectSource, /querySelector\('\.monaco-workbench'\)/);
-  assert.match(injectSource, /vs-dark/);
-  assert.match(injectSource, /setAttribute\('data-theme', next\)/);
-  const sync = injectSource.match(/function wbsSyncHostAppearance\(\) \{[\s\S]*?\n  \}\n/);
-  assert.ok(sync, 'wbsSyncHostAppearance 必须存在');
-  assert.match(sync[0], /!body\.hasAttribute\('data-vscode-theme-name'\)/);
-  assert.match(sync[0], /body\.setAttribute\('data-vscode-theme-name',/);
-  assert.match(injectSource, /wbsHostMirror\.external = true/);
-  assert.match(injectSource, /wbsHostMirror\.hostDark !== info\.dark/);
-  assert.match(injectSource, /\n  wbsObserveHostAppearance\(\);/);
-  assert.match(injectSource, /if \(!wbsHostWorkbench\(\)\) window\.__wbsHostAppearanceTimer = setTimeout\(wbsObserveHostAppearance, 800\);/);
-  assert.match(injectSource, /window\.__wbsHostAppearanceHandles = handles/);
-  const theme = injectSource.match(/function readNativeThemeId\(\) \{[\s\S]*?\n    \}/);
-  assert.ok(theme);
-  for (const call of ['wbsSyncHostAppearance()', 'wbsDetectHostDark()']) assert.ok(theme[0].includes(call), call);
-  assert.doesNotMatch(theme[0], /data-vscode-theme-name'\) === 'IDE Night'/);
+test('独立应用页面不再镜像宿主外观，也不再读取宿主主题', () => {
+  assert.doesNotMatch(injectSource, /wbsSyncHostAppearance|wbsObserveHostAppearance|wbsHostMirror/);
+  assert.doesNotMatch(injectSource, /readNativeThemeId|wbsReadOfficialTheme|wbsApplyOfficialTheme/);
+  assert.match(injectSource, /var WDD_STANDALONE = true;/);
 });
 function fakeCatalog(row) {
   const current = { ...row }; const runs = [];

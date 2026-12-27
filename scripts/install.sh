@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 安装 WorkBuddy 多账号切换器（CDP 版）
+# 安装 WorkBuddy 多账号切换器（独立应用版）
 # 1) 创建备份目录并首次同步当前账号
 # 2) 清理旧 launchd 注册并手动启动守护进程（不再登录自启）
 # 用法: bash scripts/install.sh
@@ -25,16 +25,20 @@ else
   DATA_DIR="${WBSWITCH_DATA_DIR:-$DEFAULT_DATA_DIR}"
 fi
 UI_PORT="${WBSWITCH_PORT:-$DEFAULT_UI_PORT}"
-CDP_PORT="${WBSWITCH_CDP_PORT:-}"
 
 # 找一个可用的 node（优先 managed，其次 PATH）
 NODE=""
 for c in \
-  "/Users/h/.workbuddy/binaries/node/versions/22.22.2/bin/node" \
-  "/Users/h/.nvm/versions/node/v20.20.2/bin/node" \
+  "$HOME/.workbuddy/binaries/node/current/bin/node" \
   "$(command -v node 2>/dev/null || true)"; do
   if [ -n "$c" ] && [ -x "$c" ]; then NODE="$c"; break; fi
 done
+if [ -z "$NODE" ]; then
+  # 托管 runtime 版本号可能变化，兜底扫一遍目录
+  for c in "$HOME"/.workbuddy/binaries/node/versions/*/bin/node; do
+    [ -x "$c" ] && { NODE="$c"; break; }
+  done
+fi
 if [ -z "$NODE" ]; then
   echo "错误: 未找到 node，请先安装 Node.js"; exit 1
 fi
@@ -121,17 +125,19 @@ done
 echo ""
 echo "=============================================="
 echo "✅ 安装完成！"
-echo "   Web 界面 : http://127.0.0.1:${UI_PORT}"
+echo "   服务状态 : http://127.0.0.1:${UI_PORT}"
 echo "   备份目录 : ${DATA_DIR}"
-echo "   CDP 端口 : ${CDP_PORT:-自动选择 (9222-9232/9333，端口占用会自动切换)}"
 echo "   开机自启 : 已禁用（需要时手动启动对应 WorkDaddy 端）"
 echo ""
-echo "下一步：让 CDP 生效（可选但推荐）"
-echo "   bash \"$DIR/scripts/relaunch-with-cdp.sh\""
-echo "   将以自动选择的 --remote-debugging-port 重启 WorkBuddy，"
-echo "   之后登录/切换账号会实时自动备份，切换后可直接刷新窗口。"
+echo "下一步：打开独立应用窗口"
+echo "   bash \"$DIR/scripts/relaunch.sh\""
+echo "   会确保后台服务并打开独立应用窗口，"
+echo "   账号切换与登录备份在独立窗口内完成，不修改官方客户端。"
 echo "=============================================="
 
-# 尝试打开管理界面
-open "http://127.0.0.1:${UI_PORT}" 2>/dev/null || true
+# 尝试打开独立应用窗口（没有 Chromium 内核浏览器时退回默认浏览器打开同一面板）
+if ! "$NODE" "$DIR/scripts/standalone-window.js" --port "$UI_PORT" --data-dir "$DATA_DIR" --profile "$PROFILE"; then
+  PANEL_TICKET="$(cat "${DATA_DIR}/.panel-ticket" 2>/dev/null | tr -d '\r\n')"
+  open "http://127.0.0.1:${UI_PORT}/panel?window=1${PANEL_TICKET:+&ticket=$PANEL_TICKET}" 2>/dev/null || true
+fi
 exit 0

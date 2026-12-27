@@ -465,6 +465,30 @@ function taskNeedsPanelClosed(task) {
   return walk([task.steps, task.onSuccess, task.onFailure]);
 }
 
+// 独立应用没有宿主页面与调试端口：只有完全不依赖 DOM、宿主会话和页面通知的
+// 纯 HTTP / 本地状态任务可以照常运行（内置静默签到、派猫猫旅行属此类）。
+const STANDALONE_SAFE_OPS = new Set([
+  'account.checkin', 'account.forEach', 'account.getCurrent', 'account.getPrimary', 'account.list', 'account.status',
+  'http.request', 'http.requestAsAccount', 'log.write', 'state.checkpoint', 'state.get', 'state.set',
+  'time.now', 'value.number', 'value.uuid', 'vars.set',
+  'logic.assert', 'logic.break', 'logic.catch', 'logic.delay', 'logic.forEach', 'logic.if',
+  'logic.repeat', 'logic.retry', 'logic.sequence', 'logic.switch', 'logic.waitUntil',
+]);
+function taskRunsWithoutHostPage(task) {
+  if (!task || typeof task !== 'object') return false;
+  const walk = (value) => {
+    if (Array.isArray(value)) return value.every(walk);
+    if (!value || typeof value !== 'object') return true;
+    const op = value.op;
+    if (op) {
+      if (!STANDALONE_SAFE_OPS.has(op)) return false;
+      if (op === 'account.forEach' && (value.switch === true || value.switchAccounts === true)) return false;
+    }
+    return Object.values(value).every(walk);
+  };
+  return walk([task.steps, task.onSuccess, task.onFailure]);
+}
+
 function builtinContentHash(task) {
   const content = {
     schemaVersion: task.schemaVersion || SCHEMA_VERSION,
@@ -1407,6 +1431,7 @@ module.exports = {
   createScheduleTicker,
   validateSchedule,
   taskNeedsPanelClosed,
+  taskRunsWithoutHostPage,
   stepsContainCheckin,
   setCheckinAutomationEnabled,
   taskIsPassiveCleanup,

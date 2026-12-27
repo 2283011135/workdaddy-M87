@@ -23,12 +23,23 @@ TMP="/tmp/wd-upstream-$VERSION"
 echo "==> 1/6 下载上游 v$VERSION"
 rm -rf "$TMP"
 mkdir -p "$TMP"
-curl -sS -L --max-time 600 -o "$TMP/src.tar.gz" "https://codeload.github.com/$UPSTREAM_REPO/tar.gz/refs/tags/v$VERSION"
+# 网络受限时可用本地归档（如 Gitee 源下载）跳过 codeload 拉取。
+if [ -n "${WORKDADDY_UPSTREAM_ARCHIVE:-}" ] && [ -f "$WORKDADDY_UPSTREAM_ARCHIVE" ]; then
+  cp "$WORKDADDY_UPSTREAM_ARCHIVE" "$TMP/src.tar.gz"
+else
+  curl -sS -L --max-time 600 -o "$TMP/src.tar.gz" "https://codeload.github.com/$UPSTREAM_REPO/tar.gz/refs/tags/v$VERSION"
+fi
 tar -xzf "$TMP/src.tar.gz" -C "$TMP"
 SRC="$(ls -d "$TMP"/workdaddy-M87-*/ | head -1)"
 
 echo "==> 2/6 覆盖上游文件"
-rsync -a --delete "$SRC/scripts/" scripts/
+# 顶层目录按上游实际结构全量同步（含新增的 collector 等），点目录单独处理
+for d in "$SRC"/*/; do
+  name="$(basename "$d")"
+  [ -d "$d" ] || continue
+  mkdir -p "$ROOT/$name"
+  rsync -a --delete "$d" "$ROOT/$name/"
+done
 # 根目录普通文件全量同步（上游新增如 Publish-Gitee.cmd），点文件单独处理
 for f in "$SRC"/*; do
   if [ -f "$f" ]; then
@@ -38,7 +49,6 @@ done
 cp "$SRC/.gitattributes" .gitattributes
 rsync -a --delete "$SRC/.github/" .github/
 rsync -a --delete "$SRC/.githooks/" .githooks/
-rm -rf docs && cp -R "$SRC/docs" docs
 cp "$SRC/.gitignore" .gitignore
 
 SEQ="$(git tag -l "v$VERSION-local.*" 2>/dev/null | sed "s/^v$VERSION-local\.//" | sort -n | tail -1)"

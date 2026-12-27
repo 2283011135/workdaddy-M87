@@ -269,3 +269,87 @@ func TestLifecycleIgnoresRecycledReadablePID(t *testing.T) {
 		t.Fatalf("stale lock remains: %v", err)
 	}
 }
+
+func TestStandaloneWindowPrefsRememberSizeAndMaximized(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	if _, _, ok := loadStandaloneWindowSize(profileCN); ok {
+		t.Fatal("missing window-size.json should fall back to default size")
+	}
+	if _, ok := loadStandaloneWindowPrefs(profileCN); ok {
+		t.Fatal("missing window-size.json should not report saved prefs")
+	}
+	updateStandaloneWindowPrefs(profileCN, func(prefs *standaloneWindowPrefs) {
+		prefs.Width, prefs.Height, prefs.Maximized = 980, 720, false
+	})
+	if w, h, ok := loadStandaloneWindowSize(profileCN); !ok || w != 980 || h != 720 {
+		t.Fatalf("saved size not loaded: %d x %d ok=%v", w, h, ok)
+	}
+	if prefs, ok := loadStandaloneWindowPrefs(profileCN); !ok || prefs.Maximized {
+		t.Fatalf("normal window should not be maximized: %+v ok=%v", prefs, ok)
+	}
+
+	// 只改最大化标记时保留上次的普通尺寸，最大化关闭后下次还原仍回到该尺寸
+	saveStandaloneWindowMaximized(profileCN, true)
+	prefs, ok := loadStandaloneWindowPrefs(profileCN)
+	if !ok || !prefs.Maximized || prefs.Width != 980 || prefs.Height != 720 {
+		t.Fatalf("maximized state lost normal size: %+v ok=%v", prefs, ok)
+	}
+	if w, h, ok := loadStandaloneWindowSize(profileCN); !ok || w != 980 || h != 720 {
+		t.Fatalf("normal size changed while maximizing: %d x %d ok=%v", w, h, ok)
+	}
+
+	// 普通尺寸更新时清除最大化标记
+	updateStandaloneWindowPrefs(profileCN, func(prefs *standaloneWindowPrefs) {
+		prefs.Width, prefs.Height, prefs.Maximized = 1040, 780, false
+	})
+	prefs, ok = loadStandaloneWindowPrefs(profileCN)
+	if !ok || prefs.Maximized || prefs.Width != 1040 || prefs.Height != 780 {
+		t.Fatalf("restore should clear maximized and persist new size: %+v ok=%v", prefs, ok)
+	}
+
+	// 各产品数据目录隔离，最大化状态不串号
+	if _, ok := loadStandaloneWindowPrefs(profileAI); ok {
+		t.Fatal("profile AI should not inherit CN window prefs")
+	}
+
+	// 损坏文件与非法尺寸不应把异常尺寸带入启动参数
+	file := standaloneWindowSizeFile(profileCN)
+	if err := os.WriteFile(file, []byte(`{"width":99999,"height":100,"maximized":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := loadStandaloneWindowSize(profileCN); ok {
+		t.Fatal("invalid saved size should fall back to default")
+	}
+	if prefs, ok := loadStandaloneWindowPrefs(profileCN); !ok || !prefs.Maximized {
+		t.Fatalf("maximized flag should survive invalid size: %+v ok=%v", prefs, ok)
+	}
+	if err := os.WriteFile(file, []byte(`not-json`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loadStandaloneWindowPrefs(profileCN); ok {
+		t.Fatal("corrupt window-size.json should not report saved prefs")
+	}
+	saveStandaloneWindowMaximized(profileCN, true)
+	if prefs, ok := loadStandaloneWindowPrefs(profileCN); !ok || !prefs.Maximized || prefs.Width != 0 {
+		t.Fatalf("maximize-only write on corrupt file should recover with default size: %+v ok=%v", prefs, ok)
+	}
+}
+
+func TestPanelNavigationURLCarriesTicket(t *testing.T) {
+	dir := t.TempDir()
+	base := "http://127.0.0.1:47832/panel"
+	// 票据文件还没写入时保持原地址 兼容旧版守护进程。
+	if got := panelNavigationURL(dir, base); got != base {
+		t.Fatalf("missing ticket should keep base url: %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".panel-ticket"), []byte("a1b2c3d4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPanelTicket(dir); got != "a1b2c3d4" {
+		t.Fatalf("readPanelTicket = %q", got)
+	}
+	// 守护进程的 /panel 只接受启动器带来的票据 少带或带错都会落 403 提示页。
+	if got := panelNavigationURL(dir, base); got != base+"?ticket=a1b2c3d4" {
+		t.Fatalf("panelNavigationURL = %q", got)
+	}
+}

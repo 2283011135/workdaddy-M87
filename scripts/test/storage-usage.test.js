@@ -295,3 +295,14 @@ test('临时文件与存储清理路由校验参数并位于统一鉴权之后',
   for (const route of ["req.method === 'GET' && p === '/api/client-temp'", "req.method === 'POST' && p === '/api/client-temp'", "req.method === 'GET' && p === '/api/storage/overview'", "req.method === 'POST' && p === '/api/storage/client-temp/cleanup'", "req.method === 'POST' && p === '/api/storage/logs/cleanup'", "req.method === 'POST' && p === '/api/storage/backups/cleanup'"]) assert.ok(daemonSource.indexOf(route) > authPos, '路由必须位于统一鉴权之后: ' + route);
   const publicList = daemonSource.match(/const PUBLIC_API_PATHS = new Set\(\[([\s\S]*?)\]\);/); assert.doesNotMatch(publicList[1], /\/api\/client-temp|\/api\/storage/, '新增接口不能进入公开免 token 名单');
 });
+
+test('存储占用卡图标统一中性色且分段条按主题主色浓淡着色', () => {
+  assert.doesNotMatch(injectSource, /\.wbs-ico-(temp|logs|backups|client)[^{]*\{[^}]*background/);
+  assert.doesNotMatch(injectSource, /#e7f0fe|#fff3e0|#e8f5e9|#f3e5f5/i);
+  assert.match(injectSource, /\.wbs-storage-ico\{width:16px;height:16px;flex:0 0 16px;display:inline-flex;align-items:center;justify-content:center;color:var\(--wb-color-text-tertiary/);
+  assert.match(injectSource, /\.wbs-storage-row:hover \.wbs-storage-ico\{color:var\(--wb-color-text-secondary/);
+  assert.match(injectSource, /\.wbs-storage-bar\{display:flex;height:6px;[^}]*background:color-mix\(in srgb,var\(--wb-color-text-primary,#1f1f1f\) 7%,transparent\)/);
+  for (const pct of ['88%', '64%', '44%', '28%']) {
+    assert.ok(injectSource.includes('var(--wb-button-primary-bg,#1f1f1f) ' + pct + ',transparent)'), `缺少主色 ${pct} 分段`);
+  }
+});

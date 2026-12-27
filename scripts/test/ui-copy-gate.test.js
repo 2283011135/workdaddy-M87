@@ -42,7 +42,7 @@ test('关键文案保留信息且去掉装饰符号', () => {
   for (const text of required) assert.ok(injectSource.includes(text), text);
   const banned = ['风险：命令执行不再受沙箱保护', '官方客户端的“删除”', '已应用主题「{name}」', '让 AI 无人值守跑长任务'];
   for (const text of banned) assert.ok(!injectSource.includes(text), text);
-  assert.ok(injectSource.includes('{brand} 本机回环 CDP 注入 多账号备份 会话同步 免打扰模式 主题外观 账号与配置留在本机'), '关于页描述精简');
+  assert.ok(injectSource.includes('多账号备份 自动化任务 会话同步 存储占用 资源分配同步 账号与配置存储本机 不上传任何账号数据'), '关于页描述精简');
   for (const text of ['每个会话单独选择是否同步 可以指定同步到哪些账号', '切换账号需要复制已建立连接的会话文件']) {
     assert.ok(injectSource.includes("'" + text + "'"), text);
   }
@@ -52,7 +52,7 @@ test('文案与动态错误模板有完整英文译文', () => {
   const cases = [
     '还没有分组 先起个名字 再把工作目录勾进来', '拾取模式 移动鼠标高亮元素 点击选中 Esc 退出', '积分 无限', '更新完成 成功',
     '每个会话单独选择是否同步 可以指定同步到哪些账号', '切换账号需要复制已建立连接的会话文件', '已应用主题 {name}',
-    '{brand} 本机回环 CDP 注入 多账号备份 会话同步 免打扰模式 主题外观 账号与配置留在本机',
+    '多账号备份 自动化任务 会话同步 存储占用 资源分配同步 账号与配置存储本机 不上传任何账号数据',
     '保存失败 请重试', '保存失败 会话同步尚未完成 请稍后切换账号', '已连接 2 项 切换账号时会同步过去',
     '有 2 项连接失败', '全部会话暂无暂存', '当前会话暂无暂存 可切换到全部会话', '切换暂存显示范围',
   ];

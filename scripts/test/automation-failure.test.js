@@ -61,12 +61,11 @@ test('运行记录保留原始错误、失败阶段与可读原因', () => {
   const publicRun = daemonSource.match(/function automationPublicRun\(run\) \{[\s\S]*?\n\}/);
   assert.ok(publicRun, '缺少 automationPublicRun');
   for (const marker of ["error: run.error || ''", "failureStage: run.failureStage || ''", "failureReason: run.failureReason || ''"]) assert.ok(publicRun[0].includes(marker), '缺少字段 ' + marker);
-  const catchAt = daemonSource.indexOf("run.error = run.superseded ? '页面已切换 重新检测新页面'");
+  const catchAt = daemonSource.indexOf("run.error = String(error && error.message || error)");
   assert.ok(catchAt > 0, '找不到运行失败收尾');
   const catchBlock = daemonSource.slice(catchAt, catchAt + 1400);
-  for (const re of [/automationFailure\.failureStageOf\(reasonSource, 'execute_task'\)/, /automationFailure\.readableFailureReason\(reasonSource, \{ stage: run\.failureStage \}\)/, /appendRunLog\(run\.error\)/]) assert.match(catchBlock, re);
+  for (const re of [/automationFailure\.failureStageOf\(error, 'execute_task'\)/, /automationFailure\.readableFailureReason\(error, \{ stage: run\.failureStage \}\)/, /appendRunLog\(run\.error\)/]) assert.match(catchBlock, re);
   assert.match(daemonSource, /automationStateSignature[\s\S]{0,1400}run\.failureStage, run\.failureReason/);
-  assert.match(daemonSource, /panelPrepare[\s\S]{0,900}tagFailureStage\(error, 'prepare_session'\)/);
 });
 
 test('自动化行展示失败阶段与可读原因，连续失败两次给出标记', () => {

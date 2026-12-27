@@ -15,14 +15,33 @@ const path = require('node:path');
 const MANIFEST_NAME = 'package-manifest.json';
 const STATE_FILE_NAME = 'package-files-state.json';
 
-// 5.2.0.21 之前没有 package-manifest.json；只列出 Git 历史中真实发布过、后来已删除的
+// 5.2.0.21 之前没有 package-manifest.json；这里列出历史发布包中真实随包提供、后来已移除的
 // 包内运行文件（不含 scripts/test/，测试文件从不进发布包）。用于首次从旧版升级时兜底。
+// 前半批来自本仓库 Git 历史；growth-* / autostart / session-backup-housekeeping 及 4 个
+// growth-one-click 自动化 JSON 来自重建仓库之前的旧发布包，未进入任何 manifest（#140）。
 const LEGACY_REMOVED_FILES = Object.freeze([
+  // 仓库历史中已删除的包内模块（#138）
   'account-bridge.js',
   'credit-rotation.js',
   'rotation-plan.js',
   'third-party-models.js',
+  'wallpaper-video.js',
+  'cdp-targets.js',
+  'renderer-api-bridge.js',
   'builtin/automations/keep-accounts-active.json',
+  // 更名前的启动脚本（旧包遗留，升级时清掉）
+  'relaunch-with-cdp.sh',
+  'relaunch-with-cdp-linux.sh',
+  // 重建仓库前旧发布包遗留的旧脚本与内置自动化（#140）
+  'growth-plane.js',
+  'growth-resource-cleanup.js',
+  'growth-session-cleanup.js',
+  'autostart.js',
+  'session-backup-housekeeping.js',
+  'builtin/automations/growth-one-click-all-full.json',
+  'builtin/automations/growth-one-click-all.json',
+  'builtin/automations/growth-one-click-current-full.json',
+  'builtin/automations/growth-one-click-current.json',
 ]);
 
 const PROTECTED_ROOT_RE = /^[^/]+\.(?:exe|ps1|cmd|vbs|ico)$/i;

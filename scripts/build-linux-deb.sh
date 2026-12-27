@@ -110,12 +110,20 @@ tar -xzf "$TEMP/$WS_ARCHIVE_NAME" -C "$COMMON_SCRIPTS/node_modules/ws" --strip-c
 cp scripts/*.js "$COMMON_SCRIPTS/"
 # daemon 运行时直接读取独立 UI 层 CSS；只复制 *.js 会让面板样式注入失败。
 cp scripts/*.css "$COMMON_SCRIPTS/"
+# 匿名使用统计的证书固定文件：缺了会让客户端上报因缺少钉扎 CA 静默失败。
+cp scripts/*.pem "$COMMON_SCRIPTS/"
 cp scripts/*-linux.sh "$COMMON_SCRIPTS/"
 cp -R scripts/builtin "$COMMON_SCRIPTS/builtin"
 cp -R scripts/codebuddy-cli-plugin "$COMMON_SCRIPTS/codebuddy-cli-plugin"
 cp -R scripts/builtin-overrides "$COMMON_SCRIPTS/builtin-overrides"
 cp scripts/assets/workdaddy-logo.svg scripts/assets/workdaddy-app-icon-source.svg \
   scripts/assets/workbuddy-buddy-mark.svg "$COMMON_SCRIPTS/assets/"
+# 窗口与标题栏图标：/panel/icon.ico 与浏览器应用窗口任务栏使用产品图标
+if [ -f release/WorkDaddy.ico ]; then
+  cp release/WorkDaddy.ico "$COMMON_SCRIPTS/WorkDaddy.ico"
+elif [ -f scripts/WorkDaddy-1.2.23.ico ]; then
+  cp scripts/WorkDaddy-1.2.23.ico "$COMMON_SCRIPTS/WorkDaddy.ico"
+fi
 cp scripts/assets/workdaddy-icon-foreground.png \
   "$COMMON/usr/share/icons/hicolor/1024x1024/apps/workdaddy.png"
 chmod 755 "$COMMON_SCRIPTS/"*-linux.sh
@@ -214,8 +222,8 @@ Priority: optional
 Architecture: $DEB_ARCH
 Maintainer: WorkDaddy Maintainers <2283011135@users.noreply.github.com>
 Depends: libc6 (>= 2.28), libstdc++6, bash, curl, ca-certificates, procps, util-linux, xdg-utils, zenity
-${control_extra}Description: $display_name desktop enhancement for WorkBuddy
- Local CDP integration for the separately installed $display_name client.
+${control_extra}Description: $display_name standalone desktop panel for WorkBuddy
+ Standalone desktop window for the separately installed $display_name client.
 EOF
 
   cat > "$stage/usr/share/applications/$package_name.desktop" <<EOF
@@ -225,6 +233,7 @@ Name=$display_name
 Exec=$install_root/scripts/launch-gui-linux.sh $profile
 TryExec=$install_root/scripts/launch-gui-linux.sh
 Icon=$package_name
+StartupWMClass=workdaddy-$profile
 Terminal=false
 Categories=Utility;
 EOF
@@ -296,7 +305,7 @@ with tempfile.TemporaryDirectory() as tmp:
     with tarfile.open(data, 'r:xz') as archive:
         names = archive.getnames()
         prefix = './' + install_root.lstrip('/') + '/scripts/'
-        for required in (prefix + 'runtime/node/node', prefix + 'daemon.js', prefix + 'daddy-ui.css'):
+        for required in (prefix + 'runtime/node/node', prefix + 'daemon.js', prefix + 'daddy-ui.css', prefix + 'standalone-app.js', prefix + 'standalone-window.js', prefix + 'WorkDaddy.ico'):
             if required not in names:
                 raise SystemExit(f'Missing payload file: {required}')
         for license_name in ('NOTICE', 'LICENSE', 'LICENSE.AGPL-3.0.txt'):
@@ -326,6 +335,10 @@ PY
     grep -q "$install_root/scripts/runtime/node/node$" "$TEMP/manifest-$profile"
     grep -q "$install_root/scripts/daemon.js$" "$TEMP/manifest-$profile"
     grep -q "$install_root/scripts/daddy-ui.css$" "$TEMP/manifest-$profile"
+    grep -q "$install_root/scripts/usage-collector-ca.pem$" "$TEMP/manifest-$profile"
+    grep -q "$install_root/scripts/standalone-app.js$" "$TEMP/manifest-$profile"
+    grep -q "$install_root/scripts/standalone-window.js$" "$TEMP/manifest-$profile"
+    grep -q "$install_root/scripts/WorkDaddy.ico$" "$TEMP/manifest-$profile"
     for license_name in NOTICE LICENSE LICENSE.AGPL-3.0.txt; do
       grep -q "usr/share/doc/$package_name/$license_name$" "$TEMP/manifest-$profile"
     done

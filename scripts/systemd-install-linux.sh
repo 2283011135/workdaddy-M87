@@ -82,7 +82,7 @@ mkdir -p "$UNIT_DIR" "$DATA_DIR"
 [Unit]
 Description=WorkDaddy daemon (${PROFILE})
 Documentation=https://github.com/2283011135/workdaddy-M87
-# 图形会话起来后再启动：守护进程需要 WorkBuddy 的 CDP 端口存在
+# 图形会话起来后再启动：守护进程打开独立应用窗口需要图形会话环境
 After=graphical-session.target
 PartOf=graphical-session.target
 
@@ -94,7 +94,7 @@ Environment=WBSWITCH_DATA_DIR=${DATA_DIR}
 Environment=WBSWITCH_PORT=${DEFAULT_UI_PORT}
 Environment=HOME=${HOME}
 Environment=XDG_CONFIG_HOME=${XDG_CONFIG_HOME}
-# 系统代理会把 127.0.0.1 的 CDP 请求也劫持，显式把回环排除
+# 系统代理会把 127.0.0.1 的回环请求也劫持，显式把回环排除
 Environment=NO_PROXY=localhost,127.0.0.1,::1
 Environment=no_proxy=localhost,127.0.0.1,::1
 EOF

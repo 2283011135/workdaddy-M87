@@ -67,3 +67,18 @@ test('循环签到保留账号上下文，跨账号结果不覆盖', async () =>
   assert.deepEqual(run.result.results.map(item => item.uid), ['account-a', 'account-b']);
   assert.equal(run.context.vars.account, undefined);
 });
+
+test('独立应用放行纯 HTTP 内置签到与猫猫旅行 拦截页面操作任务', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { taskRunsWithoutHostPage } = require('../automation.js');
+  for (const name of ['daily-account-checkin.json', 'buddy-travel.json']) {
+    const task = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'builtin', 'automations', name), 'utf8'));
+    assert.equal(taskRunsWithoutHostPage(task), true, name + ' 应可在独立应用下运行');
+  }
+  assert.equal(taskRunsWithoutHostPage({ steps: [{ op: 'account.checkin' }, { op: 'http.requestAsAccount' }] }), true);
+  assert.equal(taskRunsWithoutHostPage({ steps: [{ op: 'dom.click' }] }), false);
+  assert.equal(taskRunsWithoutHostPage({ steps: [{ op: 'session.send' }] }), false);
+  assert.equal(taskRunsWithoutHostPage({ steps: [{ op: 'notify.toast' }] }), false);
+  assert.equal(taskRunsWithoutHostPage({ steps: [{ op: 'account.forEach', switch: true, steps: [] }] }), false);
+});

@@ -143,7 +143,7 @@ test('原生会话暂不可读时保留登录文件，只有显式退出才删�
   const block = extract(
     daemonSource,
     'function syncCodeBuddyAuth() {',
-    '// renderer 里的账号由官方 SDK 提供'
+    '// 独立应用没有渲染进程账号可轮询：登录文件写入后 currentAccount() 即权威结果。'
   );
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-sync-keep-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

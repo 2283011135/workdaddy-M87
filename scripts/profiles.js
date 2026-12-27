@@ -225,40 +225,10 @@ const CAPABILITY_MATRIX = {
     clientTempCleanup: true,
   },
   differences: {
-    apiTransport: {
-      defaultValue: 'fetch',
-      overrides: { 'codebuddy-cn': 'cdp', 'codebuddy-intl': 'cdp' },
-      reason: 'WorkBuddy 使用面板同源请求 WorkBuddy Code IDE 必须经 CDP 桥接调用本地服务',
-    },
     sharedPoolStartupAlign: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
       reason: 'WorkDaddy 会话归属存放在本地数据库 可在启动时无损对齐 WorkBuddy Code 需移动会话目录 只允许在账号切换的受控流程中执行',
-    },
-    nativeComposer: {
-      defaultValue: false,
-      overrides: { 'codebuddy-cn': true, 'codebuddy-intl': true },
-      reason: 'WorkBuddy Code 是 IDE 提示词必须进入原生输入框 WorkDaddy 使用面板草稿',
-    },
-    themeTakeover: {
-      defaultValue: true,
-      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'WorkDaddy 可接管自身面板外观 WorkBuddy Code 必须跟随 IDE 宿主主题',
-    },
-    videoWallpaper: {
-      defaultValue: true,
-      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'WorkDaddy 的主题接管自带壁纸与视频壁纸 CodeDaddy 跟随 IDE 宿主主题 没有壁纸层 壁纸设置项不能出现 低负载模式的行为与文案四产品一致 不随该能力分叉',
-    },
-    panelAppearance: {
-      defaultValue: 'theme',
-      overrides: { 'codebuddy-cn': 'native', 'codebuddy-intl': 'native' },
-      reason: 'WorkBuddy Code 面板颜色由原生宿主决定 WorkDaddy 面板跟随当前主题',
-    },
-    hostScrollbar: {
-      defaultValue: 'webkit',
-      overrides: { 'codebuddy-cn': 'vscode', 'codebuddy-intl': 'vscode' },
-      reason: 'WorkBuddy 用 6px 原生滚动条并在悬停时显色 WorkBuddy Code 是 VS Code 宿主 侧边栏与右侧面板走 .monaco-scrollable-element 自绘滚动条 必须单独收窄 圆角化并改为悬停显示 否则和 WorkDaddy 视觉不一致',
     },
     checkin: {
       defaultValue: true,
@@ -332,6 +302,14 @@ const CAPABILITY_MATRIX = {
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
       reason: 'WorkBuddy 新建任务页有分组选择器 可为自动化会话绑定 cwd/workspace CodeDaddy 的新建任务页没有工作区分组选择器 只能落到宿主默认目录 传入 cwd/workspace 必须在校验阶段拒绝',
     },
+    // 无感登录由谁发起授权。WorkBuddy 宿主页面有原生登录直通通道 由宿主自己创建带设备
+    // 指纹的授权并完成登录 WorkDaddy 只负责唤起与采集 由 WorkDaddy 代为换票入库的会话缺少
+    // 宿主设备绑定 载入宿主约半分钟后即被服务端拒绝（issue #141）。
+    hostDrivenLogin: {
+      defaultValue: true,
+      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
+      reason: 'WorkBuddy 宿主页面提供原生登录直通通道 无感登录由宿主自己的登录流程发起并落盘 由 WorkDaddy 代为换票入库的会话缺少宿主设备绑定 载入宿主后很快被服务端拒绝 WorkBuddy Code 是 IDE 扩展宿主 没有该通道 只能由 WorkDaddy 采集入库',
+    },
   },
 };
 
@@ -404,7 +382,7 @@ const BUILD_RUNTIME_FILES = [
   'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js', 'avatar-icon.js', 'rcedit-x64.exe',
   'shared-session-pool.js', 'shared-pool-journal.js', 'shared-pool-row-restore.js', 'ownership-migration.js', 'search-request.js',
   'session-search.js', 'transcript-file-index.js', 'account-identity.js', 'session-copy-error.js',
-  'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js',
+  'persona.js', 'markdown-preview.js',
   'codebuddy-native.js', 'codebuddy-native-recovery.js', 'codebuddy-session-store.js',
   'codebuddy-files.js', 'codebuddy-rate-limit-log.js', 'toast-runtime.js', 'toast-options.js', 'primary-account.js',
   'account-credit-cache.js', 'completion-report.js', 'automation-runtime.js',
@@ -418,20 +396,20 @@ const BUILD_RUNTIME_FILES = [
   'session-delete-cleanup.js', 'session-db-snapshot.js',
   'secure-transfer.js', 'session-transfer.js',
   'windows-process-boundary.js', 'windows-installer-launch.js',
-  'windows-startup-recovery.js', 'workbuddy-compat.js', 'inject.js', 'daddy-ui.css',
+  'windows-startup-recovery.js', 'workbuddy-compat.js', 'inject.js', 'standalone-app.js', 'standalone-window.js', 'daddy-ui.css',
   'theme-patches.js', 'theme-text-shadow.js', 'wallpaper-rotation.js',
-  'wallpaper-video.js', 'theme-vars.js', 'credit-segments.js',
+  'theme-vars.js', 'credit-segments.js',
   'credit-resource-queries.js', 'credit-request-usage.js', 'credit-history-sync.js',
   'credit-usage-store.js', 'token-stats.js', 'growth-active.js',
   'session-owner-ledger.js',
   'growth-daily.js', 'atomic-file-write.js', 'client-launch-settings.js',
   'codebuddy-launch-workspace.js',
   'client-temp.js', 'storage-usage.js', 'workbuddy-launch-env.js', 'ui-port.js', 'checkin-result.js',
-  'lib.js', 'platform.js', 'profiles.js', 'workbuddy-target.js', 'cdp-targets.js',
-  'sentry-report.js', 'usage-report.js', 'update-service.js', 'watchdog.js',
+  'lib.js', 'sync.js', 'platform.js', 'profiles.js', 'workbuddy-target.js',
+  'sentry-report.js', 'usage-report.js', 'usage-analytics.js', 'usage-collector-ca.pem', 'update-service.js', 'watchdog.js',
   'codebuddy-cli-bridge.js', 'codebuddy-cli-plugin-install.js',
   'package-cleanup.js',
-  'install.sh', 'relaunch-with-cdp.sh', 'uninstall.sh', 'apply-update.sh',
+  'install.sh', 'uninstall.sh', 'apply-update.sh', 'relaunch.sh',
 ];
 
 // 官方 CodeBuddy CLI 插件是目录而不是单文件：三个平台的打包脚本都要原样复制
@@ -459,8 +437,8 @@ const BUILD_RESOURCE_FILES = {
   ],
   linux: [
     'apply-update-linux.sh', 'install-linux.sh', 'install-desktop-linux.sh',
-    'launch-gui-linux.sh', 'relaunch-with-cdp-linux.sh', 'systemd-install-linux.sh',
-    'uninstall-linux.sh', 'workbuddy-ai-linux.sh', 'linux-daemon-process.js',
+    'launch-gui-linux.sh', 'systemd-install-linux.sh',
+    'uninstall-linux.sh', 'workbuddy-ai-linux.sh', 'linux-daemon-process.js', 'relaunch-linux.sh',
   ],
 };
 

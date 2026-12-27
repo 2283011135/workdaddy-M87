@@ -128,7 +128,7 @@ test('关键接线：watchdog 按意图决定重启，shutdown 不公开且关�
   const daemon = readSource('daemon.js');
   const publicPaths = daemon.slice(daemon.indexOf('const PUBLIC_API_PATHS'), daemon.indexOf('function isAllowedApiOrigin'));
   assert.ok(!publicPaths.includes('/api/shutdown'), 'shutdown 不能放进公开路径');
-  assert.match(daemon, /requestDaemonStop\('client-exit'/);
+  assert.doesNotMatch(daemon, /requestDaemonStop\('client-exit'/, '独立应用守护进程不因宿主客户端退出而停止');
   assert.match(daemon, /writeIntent\(DATA_DIR, 'reload'\)/);
   assert.match(daemon, /writeIntentIfAbsent\(DATA_DIR, 'duplicate-lock'\)/);
   const inject = readSource('inject.js');

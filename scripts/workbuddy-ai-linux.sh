@@ -11,7 +11,7 @@
 #
 # 用法:
 #   bash scripts/workbuddy-ai-linux.sh install     # 安装（默认）
-#   bash scripts/workbuddy-ai-linux.sh relaunch    # 启用 CDP 并重启 WorkBuddy AI
+#   bash scripts/workbuddy-ai-linux.sh relaunch    # 启动后台服务并打开独立应用窗口
 #   bash scripts/workbuddy-ai-linux.sh uninstall   # 卸载（保留备份）
 #   bash scripts/workbuddy-ai-linux.sh status      # 查看解析到的环境
 #
@@ -117,7 +117,7 @@ if [ "$ACTION" = "status" ]; then
   echo "  登录凭据           : $ISOHOME/.local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info"
   echo "  数据库             : $CONFIG/workbuddy.db"
   echo "  WorkDaddy 备份目录 : $ISOHOME/.config/WorkDaddy/profiles/workbuddy-ai"
-  echo "  UI 端口 / CDP 端口 : 47833 / 9223"
+  echo "  UI 端口            : 47833"
   echo ""
   echo "存在性检查："
   for p in \
@@ -156,12 +156,12 @@ case "$ACTION" in
     exec bash "$DIR/scripts/install-linux.sh" "$@"
     ;;
   relaunch)
-    exec bash "$DIR/scripts/relaunch-with-cdp-linux.sh" "$@"
+    exec bash "$DIR/scripts/relaunch-linux.sh" "$@"
     ;;
   probe)
     # 只读状态探测：把环境设好之后转交 relaunch 的 --status，
     # 供桌面启动器等外部调用方读取（不必自己重新实现 AI 环境解析）。
-    exec bash "$DIR/scripts/relaunch-with-cdp-linux.sh" --status
+    exec bash "$DIR/scripts/relaunch-linux.sh" --status
     ;;
   uninstall)
     exec bash "$DIR/scripts/uninstall-linux.sh" "$@"

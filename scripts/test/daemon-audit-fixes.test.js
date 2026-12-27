@@ -15,7 +15,7 @@ function extract(startMarker, endMarker) {
 }
 
 function restoreSandbox(options = {}) {
-  const block = extract("if (req.method === 'POST' && p === '/api/sessions/restore') {", '\n  // 真实鼠标点击');
+  const block = extract("if (req.method === 'POST' && p === '/api/sessions/restore') {", '\n  // 应用主题：独立应用页面');
   const state = { runs: 0, cleared: [], released: [], order: [], responses: [] };
   const sandbox = {
     DATA_DIR: 'restore-sandbox',
@@ -196,51 +196,33 @@ test('排除优先与归属歧义 409', () => {
 });
 
 function verifySwitchSandbox() {
-  const delaysLine = (daemonSource.match(/const SWITCH_ACCOUNT_RECHECK_DELAYS_MS = \[[^\]]*\];/) || [])[0];
   const block = extract('async function verifySwitchAccountInRenderer(acct) {', '\n// 切号后的共享池归属迁移');
-  const state = { rendererUid: '', reloads: 0, logs: [] };
+  const state = { logs: [] };
   const sandbox = {
-    switchUnverified: null,
-    PROFILE: { kind: 'workbuddy' },
     invalidateCurrentAccountCache: () => {},
     currentAccount: () => state.currentAccount || null,
     accountIdentity: (value) => String((value && value.uid) || ''),
     log: (line) => state.logs.push(line),
-    setTimeout: (fn) => setImmediate(fn),
-    readRendererAccountUid: async () => state.rendererUid,
-    reloadWorkBuddyPage: async () => { state.reloads += 1; },
   };
   vm.createContext(sandbox);
-  vm.runInContext((delaysLine || '') + '\n' + block + '\nthis.verify = verifySwitchAccountInRenderer;', sandbox);
+  vm.runInContext(block + '\nthis.verify = verifySwitchAccountInRenderer;', sandbox);
   return { sandbox, state };
 }
 
-test('切号复核多轮不匹配置位，通过后清空旧结论', async () => {
-  const mismatch = verifySwitchSandbox();
-  mismatch.state.rendererUid = 'uid-old';
-  await mismatch.sandbox.verify({ uid: 'uid-new' });
-  assert.equal(mismatch.state.reloads, 1, '不匹配只补刷一次');
-  assert.equal(mismatch.sandbox.switchUnverified.uid, 'uid-new');
-  assert.ok(mismatch.state.logs.some((line) => /渲染进程账号复核未通过/.test(line)));
-
+test('切号复核按登录文件确认目标账号', async () => {
   const matched = verifySwitchSandbox();
-  matched.state.rendererUid = 'uid-new';
-  matched.sandbox.switchUnverified = { uid: 'uid-new', at: 1 };
+  matched.state.currentAccount = { uid: 'uid-new' };
   await matched.sandbox.verify({ uid: 'uid-new' });
-  assert.equal(matched.sandbox.switchUnverified, null);
-  assert.equal(matched.state.reloads, 0);
+  assert.ok(matched.state.logs.some((line) => /登录文件已确认目标账号/.test(line)));
+
+  const mismatch = verifySwitchSandbox();
+  mismatch.state.currentAccount = { uid: 'uid-old' };
+  await mismatch.sandbox.verify({ uid: 'uid-new' });
+  assert.ok(mismatch.state.logs.some((line) => /登录文件未确认目标账号/.test(line)));
 
   const skipped = verifySwitchSandbox();
   await skipped.sandbox.verify({ uid: '' });
-  assert.equal(skipped.sandbox.switchUnverified, null);
-
-  const codebuddy = verifySwitchSandbox();
-  codebuddy.sandbox.PROFILE = { kind: 'codebuddy' };
-  codebuddy.state.currentAccount = { uid: 'uid-new' };
-  codebuddy.sandbox.switchUnverified = { uid: 'uid-new', at: 1 };
-  await codebuddy.sandbox.verify({ uid: 'uid-new' });
-  assert.equal(codebuddy.sandbox.switchUnverified, null);
-  assert.equal(codebuddy.state.reloads, 0);
+  assert.equal(skipped.state.logs.length, 0);
 });
 
 function switchStabilitySandbox(readSequence) {

@@ -114,18 +114,28 @@ if ! command -v "$GO_BIN" >/dev/null 2>&1 && [ ! -x "$GO_BIN" ]; then
   echo "错误：缺少 Go 1.24+（可设置 WORKDADDY_GO 指向 go.exe）" >&2
   exit 2
 fi
-NATIVE_LAUNCHER="$NODE_CACHE/WorkDaddyLauncher.exe"
+NATIVE_LAUNCHER="$(cd "$NODE_CACHE" && pwd)/WorkDaddyLauncher.exe"
 echo "==> 编译原生 Windows 启动器"
-# 必须用目录模式（GO111MODULE=off + 包目录）编译，不能传 main.go：
-# 传 .go 文件走的是「文件列表」模式，会静默忽略同目录的 rsrc.syso，
+# 必须用包目录模式编译，不能传 main.go：文件列表模式会静默忽略同目录的 rsrc.syso，
 # 打出来的 EXE 就没有图标（Explorer/任务栏显示成白纸）。
+# 依赖已 vendor 到 scripts/windows-native/vendor（WebView2 绑定），离线可构建。
 if [ ! -s scripts/windows-native/rsrc.syso ]; then
   echo "错误：缺少 scripts/windows-native/rsrc.syso（启动器图标资源），便携版 EXE 会没有图标" >&2
   exit 2
 fi
-CGO_ENABLED=0 GO111MODULE=off GOOS=windows GOARCH=amd64 "$GO_BIN" build -trimpath \
-  -ldflags '-s -w -H=windowsgui' -o "$NATIVE_LAUNCHER" ./scripts/windows-native
+if [ ! -d scripts/windows-native/vendor ]; then
+  echo "错误：缺少 scripts/windows-native/vendor（WebView2 依赖），无法离线构建启动器" >&2
+  exit 2
+fi
+( cd scripts/windows-native && CGO_ENABLED=0 GO111MODULE=on GOOS=windows GOARCH=amd64 "$GO_BIN" build -mod=vendor -trimpath \
+  -ldflags '-s -w -H=windowsgui' -o "$NATIVE_LAUNCHER" . )
 test -s "$NATIVE_LAUNCHER"
+# 独立面板只接受启动器带来的票据：启动器二进制必须内置票据读取与查询参数逻辑。
+# 缓存目录里若残留旧产物或源码退化了票据支持，daemon 会把窗口挡在 403 提示页，这里先拦截。
+if ! grep -aq '\.panel-ticket' "$NATIVE_LAUNCHER" || ! grep -aq '?ticket=' "$NATIVE_LAUNCHER"; then
+  echo "错误：原生启动器缺少面板票据逻辑（.panel-ticket / ?ticket=）" >&2
+  exit 2
+fi
 NODE_ARCHIVE_PATH="${WORKDADDY_NODE_ARCHIVE:-$NODE_CACHE/$NODE_ARCHIVE}"
 if [ ! -f "$NODE_ARCHIVE_PATH" ]; then
   echo "==> 下载 Node.js v${NODE_VERSION} Windows x64 运行时"
@@ -230,6 +240,8 @@ rm -f "$STAGE/scripts"/build-* \
       "$STAGE/scripts"/WorkDaddyLauncher.exe 2>/dev/null || true
 # 运行期入口一个都不能少：漏删/误删会比多打包更隐蔽，这里硬校验。
 for runtime_file in daemon.js win-launcher.js watchdog.js inject.js profiles.js \
+  standalone-app.js standalone-window.js \
+  usage-analytics.js usage-collector-ca.pem \
   codebuddy-cli-bridge.js codebuddy-cli-plugin-install.js \
   codebuddy-cli-plugin/hooks/index.js codebuddy-cli-plugin/.codebuddy-plugin/plugin.json \
   apply-update.ps1 apply-update.vbs windows-process-boundary.ps1 launcher.cmd \

@@ -23,19 +23,27 @@ const MANIFEST_SCHEMA = 1;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:\.\d+)?$/;
 const PRODUCT_IDS = ['workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl'];
 const LINUX_ARCHES = ['amd64', 'arm64'];
+// 5.2.0.22 换成独立应用启动器（EXE 本身变了），轻量更新包按设计不含启动器 EXE，
+// 只更新脚本会让旧启动器继续用旧入口打开面板。该版本只发布完整安装包，由 Setup
+// 覆盖安装替换启动器；后续版本启动器不再变化，恢复轻量更新槽位。
+const RUNTIME_WITHHELD_VERSIONS = new Set(['5.2.0.22']);
 
 function manifestSlots(version) {
+  const value = String(version || '');
+  const withRuntime = !RUNTIME_WITHHELD_VERSIONS.has(value);
   const slots = [];
   for (const id of PRODUCT_IDS) {
     const product = BUILD_PRODUCTS[id];
     if (!product || !product.assetPrefix || !product.packageName) continue;
-    slots.push({ productId: id, platform: 'windows', slot: 'setup', name: `${product.assetPrefix}-Setup-${version}.exe` });
-    slots.push({ productId: id, platform: 'windows', slot: 'portable', name: `${product.assetPrefix}-Portable-${version}.zip` });
-    slots.push({ productId: id, platform: 'windows', slot: 'runtime', name: `${product.assetPrefix}-Runtime-${version}.zip` });
-    for (const arch of LINUX_ARCHES) {
-      slots.push({ productId: id, platform: 'linux', slot: arch, name: `${product.assetPrefix}_${version}_${arch}.deb` });
+    slots.push({ productId: id, platform: 'windows', slot: 'setup', name: `${product.assetPrefix}-Setup-${value}.exe` });
+    slots.push({ productId: id, platform: 'windows', slot: 'portable', name: `${product.assetPrefix}-Portable-${value}.zip` });
+    if (withRuntime) {
+      slots.push({ productId: id, platform: 'windows', slot: 'runtime', name: `${product.assetPrefix}-Runtime-${value}.zip` });
     }
-    slots.push({ productId: id, platform: 'macos', slot: 'dmg', name: `${product.packageName}-${version}.dmg` });
+    for (const arch of LINUX_ARCHES) {
+      slots.push({ productId: id, platform: 'linux', slot: arch, name: `${product.assetPrefix}_${value}_${arch}.deb` });
+    }
+    slots.push({ productId: id, platform: 'macos', slot: 'dmg', name: `${product.packageName}-${value}.dmg` });
   }
   return slots;
 }
@@ -123,6 +131,7 @@ function parseArgs(argv) {
     if (flag === '--version' && value !== undefined) { options.version = value; i++; }
     else if (flag === '--dir' && value !== undefined) { options.dirs.push(value); i++; }
     else if (flag === '--out' && value !== undefined) { options.outFile = value; i++; }
+    else if (flag === '--expected-count') { options.expectedCount = true; }
     else throw new Error(`未知或缺失参数: ${flag}`);
   }
   return options;
@@ -135,6 +144,14 @@ function main(argv = process.argv.slice(2)) {
   } catch (error) {
     console.error(error.message);
     return 2;
+  }
+  if (options.expectedCount) {
+    if (!options.version || !VERSION_PATTERN.test(options.version)) {
+      console.error('用法: node scripts/update-manifest.js --version <x.y.z[.w]> --expected-count');
+      return 2;
+    }
+    console.log(manifestSlots(options.version).length);
+    return 0;
   }
   if (!options.version || !options.dirs.length) {
     console.error('用法: node scripts/update-manifest.js --version <x.y.z[.w]> --dir <发布目录> [--dir <另一目录> ...] [--out <清单路径>]');

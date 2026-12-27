@@ -47,7 +47,7 @@ const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 function transferRouteSource() {
   const exportStart = daemonSource.indexOf('  // 导出账号：密码必填；v3 使用 gzip + AES-GCM');
   const importStart = daemonSource.indexOf('  // 导入账号：v3/v2 必须输入密码；');
-  const importEnd = daemonSource.indexOf('  // 清空输入框', importStart);
+  const importEnd = daemonSource.indexOf('  // 主题列表（内置 + 用户自定义）', importStart);
   assert.ok(exportStart > 0 && importStart > exportStart && importEnd > importStart, '账号导出/导入路由源码必须可定位');
   return daemonSource.slice(exportStart, importEnd);
 }
