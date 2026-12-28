@@ -92,3 +92,162 @@ test('凭据入口防线：不重放、不覆盖正在使用的登录位', () =>
   assert.match(cli, /releaseCliSwitch = await assertAccountSwitchIdle\(\)/);
   assert.match(fs.readFileSync(path.join(scriptsDir, 'lib.js'), 'utf8'), /function parseAuthFile\(file, options = \{\}\) \{[\s\S]{0,300}isLogoutMarkerActive\(file\)[\s\S]{0,80}return null/, '解析登录文件必须尊重 .logged-out 标记');
 });
+
+function loadHostFlowSandbox() {
+  const start = daemonSource.indexOf("const HOST_LOGIN_STATE_KEY = '__wbsHostLogin';");
+  const end = daemonSource.indexOf('function extractAppFromDmg(dmgPath) {', start);
+  assert.ok(start > 0 && end > start);
+  const state = { live: null, native: null, version: 0, restartResolve: null };
+  const calls = { backup: 0, switchTo: [], logs: [], enqueue: [], pins: [], fetch: 0 };
+  const sandbox = {
+    crypto: require('node:crypto'), AbortSignal, setTimeout, clearTimeout,
+    fs: { statSync: () => ({ mtimeMs: state.version, size: 1 }) },
+    fetch: (url) => { calls.fetch += 1; return new Promise((resolve) => { state.restartResolve = resolve; }); },
+    HOST: '127.0.0.1', ACTUAL_PORT: 47832, API_TOKEN: 'token',
+    switchAccountForProfile: async (uid) => { calls.switchTo.push(uid); return { uid }; },
+    accountIdentity: (account) => String((account && account.uid) || ''),
+    liveSessionPath: () => '/live/workbuddy-desktop.info',
+    readSessionFile: () => state.live,
+    PROFILE: { id: 'workbuddy-cn', kind: 'workbuddy', capabilities: { hostDrivenLogin: true } },
+    DATA_DIR: '/data', log: (line) => calls.logs.push(String(line)),
+    backupCurrent: () => { calls.backup += 1; },
+    clearTokenRejected: () => {}, syncActiveAuthFile: () => {}, invalidateCurrentAccountCache: () => {},
+    backupAuthRuntimeCache: new Map(), noteAccountSwitchWatermark: () => {},
+    ownershipMigration: { enqueue: (uid) => calls.enqueue.push(uid) },
+    syncSessionPins: async (from, to) => { calls.pins.push([from, to]); },
+    scheduleOAuthStateCleanup: () => {}, wdCompatText: (value) => String(value ?? ''),
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(daemonSource.slice(start, end), sandbox);
+  return { sandbox, calls, state, setLive: (value) => { state.live = value; state.version += 1; } };
+}
+const flowSession = (uid, access) => ({ account: { uid, nickname: '账号' + uid.slice(0, 2) }, auth: { accessToken: access, refreshToken: 'r-' + access, sessionState: 's', lastRefreshTime: 0 } });
+
+test('宿主自登：发起准备立即返回 重启在后台进行 重启完成前轮询只回 restarting', async () => {
+  const ctx = loadHostFlowSandbox();
+  const old = flowSession('aaaa1111-0000', 'old');
+  ctx.setLive(old);
+  const started = await ctx.sandbox.prepareHostDrivenLogin();
+  assert.equal(started.fromUid, 'aaaa1111-0000');
+  assert.ok(started.beforeKey);
+  assert.equal(ctx.calls.backup, 1);
+  const info = {
+    mode: 'host', startedAt: Date.now(), expiresAt: Date.now() + 60000, done: false, result: null, error: null,
+    fromUid: started.fromUid, liveFile: started.liveFile, beforeKey: started.beforeKey, loginPage: true,
+    restored: false, settleSince: 0, liveSignature: '', liveKey: '', phase: 'restarting', readyAt: 0, cancelled: false, superseded: false,
+  };
+  const task = ctx.sandbox.startHostLoginRestart('wd_1', info);
+  await new Promise((resolve) => setImmediate(resolve));
+  // 重启还没完成：即使登录位看起来已换新会话也不提前完成 只回 restarting。
+  ctx.setLive(flowSession('bbbb2222-aaaa', 'new'));
+  assert.deepEqual(JSON.parse(JSON.stringify(await ctx.sandbox.oauthPollHostDriven('wd_1', info))), { done: false, restarting: true });
+  assert.equal(info.phase, 'restarting');
+  ctx.state.restartResolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  await task;
+  assert.equal(info.phase, 'waiting');
+  assert.ok(info.readyAt > 0, '重启完成后才进入等待登录阶段');
+  assert.ok(info.expiresAt > info.startedAt + 60000);
+  info.settleSince = Date.now() - 6000;
+  const done = await ctx.sandbox.oauthPollHostDriven('wd_1', info);
+  assert.equal(done.result.uid, 'bbbb2222-aaaa');
+  assert.equal(ctx.calls.backup, 2);
+});
+
+test('宿主自登：重启途中取消 重启完成后自动切回原账号；已登录成功则按完成处理；被取代不重启', async () => {
+  const back = loadHostFlowSandbox();
+  back.setLive(flowSession('aaaa1111-0000', 'old'));
+  const backInfo = { mode: 'host', startedAt: Date.now(), expiresAt: Date.now() + 60000, done: false, result: null, error: null,
+    fromUid: 'aaaa1111-0000', liveFile: '/live/workbuddy-desktop.info', beforeKey: 'k-old', loginPage: true,
+    restored: false, settleSince: 0, liveSignature: '', liveKey: '', phase: 'restarting', readyAt: 0, cancelled: false, superseded: false };
+  back.setLive(null);
+  const backTask = back.sandbox.startHostLoginRestart('wd_2', backInfo);
+  await new Promise((resolve) => setImmediate(resolve));
+  backInfo.cancelled = true;
+  back.state.restartResolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  await backTask;
+  assert.deepEqual(back.calls.switchTo, ['aaaa1111-0000']);
+  assert.match(backInfo.error, /登录已取消 已切回原账号/);
+
+  const finished = loadHostFlowSandbox();
+  finished.setLive(flowSession('bbbb2222-aaaa', 'new'));
+  const okInfo = { mode: 'host', startedAt: Date.now(), expiresAt: Date.now() + 60000, done: false, result: null, error: null,
+    fromUid: 'aaaa1111-0000', liveFile: '/live/workbuddy-desktop.info', beforeKey: 'k-old', loginPage: true,
+    restored: false, settleSince: 0, liveSignature: '', liveKey: '', phase: 'restarting', readyAt: 0, cancelled: false, superseded: false };
+  const okTask = finished.sandbox.startHostLoginRestart('wd_3', okInfo);
+  await new Promise((resolve) => setImmediate(resolve));
+  okInfo.cancelled = true;
+  finished.state.restartResolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  await okTask;
+  assert.equal(okInfo.result.uid, 'bbbb2222-aaaa');
+  assert.equal(finished.calls.switchTo.length, 0, '已登录成功不用旧账号覆盖');
+
+  const skipped = loadHostFlowSandbox();
+  const skippedInfo = { mode: 'host', startedAt: Date.now(), expiresAt: Date.now() + 60000, done: false, result: null, error: '登录请求已被新的登录取代',
+    fromUid: 'aaaa1111-0000', liveFile: '/live/workbuddy-desktop.info', beforeKey: 'k-old', loginPage: true,
+    restored: false, settleSince: 0, liveSignature: '', liveKey: '', phase: 'restarting', readyAt: 0, cancelled: true, superseded: true };
+  await skipped.sandbox.startHostLoginRestart('wd_4', skippedInfo);
+  assert.equal(skipped.calls.fetch, 0, '已被新请求取代时不再重启客户端');
+  assert.equal(skipped.calls.switchTo.length, 0);
+});
+
+test('面板：登录页重启中提示稍候 就绪后切换为等待登录提示 完成后关闭并刷新', async () => {
+  const start = injectSource.indexOf('function startSeamlessLogin(mask, body) {');
+  const end = injectSource.indexOf('// ===== 主题系统', start);
+  assert.ok(start > 0 && end > start);
+  const calls = { closed: 0, refresh: 0, toasts: [], polls: 0 };
+  const elements = {};
+  const mask = {
+    __wbsCancel: null,
+    querySelector(selector) {
+      if (!elements[selector]) elements[selector] = { textContent: '', innerHTML: '', addEventListener() {} };
+      return elements[selector];
+    },
+  };
+  const replies = [
+    { ok: true, done: false, restarting: true },
+    { ok: true, done: false },
+    { ok: true, done: true, result: { uid: 'bbbb2222-aaaa', nickname: '新账号' } },
+  ];
+  const statusTexts = [];
+  const sandbox = {
+    api: (url) => {
+      if (url === '/api/oauth/start') return Promise.resolve({ ok: true, loginId: 'wd_p', hostDriven: true, loginPage: true });
+      if (url.startsWith('/api/oauth/poll')) {
+        calls.polls += 1;
+        // 记录每次轮询前界面上显示的提示 验证「正在重启」到「等待登录」的切换
+        statusTexts.push(mask.querySelector('#wbs-login-status').textContent);
+        return Promise.resolve(replies.shift() || { ok: true, done: false });
+      }
+      return Promise.resolve({ ok: true });
+    },
+    CAPS: { clientName: 'WorkBuddy' }, WDD_STANDALONE: true, root: {},
+    refresh: () => { calls.refresh += 1; },
+    closeLoginModal: (target) => { calls.closed += 1; },
+    resolveAccountLabel: (account, fallback) => fallback,
+    toast: (message) => calls.toasts.push(message),
+    setBuildTimeout: (fn) => { if (fn === sandbox.refresh) calls.refresh += 1; },
+    setTimeout: (fn) => setTimeout(fn, 0), clearTimeout, String, JSON, Promise, Error, encodeURIComponent,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(injectSource.slice(start, end), sandbox);
+  sandbox.startSeamlessLogin(mask, { innerHTML: '' });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(calls.polls, 3);
+  assert.equal(statusTexts[0], '正在重启客户端到登录页 请稍候 看到登录页后再登录');
+  assert.equal(statusTexts[1], '正在重启客户端到登录页 请稍候 看到登录页后再登录', 'restarting 期间保持重启提示');
+  assert.match(statusTexts[2], /^客户端已重启到登录页 请在客户端完成登录/);
+  assert.equal(calls.closed, 1);
+  assert.equal(calls.refresh, 1);
+  assert.match(calls.toasts[0], /已加入账号列表/);
+});
+
+test('Windows 退出客户端：并行退出且不再逐个同步枚举进程', () => {
+  const start = daemonSource.indexOf('async function quitWorkBuddyInternal() {');
+  const end = daemonSource.indexOf('/**\n * 这是我们主动重启客户端', start);
+  assert.ok(start > 0 && end > start);
+  const block = daemonSource.slice(start, end);
+  assert.doesNotMatch(block, /spawnSync|revalidateWindowsWorkBuddyProcess\(/, '退出循环里不能再同步枚举 PowerShell 进程');
+  assert.match(block, /Promise\.all\(processes\.map/, '同一批已验证进程并行退出');
+  assert.match(daemonSource, /function enumerateWindowsWorkBuddyProcessesAsync\(\)[\s\S]{0,600}spawn\('powershell'/, 'Windows 进程枚举必须有异步实现');
+  assert.match(daemonSource, /await Promise\.all\(survivors\.map/, '强制退出同样并行');
+});

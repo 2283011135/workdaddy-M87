@@ -30,12 +30,12 @@ const HOST_DARK_COLORS = {
   '--wb-border-subtle': 'color-mix(in srgb,#fff 6%,transparent)', '--wb-border-default': 'color-mix(in srgb,#fff 14%,transparent)', '--wb-border-hover': '#ffffff33', '--wb-border-strong': '#262626',
   '--wb-color-border-primary': '#262626', '--wb-color-border-secondary': '#3a3a3a', '--wb-color-border-solid': '#3d3d3d',
   '--wb-color-text-primary': '#ffffff', '--wb-color-text-secondary': '#ffffffa6', '--wb-color-text-tertiary': '#ffffff80', '--wb-color-text-disabled': '#ffffff59',
-  '--wb-color-text-solid': '#ffffff', '--wb-color-text-brand-default': '#22cba8',
+  '--wb-color-text-solid': '#ffffff', '--wb-color-text-brand-default': '#e6e6eb',
   '--wb-icon-primary': '#ffffffe6', '--wb-icon-default': '#ffffffe6', '--wb-icon-secondary': '#ffffffb3', '--wb-icon-tertiary': '#ffffff80',
   '--wb-text-strong': '#ffffff', '--wb-text-medium': '#ffffffa6', '--wb-text-muted': '#ffffff59', '--wb-text-weak': '#ffffff80',
   '--wb-button-primary-bg': '#ffffffe6', '--wb-button-primary-fg': '#000000e6', '--wb-button-primary-bg-hover': '#ffffffbf', '--wb-button-primary-bg-disabled': '#ffffff33', '--wb-button-primary-fg-disabled': '#000000e6',
   '--wb-status-success': '#24c46c', '--wb-status-warning': '#c3671c', '--wb-status-error': '#a31717', '--wb-status-info': '#22cba8',
-  '--wb-card-bg': '#1f1f1f', '--wb-kb-tabs-container-bg': '#242424', '--wb-kb-tabs-container-border': '#262626', '--wb-brand-primary': '#22cba8',
+  '--wb-card-bg': '#1f1f1f', '--wb-kb-tabs-container-bg': '#242424', '--wb-kb-tabs-container-border': '#262626', '--wb-brand-primary': '#ffffff',
 };
 
 const HOST_LIGHT_COLORS = {
@@ -44,12 +44,12 @@ const HOST_LIGHT_COLORS = {
   '--wb-border-subtle': '#f2f2f2', '--wb-border-default': 'color-mix(in srgb,#000 8%,transparent)', '--wb-border-hover': '#00000029', '--wb-border-strong': '#e6e6e6',
   '--wb-color-border-primary': '#e6e6e6', '--wb-color-border-secondary': '#ebebeb', '--wb-color-border-solid': '#dedede',
   '--wb-color-text-primary': '#000000', '--wb-color-text-secondary': '#000000b3', '--wb-color-text-tertiary': '#00000080', '--wb-color-text-disabled': '#0000004d',
-  '--wb-color-text-solid': '#000000', '--wb-color-text-brand-default': '#00c29a',
+  '--wb-color-text-solid': '#000000', '--wb-color-text-brand-default': '#33333a',
   '--wb-icon-primary': '#000000e6', '--wb-icon-default': '#000000e6', '--wb-icon-secondary': '#000000b3', '--wb-icon-tertiary': '#00000080',
   '--wb-text-strong': '#000000', '--wb-text-medium': '#000000b3', '--wb-text-muted': '#0000004d', '--wb-text-weak': '#00000080',
   '--wb-button-primary-bg': '#000000e6', '--wb-button-primary-fg': '#ffffff', '--wb-button-primary-bg-hover': '#000000bf', '--wb-button-primary-bg-disabled': '#00000033', '--wb-button-primary-fg-disabled': '#ffffff',
   '--wb-status-success': '#0cbf5b', '--wb-status-warning': '#ff7800', '--wb-status-error': '#f64041', '--wb-status-info': '#00c29a',
-  '--wb-card-bg': '#ffffff', '--wb-kb-tabs-container-bg': '#f7f7f7', '--wb-kb-tabs-container-border': '#ebebeb', '--wb-brand-primary': '#00c29a',
+  '--wb-card-bg': '#ffffff', '--wb-kb-tabs-container-bg': '#f7f7f7', '--wb-kb-tabs-container-border': '#ebebeb', '--wb-brand-primary': '#000000',
 };
 
 function tokensToCss(colors, scheme) {
@@ -116,8 +116,15 @@ html[data-theme="dark"] #wdd-titlebar .wdd-tb-btn:active{background:rgba(255,255
 #wdd-titlebar .wdd-tb-btn.wdd-tb-close:active{background:#f1707a;color:#fff}
 #wdd-titlebar .wdd-tb-btn svg{width:12px;height:12px;display:block;pointer-events:none}
 #wdd-titlebar .wdd-tb-pin svg{width:14px;height:14px;fill:none;stroke-width:1.6}
-/* 置顶只让图钉变成应用品牌强调色 不铺大色块也不实心放大 与面板图标风格一致 */
-#wdd-titlebar .wdd-tb-pin[aria-pressed="true"]{color:var(--wb-color-text-brand-default,#00c29a)}
+/* 未置顶用最弱一级文字色描边 置顶后点亮为主题强调色并填充图钉 固定前后一眼可辨 */
+/* 默认深浅主题强调色取柔和灰白与炭黑 与标题栏协调不刺眼 六套配色主题由主题令牌覆盖为各自主色 */
+#wdd-titlebar .wdd-tb-pin{color:var(--wb-color-text-tertiary,currentColor)}
+#wdd-titlebar .wdd-tb-pin:hover{color:var(--wb-color-text-primary,currentColor)}
+html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-pin{color:var(--wb-color-text-tertiary,rgba(242,242,244,.5))}
+html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-pin:hover{color:var(--wb-color-text-primary,#f2f2f4)}
+#wdd-titlebar .wdd-tb-pin[aria-pressed="true"]{color:var(--wb-color-text-brand-default,currentColor)}
+#wdd-titlebar .wdd-tb-pin[aria-pressed="true"] svg{fill:currentColor}
+html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-pin[aria-pressed="true"]{color:var(--wb-color-text-primary,#f2f2f4)}
 #wdd-titlebar .wdd-tb-pin[aria-pressed="true"]:hover{background:rgba(0,0,0,.07)}
 html[data-theme="dark"] #wdd-titlebar .wdd-tb-pin[aria-pressed="true"]:hover{background:rgba(255,255,255,.09)}
 html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-pin[aria-pressed="true"]:hover{background:rgba(255,255,255,.12)}

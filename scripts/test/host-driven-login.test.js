@@ -14,16 +14,16 @@ const daemonSource = read('daemon.js');
 const injectSource = read('inject.js');
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
-function loadHostLoginSandbox() {
+function loadHostLoginSandbox(options = {}) {
   const start = daemonSource.indexOf("const HOST_LOGIN_STATE_KEY = '__wbsHostLogin';");
   // 结束边界用紧随其后的函数定义（纯 ASCII），不依赖注释文字。
   const end = daemonSource.indexOf('function extractAppFromDmg(dmgPath) {', start);
   assert.ok(start > 0 && end > start, '宿主自登代码块必须可定位');
-  const state = { live: null, version: 0, logoutOk: true };
-  const calls = { backup: 0, enqueue: [], pins: [], logs: [], watermark: 0, logout: [], switchTo: [] };
+  const state = { live: null, version: 0, logoutOk: true, native: null };
+  const calls = { backup: 0, enqueue: [], pins: [], logs: [], watermark: 0, logout: [], switchTo: [], sync: 0 };
   // 登录位指纹缓存按文件 stat 判断是否变化：每次替换登录位都换一个 stat。
   const sandbox = {
-    crypto, AbortSignal,
+    crypto, AbortSignal, setTimeout, clearTimeout,
     fs: { statSync: () => ({ mtimeMs: state.version, size: 1 }) },
     // 登录页方式复用假退出接口：记录对自身回环地址的调用并返回预设结果。
     HOST: '127.0.0.1', ACTUAL_PORT: 47832, API_TOKEN: 'token-for-test',
@@ -47,8 +47,13 @@ function loadHostLoginSandbox() {
     ownershipMigration: { enqueue: (uid) => calls.enqueue.push(uid) },
     syncSessionPins: async (from, to) => { calls.pins.push([from, to]); },
     scheduleOAuthStateCleanup: () => {},
-    wdCompatText: (value) => String(value || ''),
+    wdCompatText: (value) => String(value ?? ''),
   };
+  if (options.codebuddy) {
+    sandbox.PROFILE = { id: 'codebuddy-cn', kind: 'codebuddy', capabilities: { hostDrivenLogin: true } };
+    sandbox.codeBuddyNative = { read: async () => state.native };
+    sandbox.syncCodeBuddyAuth = async () => { calls.sync += 1; return state.native; };
+  }
   vm.createContext(sandbox);
   vm.runInContext(daemonSource.slice(start, end), sandbox);
   return { sandbox, calls, state, setLive: (value) => { state.live = value; state.version += 1; } };
@@ -284,7 +289,7 @@ test('面板：发起返回前关闭弹窗，收到发起结果后立即取消',
   assert.match(body, /已加入账号列表[\s\S]{0,300}setBuildTimeout\(refresh/);
 });
 
-test('接口契约：WorkBuddy 走客户端自登，CodeDaddy 保留采集入库，登录页方式只复用假退出', () => {
+test('接口契约：四个产品统一走客户端自登，登录页方式只复用假退出', () => {
   const slice = (from, to) => {
     const start = daemonSource.indexOf(from);
     const end = daemonSource.indexOf(to, start);
@@ -292,16 +297,13 @@ test('接口契约：WorkBuddy 走客户端自登，CodeDaddy 保留采集入库
     return daemonSource.slice(start, end);
   };
   const startHandler = slice("if (req.method === 'POST' && p === '/api/oauth/start') {", "if (req.method === 'POST' && p === '/api/oauth/cancel') {");
-  assert.match(startHandler, /PROFILE\.capabilities\.hostDrivenLogin[\s\S]{0,300}startHostDrivenLogin\(\)/);
+  assert.match(startHandler, /PROFILE\.capabilities\.hostDrivenLogin[\s\S]{0,700}prepareHostDrivenLogin\(\)[\s\S]{0,1600}startHostLoginRestart\(loginId, info\)[\s\S]{0,300}return json\(res, 200/, '先返回登录请求 再由后台把客户端重启到登录页');
   assert.doesNotMatch(startHandler, /PROFILE\.kind === 'workbuddy' && !codeBuddyNative/, '产品差异只由能力项驱动');
   assert.match(startHandler, /mode: 'host'/);
-  assert.match(startHandler, /loginPage: started\.loginPage === true/, '登录页方式随发起结果下发面板');
+  assert.match(startHandler, /loginPage: info\.loginPage/, '登录页方式随发起结果下发面板');
   assert.doesNotMatch(daemonSource, /hostLoginBridgeExpression|evaluateHostBridge/, '独立应用不再向宿主页面注入桥接脚本');
-  const matrix = require('../profiles').CAPABILITY_MATRIX.differences.hostDrivenLogin;
-  assert.equal(matrix.defaultValue, true);
-  assert.equal(matrix.overrides['codebuddy-cn'], false);
-  assert.equal(matrix.overrides['codebuddy-intl'], false);
-
+  const p = require('../profiles'); assert.equal(p.CAPABILITY_MATRIX.differences.hostDrivenLogin, undefined, '宿主自登不再是产品差异'); assert.equal(p.CAPABILITY_MATRIX.shared.hostDrivenLogin, true);
+  for (const id of Object.keys(p.PROFILES)) assert.equal(p.PROFILES[id].capabilities.hostDrivenLogin, true, id);
   const cancelHandler = slice("if (req.method === 'POST' && p === '/api/oauth/cancel') {", "if (req.method === 'GET' && p === '/api/oauth/poll') {");
   assert.match(cancelHandler, /info\.mode !== 'host'/);
   assert.doesNotMatch(cancelHandler, /cancelHostDrivenLogin\(\)/, '独立应用不再通过调试端口取消宿主登录');
@@ -313,7 +315,27 @@ test('接口契约：WorkBuddy 走客户端自登，CodeDaddy 保留采集入库
   assert.doesNotMatch(enter, /auth\/state|auth\/token|auth\/logout/);
   const poll = slice('async function oauthPollOnce(loginId) {', 'const HOST_LOGIN_STATE_KEY');
   assert.match(poll, /if \(info\.mode === 'host'\) return oauthPollHostDriven\(loginId, info\);/);
-  assert.match(daemonSource, /function saveSeamlessAccount\(tokenData, accData\)/, 'CodeDaddy 的无感登录入库流程保持不变');
+  assert.match(daemonSource, /function saveSeamlessAccount\(tokenData, accData\)/, '能力关闭时的采集入库兜底保留');
+});
+
+test('CodeDaddy 登录页方式：同步宿主会话后重启 轮询原生服务的新会话并入库', async () => {
+  const ctx = loadHostLoginSandbox({ codebuddy: true }); ctx.state.native = OLD_SESSION();
+  const started = await ctx.sandbox.startHostDrivenLogin();
+  const info = LOGIN_INFO({ liveFile: started.liveFile, beforeKey: started.beforeKey, fromUid: started.fromUid });
+  assert.deepEqual([started.loginPage, ctx.calls.sync, ctx.calls.backup, (await ctx.sandbox.oauthPollHostDriven('wd_1', info)).done], [true, 1, 1, false]);
+  ctx.state.native = NEW_SESSION();
+  const done = await ctx.sandbox.oauthPollHostDriven('wd_1', info);
+  assert.equal(done.result.uid, 'bbbb2222-aaaa'); assert.deepEqual([done.done, ctx.calls.sync, ctx.calls.backup, ctx.calls.watermark > 0], [true, 2, 2, true]);
+  assert.deepEqual(plain(ctx.calls.enqueue), ['bbbb2222-aaaa']);
+});
+test('CodeDaddy 登录页方式：取消前已登录成功按完成处理 未登录取消切回原账号', async () => {
+  const done = loadHostLoginSandbox({ codebuddy: true }); done.state.native = NEW_SESSION();
+  const ok = await done.sandbox.endHostLoginPageLogin('wd_1', PAGE_INFO(), '登录已取消');
+  assert.equal(ok.result.uid, 'bbbb2222-aaaa'); assert.equal(done.calls.switchTo.length, 0, '不拿旧备份覆盖新会话');
+  const back = loadHostLoginSandbox({ codebuddy: true });
+  const result = await back.sandbox.endHostLoginPageLogin('wd_1', PAGE_INFO(), '登录已取消');
+  assert.match(result.error, /登录已取消 已切回原账号/);
+  assert.deepEqual(plain(back.calls.switchTo), ['aaaa1111-0000']);
 });
 
 test('登录页方式：取消时已有切号在进行不再切回原账号，避免覆盖刚切好的账号', async () => {

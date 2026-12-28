@@ -223,6 +223,11 @@ const CAPABILITY_MATRIX = {
     // 客户端临时文件清理四产品同源：Windows 启动时都把 TEMP/TMP 指到
     // <dataDir>/client-tmp/<profile.id>，面板与后台接口按同一目录统计和续清。
     clientTempCleanup: true,
+    // 无感登录四产品一致：都由宿主自己的登录流程完成授权（先重启客户端到登录页 由用户在客户端里登录
+    // 登录位换成新会话后由 WorkDaddy 采集），绝不替宿主换票入库——代为换票的会话缺少宿主设备绑定，
+    // 载入宿主约半分钟后即被服务端拒绝（issue #141）。区别只在宿主登录位的读法：WorkBuddy 读登录文件，
+    // CodeDaddy 读运行中 IDE 的原生认证服务。
+    hostDrivenLogin: true,
   },
   differences: {
     sharedPoolStartupAlign: {
@@ -301,14 +306,6 @@ const CAPABILITY_MATRIX = {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
       reason: 'WorkBuddy 新建任务页有分组选择器 可为自动化会话绑定 cwd/workspace CodeDaddy 的新建任务页没有工作区分组选择器 只能落到宿主默认目录 传入 cwd/workspace 必须在校验阶段拒绝',
-    },
-    // 无感登录由谁发起授权。WorkBuddy 宿主页面有原生登录直通通道 由宿主自己创建带设备
-    // 指纹的授权并完成登录 WorkDaddy 只负责唤起与采集 由 WorkDaddy 代为换票入库的会话缺少
-    // 宿主设备绑定 载入宿主约半分钟后即被服务端拒绝（issue #141）。
-    hostDrivenLogin: {
-      defaultValue: true,
-      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'WorkBuddy 宿主页面提供原生登录直通通道 无感登录由宿主自己的登录流程发起并落盘 由 WorkDaddy 代为换票入库的会话缺少宿主设备绑定 载入宿主后很快被服务端拒绝 WorkBuddy Code 是 IDE 扩展宿主 没有该通道 只能由 WorkDaddy 采集入库',
     },
   },
 };

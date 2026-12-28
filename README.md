@@ -2,14 +2,14 @@
 
 **给 WorkDaddy / CodeDaddy 的独立桌面面板**：多账号切换、会话同步、签到与自动化、主题外观和电脑管理都在一个窗口里。四个产品共用一套面板，分别适配 WorkBuddy、WorkBuddy AI、WorkBuddy Code CN（原 CodeBuddy CN）与 WorkBuddy Code（原 CodeBuddy）。
 
-![version](https://img.shields.io/badge/version-5.2.0.22-2f6feb) ![license](https://img.shields.io/badge/license-AGPL--3.0--or--later-3fb950) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
+![version](https://img.shields.io/badge/version-5.2.0.23-2f6feb) ![license](https://img.shields.io/badge/license-AGPL--3.0--or--later-3fb950) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
 > **非官方开源项目**：WorkDaddy-M87 是 WorkDaddy / CodeDaddy 桌面端增强工具的社区维护版，与 WorkBuddy、WorkBuddy Code 官方及其团队无隶属关系，也未经其背书或赞助。项目以独立桌面应用运行面板，不向官方客户端注入脚本，不修改官方安装包；账号、会话与配置全部保存在本机。WorkBuddy、CodeBuddy 及相关名称、标识与资源归其权利人所有。
 
 [**下载最新版**](https://github.com/2283011135/workdaddy-M87/releases) · [Gitee 发行版](https://gitee.com/M87monster/workdaddy-M87/releases) · [CLI 插件](#官方-codebuddy-cli-插件) · [常见问题](#常见问题) · [开发与构建](#开发与构建)
 
 - 仓库 [2283011135/workdaddy-M87](https://github.com/2283011135/workdaddy-M87) · 镜像 [M87monster/workdaddy-M87](https://gitee.com/M87monster/workdaddy-M87)
-- 当前版本：`5.2.0.22`（`DAEMON_BUILD_ID = release-5.2.0.22-local.1`；版本号跟随上游，本地修订号放在 Release tag，更新检查跟随上游仓库）
+- 当前版本：`5.2.0.23`（`DAEMON_BUILD_ID = release-5.2.0.23-local.1`；版本号跟随上游，本地修订号放在 Release tag，更新检查跟随上游仓库）
 - 支持平台：Windows 10/11、macOS 11+、Linux amd64 / arm64
 - 支持产品：Workbuddy、Workbuddy国际版、Workbuddy Code、Workbuddy Code国际版、Workbuddy Code CLI
 
@@ -50,7 +50,7 @@ Windows 使用原生启动器内嵌 WebView2，macOS 与 Linux 使用系统 Chro
 
 下载后先核对 `SHA256SUMS.txt`：Windows 用 `(Get-FileHash .\安装包文件名 -Algorithm SHA256).Hash`，macOS / Linux 用 `sha256sum 安装包文件名`。**Windows 与 macOS 安装包未签名**，首次运行可能被 SmartScreen 或系统拦截，确认来自发布页并核对摘要后继续；macOS 提示应用已损坏时可执行 `xattr -dr com.apple.quarantine /Applications/WorkDaddy.app`。
 
-Windows 5.2.0.20 起支持轻量运行时更新：清单提供 `runtime` 包时只替换运行文件并重启服务，失败自动回滚并改用完整安装包。5.2.0.22 更换启动器，该版本只发布完整安装包，后续版本恢复轻量更新。
+Windows 5.2.0.20 起支持轻量运行时更新：清单提供 `runtime` 包时只替换运行文件并重启服务，失败自动回滚并改用完整安装包。5.2.0.22 更换启动器，该版本只发布完整安装包；5.2.0.23 起恢复轻量更新。
 
 数据目录按产品独立保存，位于系统应用数据根目录下：WorkDaddy 为 `WorkDaddy/`，WorkDaddy AI 为 `WorkDaddy/profiles/workbuddy-ai/`，CodeDaddy CN 为 `WorkDaddy/profiles/codebuddy-cn/`，CodeDaddy 为 `WorkDaddy/profiles/codebuddy-intl/`；环境变量 `WBSWITCH_DATA_DIR` 可指定自定义目录。
 
@@ -169,7 +169,7 @@ node --test --test-timeout=120000 scripts/test/*.test.js
 
 ```powershell
 powershell -File scripts/build-windows-native.ps1
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.22
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.23
 ```
 
 **单产品与其它平台构建**：

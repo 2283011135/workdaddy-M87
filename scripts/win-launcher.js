@@ -1100,9 +1100,16 @@ function workBuddyRunning(binary = null) {
   return workBuddyProcesses(binary).length > 0;
 }
 
-// 启动器带动宿主客户端正常启动（不带调试参数 不注入任何页面）。
+// 启动器带动宿主客户端正常启动（不注入页面；CodeDaddy 需要本地原生认证服务端口）。
+// CodeDaddy 的登录态读写与切号走主进程调试端口上的官方认证服务（codebuddy-native.js
+// 的 /json/list 与 Runtime 调用），必须带 --inspect=127.0.0.1:<nativeDebugPort>，
+// 否则启动后无法连接 CodeBuddy 认证服务 备份/切号/登录全部失败。WorkBuddy 没有
+// 该端口 也不带任何调试参数。
 function launchWorkBuddyHost(wb) {
   const args = [...getClientLaunchArgs(DATA_DIR, PROFILE.id, process.platform)];
+  if (PROFILE.nativeDebugPort) {
+    args.push('--inspect=127.0.0.1:' + PROFILE.nativeDebugPort);
+  }
   if (PROFILE.kind === 'codebuddy') {
     args.push(...getCodeBuddyLaunchWorkspaceArgs(PROFILE.userDataRoot, process.platform));
   }

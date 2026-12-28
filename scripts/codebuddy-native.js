@@ -616,6 +616,20 @@ function createCodeBuddyNative({profile,WebSocketCtor}) {
     }
     await sessionConnecting;
   }
+  async function setWindowsVisible(visible) {
+    // 只切换主进程 BrowserWindow 窗口状态 不读写认证存储也不改窗口内容。不能用 hide：隐藏全部窗口
+    // 会触发 CodeDaddy 自己的隐藏窗口清理直接退出应用。假退出重启期间把旧客户端最小化，
+    // 避免清掉登录态后旧窗口显示登录页被用户点开浏览器授权 随后进程退出导致这次授权丢失。
+    const expression = "(function(){const e=process.getBuiltinModule('module').createRequire(process.execPath)('electron');" +
+      "const wins=(e.BrowserWindow&&e.BrowserWindow.getAllWindows())||[];" +
+      (visible
+        ? "for(const w of wins){try{if(typeof w.setSkipTaskbar==='function'){w.setSkipTaskbar(false);}if(typeof w.restore==='function'){w.restore();}if(typeof w.show==='function'){w.show();}}catch(_){}}"
+        : "for(const w of wins){try{if(typeof w.setSkipTaskbar==='function'){w.setSkipTaskbar(true);}if(typeof w.minimize==='function'){w.minimize();}}catch(_){}}") +
+      "return wins.length;})()";
+    const result = await send('Runtime.evaluate', { expression, returnByValue: true });
+    if (result.exceptionDetails) throw new Error('CodeBuddy 窗口显示状态切换失败');
+    return Number((result.result && result.result.value) || 0);
+  }
   async function call(fn,args=[],kind='auth',helpers=[]) {
     await connect();
     if (kind === 'sessions') await ensureSession();
@@ -655,6 +669,8 @@ function createCodeBuddyNative({profile,WebSocketCtor}) {
     replace:session=>call(replaceNativeSession,[session]),
     // Fake logout preserves the backed-up token; official logout may revoke it.
     logout:async()=>{await call(replaceNativeSession,[null]);return true;},
+    hideWindows:async()=>{await connect();return setWindowsVisible(false);},
+    showWindows:async()=>{await connect();return setWindowsVisible(true);},
   };
 }
 module.exports={createCodeBuddyNative,findAuthService,replaceNativeSession,writeNativeSessions,

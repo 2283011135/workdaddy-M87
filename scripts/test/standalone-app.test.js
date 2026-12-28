@@ -307,7 +307,8 @@ test('启动器带动宿主客户端启动 且不阻塞独立应用窗口', () =
   const hostBlock = src.slice(src.indexOf('function launchWorkBuddyHost('), src.indexOf('async function ensureHostClientForStandalone()'));
   assert.ok(hostBlock.includes('getClientLaunchArgs'));
   assert.ok(hostBlock.includes('getWorkBuddyLaunchEnv'));
-  assert.ok(!hostBlock.includes('remote-debugging-port'), '独立应用模式不需要给宿主加调试端口');
+  assert.ok(!hostBlock.includes('remote-debugging-port'), '独立应用模式不需要给宿主加远程调试端口');
+  assert.ok(hostBlock.includes("args.push('--inspect=127.0.0.1:' + PROFILE.nativeDebugPort)"), 'CodeDaddy 主进程需带原生认证端口 WorkBuddy 不带');
   assert.ok(src.includes('nativeWorkBuddyRunning()'), '宿主已在运行时不重复启动');
 });
 
@@ -382,19 +383,18 @@ test('独立应用已删除悬浮工具列 版本号显示在原生标题栏', (
   assert.ok(titleHtml.includes('id="wdd-titlebar"'));
   assert.ok(titleHtml.includes('id="wdd-tb-pin"') && titleHtml.includes('id="wdd-tb-min"') && titleHtml.includes('id="wdd-tb-max"') && titleHtml.includes('id="wdd-tb-close"'));
   assert.ok(titleHtml.indexOf('id="wdd-tb-pin"') < titleHtml.indexOf('id="wdd-tb-min"'), '图钉按钮位于最小化左边');
-  assert.ok(titleHtml.includes('#wdd-titlebar .wdd-tb-pin[aria-pressed="true"]{color:var(--wb-color-text-brand-default'), '置顶图钉用品牌色令牌 随主题令牌覆盖');
-  assert.ok(titleHtml.includes('wddWindowAction') && titleHtml.includes('wdd-native-titlebar'));
-  assert.ok(titleHtml.includes('top:36px !important;height:calc(100vh - 36px) !important'), '自绘标题栏占顶部 36px 面板内容随之下移');
+  assert.ok(titleHtml.includes('#wdd-titlebar .wdd-tb-pin{color:var(--wb-color-text-tertiary') && titleHtml.includes('#wdd-titlebar .wdd-tb-pin:hover{color:var(--wb-color-text-primary'), '未置顶图钉用最弱文字色 悬停回到主文字色');
+  assert.ok(titleHtml.includes('#wdd-titlebar .wdd-tb-pin[aria-pressed="true"]{color:var(--wb-color-text-brand-default') && titleHtml.includes('#wdd-titlebar .wdd-tb-pin[aria-pressed="true"] svg{fill:currentColor}'), '置顶图钉用品牌色令牌并填充实心');
+  assert.ok(titleHtml.indexOf('.wdd-tb-pin:hover{color') < titleHtml.indexOf('.wdd-tb-pin[aria-pressed="true"]{color'), '置顶样式覆盖悬停样式');
+  assert.ok(titleHtml.includes('--wb-color-text-brand-default:#e6e6eb') && titleHtml.includes('--wb-color-text-brand-default:#33333a') && !titleHtml.includes('--wb-color-text-brand-default:#ffffff') && !titleHtml.includes('--wb-color-text-brand-default:#000000'), '默认置顶图钉为柔和灰白与炭黑 不用刺眼纯黑白');
+  assert.ok(titleHtml.includes('wddWindowAction') && titleHtml.includes('wdd-native-titlebar') && titleHtml.includes('top:36px !important;height:calc(100vh - 36px) !important'), '自绘标题栏占顶部 36px 面板内容随之下移');
   // 标题栏拖动 双击最大化与窗口边缘缩放热区
-  assert.ok(titleHtml.includes("call('drag')") && titleHtml.includes("addEventListener('dblclick'") && titleHtml.includes('setPointerCapture'));
-  assert.ok(titleHtml.includes('id="wdd-resize-handles"') && titleHtml.includes('data-resize="top-left"') && titleHtml.includes('data-resize="bottom-right"'));
+  assert.ok(titleHtml.includes("call('drag')") && titleHtml.includes("addEventListener('dblclick'") && titleHtml.includes('setPointerCapture') && titleHtml.includes('id="wdd-resize-handles"') && titleHtml.includes('data-resize="top-left"') && titleHtml.includes('data-resize="bottom-right"'));
   assert.ok(titleHtml.includes("call('resize-' + dir)") && titleHtml.includes('wdd-window-maximized'));
   // 背景蒙版 / 背景毛玻璃设置行样式：标题说明与百分比一行 滑杆独占下一行 带填充进度
   const injectSrcForSlider = fs.readFileSync(path.join(ROOT, 'inject.js'), 'utf8');
-  assert.ok(injectSrcForSlider.includes('wbs-mask-head') && injectSrcForSlider.includes('--wbs-slider-pct'));
-  assert.ok(injectSrcForSlider.includes('::-webkit-slider-thumb') && injectSrcForSlider.includes('-webkit-appearance:none'));
+  assert.ok(injectSrcForSlider.includes('wbs-mask-head') && injectSrcForSlider.includes('--wbs-slider-pct') && injectSrcForSlider.includes('::-webkit-slider-thumb') && injectSrcForSlider.includes('-webkit-appearance:none'));
   assert.ok(titleHtml.includes('<title>WorkDaddy v5.2.0.21</title>'));
   const goMain = fs.readFileSync(path.join(ROOT, 'windows-native', 'main.go'), 'utf8');
-  assert.ok(!goMain.includes('--wdd-dock'));
-  assert.ok(!goMain.includes('runFloatingDockWindow'));
+  assert.ok(!goMain.includes('--wdd-dock') && !goMain.includes('runFloatingDockWindow'));
 });

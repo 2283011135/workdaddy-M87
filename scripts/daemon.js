@@ -969,8 +969,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
 // 模型页额度：宿主不下发 freeQuota 时按官方 rate-limit progress 代查。
-const DAEMON_VERSION = '5.2.0.22';
-const DAEMON_BUILD_ID = 'release-5.2.0.22-local.1';
+const DAEMON_VERSION = '5.2.0.23';
+const DAEMON_BUILD_ID = 'release-5.2.0.23-local.1';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -4136,21 +4136,44 @@ async function oauthPollOnce(loginId) {
 }
 
 // ---------------------------------------------------------------------------
-// 宿主自登（WorkBuddy 宿主）：
-//   宿主页面上的 wb.invoke 是原生 IPC 直通，auth:login 与登录页上的登录按钮走同一条
-//   通道，默认不吊销被替换的旧会话。宿主内置的「切换账号」会吊销旧会话，这里不使用。
-//   invoke 会一直等到授权结束才返回，CDP 单条命令等不了那么久，所以只负责发起，结果由
-//   页面上的全局状态回传；完成与否以宿主登录位是否换成新会话为准。
-//   页面通道不可用时（客户端 5.14 起正式包不再开放调试端口）改走客户端登录页：与假退出
-//   同一条流程让客户端重启到登录页，用户在客户端里扫码，登录位换成新会话后同样由轮询采集。
-//   两种方式都由客户端自己发起登录，签发的会话带设备绑定；WorkDaddy 不代为换票，也不吊销
-//   被替换的旧会话。登录页方式下原账号已备份，取消或超时会切回原账号。
+// 宿主自登（四个产品一致）：登录必须由宿主自己的登录流程完成，签发的会话才带宿主设备绑定；
+// 由 WorkDaddy 代为换票入库的会话缺少设备绑定，载入宿主约半分钟后被服务端拒绝（issue #141）。
+// 流程统一为「重启客户端到登录页 → 用户在客户端里登录 → 登录位换成新会话后采集进备份」：
+//   - `/api/logout` 假退出：只清宿主登录态并重启，不调用任何吊销接口；
+//   - 登录位读法：WorkBuddy 读宿主登录文件，CodeDaddy 读运行中 IDE 的原生认证服务；
+//   - 用户在客户端登录完成后等宿主收尾，再 backupCurrent 入库，原账号一直留在备份里。
+// WorkBuddy 不再通过页面通道发起（独立应用不向宿主页面注入桥接脚本）。
+// 登录页方式下原账号已备份，取消或超时会切回原账号。
 // ---------------------------------------------------------------------------
 const HOST_LOGIN_STATE_KEY = '__wbsHostLogin';
 // 宿主自己的授权等待上限是 5 分钟，这里多留半分钟收尾。
 const HOST_LOGIN_TIMEOUT_SECONDS = 330;
 // 登录位换成新会话后，最多再等这么久让宿主完成自己的收尾（通常是一次立即换发）。
 const HOST_LOGIN_SETTLE_MAX_MS = 5000;
+
+/** 登录页方式等待期间读取宿主当前登录位：WorkBuddy 读宿主登录文件；CodeDaddy 的登录位在
+ *  运行中 IDE 的原生认证服务里，原生服务暂不可达时退回最近一次同步到登录位的镜像文件。 */
+async function readHostLoginSession(liveFile) {
+  if (PROFILE && PROFILE.kind === 'codebuddy'
+    && typeof codeBuddyNative !== 'undefined' && codeBuddyNative && typeof codeBuddyNative.read === 'function') {
+    try {
+      const live = await codeBuddyNative.read();
+      if (live && live.account && live.auth) return live;
+    } catch (_) {}
+  }
+  return liveFile ? readSessionFile(liveFile) : null;
+}
+
+/** CodeDaddy 客户端刚被拉起或刚重启：等原生认证服务重新可用，超时返回 false。 */
+async function waitForCodeBuddyNativeReady(timeoutMs = 15000) {
+  if (typeof codeBuddyNative === 'undefined' || !codeBuddyNative || typeof codeBuddyNative.read !== 'function') return false;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try { await codeBuddyNative.read(); return true; } catch (_) {}
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
 
 /** 宿主登录位会话指纹：账号 + 两个 token + 会话标识。登录位换成别的会话时指纹必变。 */
 function hostSessionKey(session) {
@@ -4165,8 +4188,8 @@ function hostSessionKey(session) {
   ].join('\n')).digest('base64');
 }
 
-/** 页面通道不可用时让客户端进入登录页。复用假退出的同一条流程：当前登录态先备份，客户端
- *  重启后停在登录页；全程不发起换票，也不调用吊销接口。 */
+/** 让客户端进入登录页（四个产品统一走这里）。复用假退出的同一条流程：当前登录态先备份，
+ *  客户端退出并以原生认证端口重启后停在登录页；全程不发起换票，也不调用吊销接口。 */
 async function enterHostLoginPage() {
   let response;
   let body = null;
@@ -4193,7 +4216,7 @@ async function endHostLoginPageLogin(loginId, info, reason) {
   if (info.loginPage && !info.restored) {
     info.restored = true;
     // 结束前用户其实已经登录成功：按登录完成处理，不能拿旧备份覆盖刚登录的新会话。
-    const live = readSessionFile(info.liveFile);
+    const live = await readHostLoginSession(info.liveFile);
     const liveKey = hostSessionKey(live);
     if (liveKey && liveKey !== info.beforeKey) {
       info.done = false;
@@ -4217,12 +4240,14 @@ async function endHostLoginPageLogin(loginId, info, reason) {
           }
         }
         // 拿到锁后再确认一次：等待期间用户可能已经在本机登录成功或切到了其它账号。
-        const latest = readSessionFile(info.liveFile);
+        const latest = await readHostLoginSession(info.liveFile);
         const latestKey = hostSessionKey(latest);
         if (latestKey && latestKey !== info.beforeKey) {
           info.done = false;
           return finishHostDrivenLogin(loginId, info, latest);
         }
+        // CodeDaddy 客户端刚重启，原生认证服务可能尚未就绪：等待后再切回，避免客户端停在登录页。
+        if (PROFILE && PROFILE.kind === 'codebuddy') await waitForCodeBuddyNativeReady(15000);
         await switchAccountForProfile(info.fromUid);
         log(`[oauth] 登录页登录未完成 已切回原账号 (${info.fromUid})`);
         message = `${reason} 已切回原账号`;
@@ -4244,27 +4269,97 @@ async function endHostLoginPageLogin(loginId, info, reason) {
   return { done: true, error: message };
 }
 
-/** 让客户端进入登录页由用户自己扫码登录。返回发起前的现场，供轮询判断登录位是否换成了新会话。 */
-async function startHostDrivenLogin() {
+/** 发起前的准备：把宿主当前登录态同步到镜像并先备份，记下登录位会话指纹。
+ *  真正把客户端重启到登录页由 startHostLoginRestart 在后台做（退出加重启动辄几十秒），
+ *  /api/oauth/start 不能同步等它，否则弹窗一直停在「正在发起授权」。 */
+async function prepareHostDrivenLogin() {
   const liveFile = liveSessionPath(PROFILE);
-  const before = readSessionFile(liveFile);
+  // CodeDaddy 的登录位在运行中 IDE 的原生认证服务里：先把宿主当前会话同步到镜像登录文件再备份。
+  if (PROFILE.kind === 'codebuddy' && typeof syncCodeBuddyAuth === 'function') {
+    try { await syncCodeBuddyAuth(); }
+    catch (error) { log(`[oauth] 发起前同步宿主登录态失败: ${error.message}`); }
+  }
+  const before = await readHostLoginSession(liveFile);
   const beforeKey = hostSessionKey(before);
   // 新账号登录后宿主登录位会被替换，原账号的登录态只留在备份里：发起前先同步一次。
   if (beforeKey) {
     try { backupCurrent(DATA_DIR, log); }
     catch (error) { log(`[oauth] 发起前备份当前登录态失败: ${error.message}`); }
   }
-  const context = {
+  return {
     fromUid: String(((before && before.account) || {}).uid || ''),
     liveFile,
     beforeKey,
+    loginPage: true,
   };
-  await enterHostLoginPage();
-  log('[oauth] 客户端已重启到登录页 等待用户在客户端登录');
-  return Object.assign(context, { loginPage: true });
 }
 
-function finishHostDrivenLogin(loginId, info, live) {
+/** 后台把客户端重启到登录页：同一时刻只跑一个重启，后发起的排队等前一个结束，
+ *  避免并发 /api/logout 撞上切号锁报「账号正在切换」。 */
+let hostLoginRestartTail = Promise.resolve();
+function startHostLoginRestart(loginId, info) {
+  const previous = hostLoginRestartTail;
+  const task = (async () => {
+    await previous.catch(() => {});
+    if (info.superseded) return;
+    // 还没轮到重启就被取消：客户端仍停在原账号 无需重启也无需切回
+    if (info.cancelled) { scheduleOAuthStateCleanup(loginId); return; }
+    try {
+      await enterHostLoginPage();
+      log('[oauth] 客户端已重启到登录页 等待用户在客户端登录');
+      if (info.superseded) return;
+      if (info.cancelled) {
+        // 重启途中被取消：客户端已到登录页，按取消流程收尾（期间已登录成功则按完成处理 否则切回原账号）
+        info.done = false;
+        info.restored = false;
+        await endHostLoginPageLogin(loginId, info, '登录已取消');
+        return;
+      }
+      info.phase = 'waiting';
+      info.readyAt = Date.now();
+      // 登录页等待时限从客户端真正就绪开始算 重启耗时不吃用户的授权时间
+      info.expiresAt = Date.now() + HOST_LOGIN_TIMEOUT_SECONDS * 1000;
+      info.liveSignature = '';
+    } catch (error) {
+      const message = String((error && error.message) || error);
+      if (info.cancelled || info.superseded) { scheduleOAuthStateCleanup(loginId); return; }
+      info.done = true;
+      info.error = message;
+      log(`[oauth] 客户端未能进入登录页: ${message}`);
+      scheduleOAuthStateCleanup(loginId);
+    }
+  })();
+  hostLoginRestartTail = task.catch(() => {});
+  return task;
+}
+
+/** 让客户端进入登录页由用户自己登录。返回发起前的现场，供轮询判断登录位是否换成了新会话。 */
+async function startHostDrivenLogin() {
+  const started = await prepareHostDrivenLogin();
+  await enterHostLoginPage();
+  log('[oauth] 客户端已重启到登录页 等待用户在客户端登录');
+  return started;
+}
+
+async function finishHostDrivenLogin(loginId, info, live) {
+  // CodeDaddy 的宿主会话只存在于原生认证服务里：先收进镜像登录文件与原生状态（清掉假退出
+  // 标记并让官方 CLI 对齐到同一账号），再按统一流程写备份。
+  if (PROFILE && PROFILE.kind === 'codebuddy') {
+    let synced = null;
+    if (typeof syncCodeBuddyAuth === 'function') {
+      try { synced = await syncCodeBuddyAuth(); }
+      catch (error) { log(`[oauth] 客户端登录态同步到登录位失败: ${error.message}`); }
+    }
+    if (synced && synced.account && synced.auth) {
+      live = synced;
+    } else if (live && live.account && live.auth) {
+      // 同步链暂时读不到时 用轮询拿到的新会话直接补写镜像登录位 保证当前账号与备份立刻切到新账号
+      try {
+        writeCodeBuddySessionFile(live);
+        writeCodeBuddyNativeState(accountIdentity(live.account), false);
+      } catch (error) { log(`[oauth] 写入宿主登录位失败: ${error.message}`); }
+    }
+  }
   const account = (live && live.account) || {};
   const uid = accountIdentity(account);
   try { if (typeof syncActiveAuthFile === 'function') syncActiveAuthFile(); } catch (_) {}
@@ -4294,29 +4389,37 @@ function finishHostDrivenLogin(loginId, info, live) {
 }
 
 async function oauthPollHostDriven(loginId, info) {
+  // 客户端还在退出重启到登录页：告诉面板继续显示重启提示，不把重启用时算进登录超时。
+  if (info.phase === 'restarting') return { done: false, restarting: true };
   const now = Date.now();
   if (now > info.expiresAt) {
     return endHostLoginPageLogin(loginId, info, '登录超时 请重新发起');
   }
-  // 登录位没被改写时沿用上次的指纹，不必每次轮询都解密登录文件。
-  let liveSignature = '';
-  try {
-    const stat = fs.statSync(info.liveFile);
-    liveSignature = `${stat.mtimeMs}:${stat.size}`;
-  } catch (_) {}
   let live = null;
   let liveKey = info.liveKey || '';
-  if (liveSignature !== info.liveSignature) {
-    live = readSessionFile(info.liveFile);
+  if (PROFILE && PROFILE.kind === 'codebuddy') {
+    // CodeDaddy 的登录位在运行中 IDE 的原生认证服务里，每次轮询直接问原生服务。
+    live = await readHostLoginSession(info.liveFile);
     liveKey = hostSessionKey(live);
-    info.liveSignature = liveSignature;
-    info.liveKey = liveKey;
+  } else {
+    // 登录位没被改写时沿用上次的指纹，不必每次轮询都解密登录文件。
+    let liveSignature = '';
+    try {
+      const stat = fs.statSync(info.liveFile);
+      liveSignature = `${stat.mtimeMs}:${stat.size}`;
+    } catch (_) {}
+    if (liveSignature !== info.liveSignature) {
+      live = readSessionFile(info.liveFile);
+      liveKey = hostSessionKey(live);
+      info.liveSignature = liveSignature;
+      info.liveKey = liveKey;
+    }
   }
   const loggedIn = !!liveKey && liveKey !== info.beforeKey;
   if (!loggedIn) return { done: false };
   // 登录位已是新会话：等宿主自己的登录流程收尾，再同步进备份。
   if (!info.settleSince) info.settleSince = now;
-  if (!live) live = readSessionFile(info.liveFile);
+  if (!live) live = await readHostLoginSession(info.liveFile);
   const refreshedByHost = Number((live && live.auth && live.auth.lastRefreshTime) || 0) >= info.startedAt;
   if (!refreshedByHost && now - info.settleSince < HOST_LOGIN_SETTLE_MAX_MS) return { done: false };
   return finishHostDrivenLogin(loginId, info, live);
@@ -5114,6 +5217,45 @@ function readCodeBuddyOfficialSharedSession() {
   const found = readCodeBuddyOfficialSharedAuth();
   return found ? found.session : null;
 }
+/** 假退出时清掉官方扩展共享登录文件并写 .logged-out：CodeDaddy 重启后新的扩展宿主启动时
+ *  SharedAuthFileWatcher 只要看到共享文件里还有会话就会直接 adopted 写回 Electron 存储，
+ *  等于把刚退出的账号又自动登回去（扩展宿主被重启 已来不及由它自己清理共享文件）。
+ *  只清单个本产品区域域名对应的 genie-ide 共享文件 其它产品的登录位一律不动。 */
+function clearCodeBuddyOfficialSharedAuthForLogout(log = () => {}) {
+  const dir = (typeof plat !== 'undefined' && plat && plat.extensionAuth) ? plat.extensionAuth : '';
+  if (!dir) return 0;
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).filter((name) => /^Tencent-Cloud\.genie-ide-.+\.info$/.test(name));
+  } catch (error) {
+    try { log(`[logout] 读取扩展共享登录目录失败: ${error.message}`); } catch (_) {}
+    return 0;
+  }
+  const expectedHosts = (typeof profileAuthHosts === 'function'
+    ? profileAuthHosts(PROFILE)
+    : [PROFILE && PROFILE.apiHost, PROFILE && PROFILE.authApiHost])
+    .map((value) => String(value || '').trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase())
+    .filter(Boolean);
+  let cleared = 0;
+  for (const name of names) {
+    const file = path.join(dir, name);
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const rawDomain = String((parsed && parsed.auth && parsed.auth.domain) || (parsed && parsed.domain) || '').toLowerCase();
+      const host = rawDomain ? rawDomain.replace(/^https?:\/\//, '').split('/')[0] : '';
+      if (expectedHosts.length && host && !expectedHosts.includes(host)) continue;
+    } catch (_) {
+      // 解析不出的残留文件不会被宿主当会话采用 不做处理
+      continue;
+    }
+    try { fs.unlinkSync(file); } catch (_) {}
+    if (typeof writeLogoutMarkerForAuth === 'function' && writeLogoutMarkerForAuth(file, log)) cleared += 1;
+  }
+  if (cleared > 0) {
+    try { log(`[logout] 已清理扩展共享登录文件 ${cleared} 个并写入退出标记`); } catch (_) {}
+  }
+  return cleared;
+}
 
 /* [cli-offline-switch] begin 命令行离线切换（CodeDaddy 客户端未运行时排队，下次宿主持有可用会话时自动应用）。 */
 const PENDING_CODEBUDDY_SWITCH_FILE = path.join(DATA_DIR, 'pending-codebuddy-switch.json');
@@ -5130,6 +5272,9 @@ function writeCodeBuddySessionFile(session) {
   fs.writeFileSync(temp, content, { mode: 0o600 });
   fs.renameSync(temp, AUTH_FILE);
   try { fs.chmodSync(AUTH_FILE, 0o600); } catch (_) {}
+  // 新镜像写盘即解除假退出标记 再作废当前账号缓存 让面板下一次查询就看到新账号。
+  try { fs.unlinkSync(AUTH_FILE + '.logged-out'); } catch (_) {}
+  try { if (typeof invalidateCurrentAccountCache === 'function') invalidateCurrentAccountCache(); } catch (_) {}
 }
 
 function readPendingCodeBuddySwitch() {
@@ -6444,14 +6589,13 @@ const PROFILE_BINARY_NAMES = new Set((
 // 结果必须再按安装归属过一遍，否则另一产品的实体进程会被当成本产品的运行证据：
 // 退出客户端时「存在当前 profile 进程，但没有进程属于已验证安装目录」、路径自愈把记录
 // 改写成另一产品目录、关掉本产品后 daemon 被另一产品进程吊住不退出，都是这一条来的。
-function enumerateWindowsWorkBuddyProcesses() {
-  const names = [...PROFILE_BINARY_NAMES].map((name) => `\"${name}\"`).join(',');
+function windowsWorkBuddyQueryCommand() {
+  const names = [...PROFILE_BINARY_NAMES].map((name) => `"${name}"`).join(',');
   const helper = path.join(__dirname, 'windows-process-boundary.ps1');
-  const command = buildNativeProcessQuery(helper,
+  return buildNativeProcessQuery(helper,
     `$names=@(${names}); Get-CimInstance Win32_Process -Filter (($names | ForEach-Object { "Name='$_'" }) -join ' OR ') -ErrorAction Stop | Where-Object { $names -contains $_.Name }`);
-  const result = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
-    encoding: 'utf8', timeout: 10000, windowsHide: true,
-  });
+}
+function normalizeWindowsWorkBuddyProcessResult(result) {
   const parsed = parseCimProcessResultDetailed(result, {
     requireCommandLine: true, requireCurrentOwner: true, requireNativeArguments: true,
     allowTransientNotFound: true,
@@ -6462,6 +6606,46 @@ function enumerateWindowsWorkBuddyProcesses() {
     String((process && process.ExecutablePath) || ''),
     { profileId: PROFILE.id, profiles: PROFILES }
   ));
+}
+function enumerateWindowsWorkBuddyProcesses() {
+  const result = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', windowsWorkBuddyQueryCommand()], {
+    encoding: 'utf8', timeout: 10000, windowsHide: true,
+  });
+  return normalizeWindowsWorkBuddyProcessResult(result);
+}
+/** 异步枚举：退出/重启客户端时不能同步等 PowerShell（每次 2-6 秒，会把整个 daemon 的事件循环
+ *  卡住，面板轮询与页面刷新全部停摆）。语义与同步版一致：超时或失败按不完整结果返回。 */
+function enumerateWindowsWorkBuddyProcessesAsync() {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let child = null;
+    let timer = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(normalizeWindowsWorkBuddyProcessResult(result));
+    };
+    timer = setTimeout(() => {
+      try { if (child) child.kill(); } catch (_) {}
+      finish({ stdout, stderr, status: null, error: new Error('CIM process query timed out') });
+    }, 10000);
+    if (timer.unref) timer.unref();
+    try {
+      child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', windowsWorkBuddyQueryCommand()], {
+        windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      finish({ stdout: '', stderr: '', status: null, error });
+      return;
+    }
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (error) => finish({ stdout, stderr, status: null, error }));
+    child.on('exit', (code) => finish({ stdout, stderr, status: code, error: null }));
+  });
 }
 
 function queryWindowsWorkBuddyProcesses() {
@@ -6782,6 +6966,34 @@ function revalidateWindowsWorkBuddyProcess(original, binary, options = {}) {
   return assertSameProcessIdentity(original, current);
 }
 
+async function verifiedWindowsWorkBuddyProcessesAsync(binary) {
+  if (!binary) throw new Error('未找到客户端可执行文件 无法验证运行中的进程');
+  const enumeration = await enumerateWindowsWorkBuddyProcessesAsync();
+  assertProcessEnumerationComplete(enumeration);
+  const verified = filterVerifiedWindowsProcesses(
+    binary, enumeration.processes, fs.realpathSync.native, PROFILE_BINARY_NAMES
+  );
+  if (enumeration.processes.length !== verified.length) {
+    throw new Error('存在当前 profile 进程 但没有进程属于已验证安装目录 登录信息未修改');
+  }
+  return attachProcessEnumerationMetadata(verified, {
+    processes: verified,
+    skipped: enumeration.skipped,
+    errors: enumeration.errors,
+    complete: enumeration.complete,
+  });
+}
+
+async function revalidateWindowsWorkBuddyProcessAsync(original, binary, options = {}) {
+  const current = (await verifiedWindowsWorkBuddyProcessesAsync(binary))
+    .find((process) => process.ProcessId === original.ProcessId);
+  if (!current) {
+    if (options.tolerateMissing) return null;
+    throw new Error(`结束前无法再次验证客户端 PID=${original.ProcessId}`);
+  }
+  return assertSameProcessIdentity(original, current);
+}
+
 /**
  * Linux：枚举 WorkBuddy 进程 PID。
  * 直接扫描 /proc/<pid>/cmdline 比较 argv[0]（含 realpath 归一），
@@ -6829,13 +7041,31 @@ function workBuddyRunning(binary = null) {
   }
 }
 
-async function waitForWorkBuddyExit(timeoutMs = 10000, binary = null) {
+async function workBuddyRunningAsync(binary = null) {
+  try {
+    if (IS_WIN) return (await verifiedWindowsWorkBuddyProcessesAsync(binary || resolveWorkBuddyBinary())).length > 0;
+    return workBuddyRunning(binary);
+  } catch (error) {
+    if (IS_WIN) throw error;
+    return true;
+  }
+}
+
+/** 进程是否仍存活（仅用于刚由已验证进程列表拿到的 PID 复验退出；不依赖 PowerShell 枚举）。 */
+function pidAlive(pid) {
+  const value = Number(pid);
+  if (!Number.isInteger(value) || value <= 0) return false;
+  try { process.kill(value, 0); return true; } catch (error) { return !!(error && error.code === 'EPERM'); }
+}
+
+async function waitForWorkBuddyExit(timeoutMs = 10000, binary = null, knownPids = null) {
+  const pids = Array.isArray(knownPids) ? knownPids.filter(Boolean) : [];
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (!workBuddyRunning(binary)) return true;
-    await sleep(200);
+    if (pids.length ? !pids.some(pidAlive) : !(await workBuddyRunningAsync(binary))) return true;
+    await sleep(150);
   }
-  return !workBuddyRunning(binary);
+  return pids.length ? !pids.some(pidAlive) : !(await workBuddyRunningAsync(binary));
 }
 
 /** 退出 WorkBuddy，并确认进程已经消失；失败时拒绝继续登录切换。 */
@@ -6843,37 +7073,47 @@ async function quitWorkBuddyInternal() {
   if (IS_WIN) {
     const binary = resolveWorkBuddyBinary();
     if (!binary) throw new Error('未找到客户端可执行文件 无法安全退出 登录信息未修改');
-    let processes = verifiedWindowsWorkBuddyProcesses(binary);
+    let processes = await verifiedWindowsWorkBuddyProcessesAsync(binary);
     if (!processes.length) return true;
 
-    for (const process of processes) {
-      const current = revalidateWindowsWorkBuddyProcess(process, binary, { tolerateMissing: true });
-      if (!current) continue;
-      const result = await runCommand('taskkill', ['/PID', String(current.ProcessId)]);
-      if (result.error || result.code !== 0) {
+    // 已通过一次枚举确认过进程身份（可执行路径 启动参数 归属目录），同一批进程不再逐个
+    // 重新枚举 PowerShell：每次枚举 2-6 秒 会产生几十秒的空窗（旧客户端还开着 用户能在里面
+    // 登录 随后又被重启杀掉）。这里并行普通退出，未必退掉的留给强制退出。
+    const pids = processes.map((process) => process.ProcessId);
+    await Promise.all(processes.map((process) => runCommand('taskkill', ['/PID', String(process.ProcessId)], { timeoutMs: 2000 })
+      .then((result) => {
         // Console-less Electron children commonly reject the graceful pass.
         // Continue so the verified survivor set can enter the force pass.
-        log(`[relaunch] taskkill 普通退出未结束 PID=${process.ProcessId} 将复验后强制退出`);
-      }
-    }
-    if (await waitForWorkBuddyExit(1800, binary)) return true;
+        if (result.error || result.code !== 0) {
+          log(`[relaunch] taskkill 普通退出未结束 PID=${process.ProcessId} 将复验后强制退出`);
+        }
+      })));
+    if (await waitForWorkBuddyExit(700, binary, pids)) return true;
 
-    processes = verifiedWindowsWorkBuddyProcesses(binary);
-    for (const process of processes) {
-      const current = revalidateWindowsWorkBuddyProcess(process, binary, { tolerateMissing: true });
-      if (!current) continue;
-      const result = await runCommand('taskkill', ['/F', '/PID', String(current.ProcessId)]);
+    let survivors = processes.filter((process) => pidAlive(process.ProcessId));
+    // 强制退出前再枚举一次确认身份：优雅退出期间 PID 可能被系统复用，只按旧 PID 发 /F
+    // 会杀掉无关进程。整批只查一次，不再像原来那样逐个同步枚举。
+    if (survivors.length) {
+      const alive = await verifiedWindowsWorkBuddyProcessesAsync(binary);
+      const aliveIds = new Set(alive.map((process) => process.ProcessId));
+      survivors = survivors.filter((process) => aliveIds.has(process.ProcessId));
+    }
+    const forceResults = await Promise.all(survivors.map((process) => runCommand('taskkill', ['/F', '/PID', String(process.ProcessId)], { timeoutMs: 4000 })
+      .then((result) => ({ process, result }))));
+    for (const { process, result } of forceResults) {
       if (result.error || result.code !== 0) {
-        if (!revalidateWindowsWorkBuddyProcess(process, binary, { tolerateMissing: true })) continue;
+        if (!pidAlive(process.ProcessId)) continue;
+        const current = await revalidateWindowsWorkBuddyProcessAsync(process, binary, { tolerateMissing: true });
+        if (!current) continue;
         throw result.error || new Error(`taskkill 无法强制结束已验证进程 PID=${process.ProcessId}`);
       }
     }
-    if (await waitForWorkBuddyExit(2500, binary)) return true;
+    if (await waitForWorkBuddyExit(2500, binary, pids)) return true;
 
     throw new Error('无法以普通用户权限安全退出客户端 请手动关闭该程序 若它以管理员身份运行 请先退出后再重试 登录信息未修改');
   }
 
-  if (!workBuddyRunning()) return true;
+  if (!(await workBuddyRunningAsync())) return true;
 
   // Linux：无 osascript，直接向精确匹配到的 PID 发信号。
   // 先 SIGTERM 让 Electron 走正常关闭流程（保存会话、落盘），超时再 SIGKILL。
@@ -6985,7 +7225,7 @@ function relaunchWorkBuddy() {
       }
       log(`[logout] 重启客户端: ${command}${viaLauncher ? ' [via launcher]' : ''}`);
       if (IS_WIN) await runPendingClientTempCleanup(DATA_DIR, PROFILE, {
-        isStopped: () => verifiedWindowsWorkBuddyProcesses(command).length === 0,
+        isStopped: async () => (await verifiedWindowsWorkBuddyProcessesAsync(command)).length === 0,
       });
       const childEnv = getWorkBuddyLaunchEnv(PROFILE, DATA_DIR, process.platform, process.env);
       if (viaLauncher) {
@@ -15946,7 +16186,14 @@ function invalidateCurrentAccountCache() {
 
 function currentAccount() {
   if (!PROFILE.capabilities.accounts || !AUTH_FILE) return null;
-  if (currentAccountCache.account && Date.now() - currentAccountCache.at < CURRENT_ACCOUNT_CACHE_MS) {
+  // 缓存按登录文件 mtime+size 校验：宿主直接登录/切号写了新登录文件后 下一次查询立刻
+  // 看到新账号 不会因为 5 分钟缓存把面板的选中态停在旧账号或空账号上。
+  let stamp = '';
+  try {
+    const stat = fs.statSync(AUTH_FILE);
+    stamp = `${stat.mtimeMs}:${stat.size}`;
+  } catch (_) {}
+  if (currentAccountCache.account && currentAccountCache.stamp === stamp && Date.now() - currentAccountCache.at < CURRENT_ACCOUNT_CACHE_MS) {
     return { ...currentAccountCache.account };
   }
   try {
@@ -15971,7 +16218,7 @@ function currentAccount() {
       tokenUsable: c.tokenUsable !== false,
       degradedReason: c.degradedReason || '',
     };
-    currentAccountCache = { at: Date.now(), account };
+    currentAccountCache = { at: Date.now(), account, stamp };
     return { ...account };
   } catch (_) {
     return null;
@@ -19898,14 +20145,13 @@ function handleApi(req, res) {
   // 仍保留，token 未过期），最后重新打开，让应用回到登录页，方便登录新账号。
   if (req.method === 'POST' && p === '/api/logout') {
     if (codeBuddyNative) return (async () => {
+      let quit = false;
+      let relaunched = false;
       let releaseAccountSwitch = null;
       try {
         if (typeof assertAccountSwitchIdle === 'function') releaseAccountSwitch = await assertAccountSwitchIdle();
-        // 排队中的 CLI 离线切号会在同步链里把 native 登录态写成 explicitLogout=false 并重新
-        // 拉起账号，撤销这次假退出；用户主动退出必须取消待生效切换。
+        // 用户主动退出必须取消待生效的 CLI 离线切号：同步链会把它写成 explicitLogout=false 并重新登回。
         try { if (typeof clearPendingCodeBuddySwitch === 'function') clearPendingCodeBuddySwitch(); } catch (_) {}
-        await syncCodeBuddyAuth();
-        if (fs.existsSync(AUTH_FILE)) backupCurrent(DATA_DIR, log);
         // 等当前账号在途换发落盘：假退出期间不能再并发刷新凭据或覆盖备份。
         try {
           if (typeof accountTokenRefreshes !== 'undefined' && accountTokenRefreshes && typeof accountTokenRefreshes.get === 'function') {
@@ -19914,11 +20160,55 @@ function handleApi(req, res) {
             if (pending) await pending;
           }
         } catch (_) {}
+        // 原生认证服务不可用（未运行 由其它入口启动不带原生认证端口 或刚启动）时，先由启动器
+        // 带着原生认证端口重新拉起客户端；已在运行但端口不可达的先退出再重开 避免旧进程占位。
+        let relaunchedByLogout = false;
+        let nativeReady = false;
+        try { await codeBuddyNative.read(); nativeReady = true; } catch (_) {}
+        if (!nativeReady) {
+          let clientRunning = false;
+          try { clientRunning = await workBuddyRunningAsync(); } catch (_) {}
+          if (clientRunning) await quitWorkBuddy();
+          await relaunchWorkBuddy();
+          relaunchedByLogout = true;
+          if (!await waitForCodeBuddyNativeReady(45000)) throw new Error('客户端启动后认证服务暂不可用 请稍后重试');
+        }
+        await syncCodeBuddyAuth();
+        if (fs.existsSync(AUTH_FILE)) backupCurrent(DATA_DIR, log);
         // Keep an explicit user logout from being mistaken for the 1.2.12
         // native-session loss that the automatic recovery path repairs.
         const beforeLogout = currentAccount();
         const logoutUid = String((beforeLogout && beforeLogout.uid) || '');
-        if (!await codeBuddyNative.logout()) throw new Error('CodeBuddy 未确认退出');
+        // 先隐藏旧客户端窗口：清掉登录态后旧窗口会立刻显示登录页 用户若在旧窗口点登录打开浏览器
+        // 授权 随后旧进程被退出 这次授权就丢了（浏览器显示登录成功 宿主却没有登录）。
+        let windowsHidden = false;
+        try {
+          if (typeof codeBuddyNative.hideWindows === 'function') {
+            windowsHidden = (await codeBuddyNative.hideWindows()) > 0;
+            if (windowsHidden) log('[logout] 已最小化旧客户端窗口 避免旧窗口显示登录页被误点登录');
+          }
+        } catch (_) {}
+        try {
+          if (!await codeBuddyNative.logout()) throw new Error('CodeBuddy 未确认退出');
+        } catch (error) {
+          if (windowsHidden) { try { await codeBuddyNative.showWindows(); } catch (_) {} }
+          throw error;
+        }
+        // 原生客户端是本次刚拉起、已经停在登录页时无需再退出；否则立刻退出旧客户端
+        // （窗口已隐藏 用户没法在旧窗口里发起登录），清完状态后再重开客户端到登录页。
+        if (!relaunchedByLogout) {
+          try {
+            await quitWorkBuddy();
+            quit = true;
+          } catch (error) {
+            if (windowsHidden) { try { await codeBuddyNative.showWindows(); } catch (_) {} }
+            throw error;
+          }
+        }
+        // 扩展共享登录文件也要一起清掉：否则重启后的扩展宿主会把残留会话 adopted 写回
+        // Electron 存储 客户端又回到已登录状态。必须在重启客户端之前完成清理。
+        try { clearCodeBuddyOfficialSharedAuthForLogout(log); }
+        catch (error) { log(`[logout] 清理扩展共享登录文件失败: ${error.message}`); }
         // 退出状态必须确认落盘：写失败时下次同步会把账号自动恢复/重新登回。
         let logoutStateConfirmed = false;
         for (let attempt = 0; attempt < 3 && !logoutStateConfirmed; attempt++) {
@@ -19929,9 +20219,30 @@ function handleApi(req, res) {
           } catch (_) {}
         }
         if (!logoutStateConfirmed) throw new Error('写入 CodeDaddy 退出状态失败 已中止假退出');
-        await syncCodeBuddyAuth();
+        // 旧客户端已退出时原生服务不可再读 镜像登录位与退出标记在这里直接清掉落盘。
+        if (quit) {
+          try {
+            if (fs.existsSync(AUTH_FILE)) fs.unlinkSync(AUTH_FILE);
+            if (typeof writeLogoutMarkerForAuth === 'function') writeLogoutMarkerForAuth(AUTH_FILE, log);
+          } catch (_) {}
+        }
+        try { await syncCodeBuddyAuth(); } catch (_) {}
         invalidateCurrentAccountCache();
-        return json(res, 200, {ok:true,quit:false,relaunched:false});
+        if (!relaunchedByLogout) {
+          await relaunchWorkBuddy();
+          relaunched = true;
+        } else if (windowsHidden) {
+          try { await codeBuddyNative.showWindows(); } catch (_) {}
+        }
+        log('[logout] CodeDaddy 已退出 客户端停在登录页 假退出 token 未过期 备份保留');
+        return json(res, 200, {ok:true,quit,relaunched});
+      } catch (error) {
+        // 旧客户端已退出但后续落盘/重开失败时补一次重开 不把用户留在程序关闭状态。
+        if (quit && !relaunched) {
+          try { await relaunchWorkBuddy(); relaunched = true; } catch (_) {}
+        }
+        log(`[logout] CodeDaddy 退出/重启失败: ${error.message}`);
+        return json(res, 500, {ok:false,quit,relaunched,error:error.message});
       } finally {
         if (releaseAccountSwitch) { try { releaseAccountSwitch(); } catch (_) {} }
       }
@@ -20014,9 +20325,9 @@ function handleApi(req, res) {
 
   // /api/batch-claim 已移除：领取改为打开面板时自动调接口（见 /api/accounts）
 
-  // 「无感登录」第一步：WorkBuddy 宿主由客户端自己的登录流程发起授权（有页面通道时后台
-  // 唤起、不打断当前 WorkBuddy；客户端 5.14 起没有该通道 则重启到登录页由用户在客户端登录）；
-  // CodeDaddy 申请 state + 授权链接。
+  // 「无感登录」第一步：四个产品统一由客户端自己的登录流程完成——先重启到登录页
+  // 由用户在客户端里登录 登录位换成新会话后由轮询采集；只有能力项关闭时才回落到
+  // 申请 state + 授权链接由 WorkDaddy 采集入库。
   if (req.method === 'POST' && p === '/api/oauth/start') {
     return (async () => {
       const loginId = 'wd_' + crypto.randomUUID().replace(/-/g, '');
@@ -20026,11 +20337,20 @@ function handleApi(req, res) {
       );
       if (cleanupTimer.unref) cleanupTimer.unref();
       try {
-        // 能力差异 hostDrivenLogin：WorkBuddy 宿主页面有原生登录直通通道 由宿主自己的登录
-        // 流程发起授权；没有该通道的宿主由 WorkDaddy 采集入库。
+        // 能力项 hostDrivenLogin：登录必须由宿主自己的登录流程完成 签发的会话才带宿主设备绑定。
         if (PROFILE.capabilities && PROFILE.capabilities.hostDrivenLogin) {
-          const started = await startHostDrivenLogin();
-          oauthStates.set(loginId, {
+          // 只保留最新一次登录请求：之前还在等待或正在重启的请求直接作废 避免并发退出重启
+          // 第二次撞上切号锁报「账号正在切换」。
+          for (const [previousId, previous] of oauthStates) {
+            if (!previous || previous.mode !== 'host' || previous.done) continue;
+            previous.superseded = true;
+            previous.cancelled = true;
+            previous.done = true;
+            previous.error = '登录请求已被新的登录取代';
+            scheduleOAuthStateCleanup(previousId);
+          }
+          const started = await prepareHostDrivenLogin();
+          const info = {
             mode: 'host',
             startedAt: Date.now(),
             expiresAt: Date.now() + HOST_LOGIN_TIMEOUT_SECONDS * 1000,
@@ -20045,10 +20365,18 @@ function handleApi(req, res) {
             settleSince: 0,
             liveSignature: '',
             liveKey: '',
-          });
+            // 先把结果还给面板 再由后台把客户端重启到登录页：退出加重新打开要几十秒，
+            // 不能让弹窗一直停在「正在发起授权」。
+            phase: 'restarting',
+            readyAt: 0,
+            cancelled: false,
+            superseded: false,
+          };
+          oauthStates.set(loginId, info);
           log(`[oauth] 发起无感登录 loginId=${loginId} 授权由客户端登录流程完成`);
+          startHostLoginRestart(loginId, info);
           return json(res, 200, {
-            ok: true, loginId, hostDriven: true, loginPage: started.loginPage === true,
+            ok: true, loginId, hostDriven: true, loginPage: info.loginPage,
             verificationUri: '', expiresIn: HOST_LOGIN_TIMEOUT_SECONDS,
           });
         }
@@ -20084,13 +20412,21 @@ function handleApi(req, res) {
   if (req.method === 'POST' && p === '/api/oauth/cancel') {
     const reply = () => json(res, 200, { ok: true });
     return readBody(req).then((body) => {
-      const info = oauthStates.get(String((body && body.loginId) || ''));
+      const loginId = String((body && body.loginId) || '');
+      const info = oauthStates.get(loginId);
       if (!info || info.done || info.mode !== 'host') return reply();
+      // 客户端还在重启到登录页：先记下取消 重启完成后由启动任务统一按取消流程收尾
+      // （期间用户已登录成功按完成处理 否则切回原账号），避免在重启途中并发切号。
+      if (info.phase === 'restarting' && !info.readyAt) {
+        info.cancelled = true;
+        info.error = '登录已取消';
+        return reply();
+      }
       info.done = true;
       info.error = '登录已取消';
       // 登录页方式下客户端已被重启到登录页 取消时切回原账号
       if (!info.loginPage || info.restored) return reply();
-      return endHostLoginPageLogin(String((body && body.loginId) || ''), info, '登录已取消').then(reply, reply);
+      return endHostLoginPageLogin(loginId, info, '登录已取消').then(reply, reply);
     }, reply);
   }
 

@@ -1,12 +1,16 @@
 'use strict';
 // CodeBuddy 适配层守卫：认证服务与会话总线结构、宿主外观镜像、同账号会话更新真实落盘。
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 
 const root = path.join(__dirname, '..');
 const readSource = (...segments) => fs.readFileSync(path.join(root, ...segments), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+const daemonSource = readSource('daemon.js');
 const nativeSource = readSource('codebuddy-native.js');
 const injectSource = readSource('inject.js');
 
@@ -30,6 +34,16 @@ test('认证服务发现、会话总线与写入入口的结构守卫', () => {
   assert.match(nativeSource, /withImmediateTransaction\(/);
   assert.match(nativeSource, /broadcastCatalogInvalidation\(/);
   assert.ok(nativeSource.indexOf('const moves = new Map();') < nativeSource.indexOf("return call(writeSessionBusChanges,[changes],'sessions',"));
+});
+test('CodeDaddy 宿主必须带原生认证端口启动', () => {
+  const profiles = require('../profiles');
+  assert.equal(profiles.PROFILES['codebuddy-cn'].nativeDebugPort, 9244);
+  assert.equal(profiles.PROFILES['codebuddy-intl'].nativeDebugPort, 9245);
+  assert.ok(!profiles.PROFILES['workbuddy-cn'].nativeDebugPort && !profiles.PROFILES['workbuddy-ai'].nativeDebugPort);
+  const launcher = readSource('win-launcher.js');
+  const hostBlock = launcher.slice(launcher.indexOf('function launchWorkBuddyHost('), launcher.indexOf('async function ensureHostClientForStandalone()'));
+  assert.match(hostBlock, /if \(PROFILE\.nativeDebugPort\) \{\s*args\.push\('--inspect=127\.0\.0\.1:' \+ PROFILE\.nativeDebugPort\);/, 'Windows 启动器给 CodeDaddy 带 inspect 否则原生认证 fetch failed 无法登录切号');
+  assert.ok(!hostBlock.includes('remote-debugging-port'), '不向宿主加页面远程调试端口');
 });
 test('独立应用页面不再镜像宿主外观，也不再读取宿主主题', () => {
   assert.doesNotMatch(injectSource, /wbsSyncHostAppearance|wbsObserveHostAppearance|wbsHostMirror/);
@@ -93,4 +107,45 @@ test('会话存储与总线不能用变更总数冒充成功数', () => {
   assert.doesNotMatch(storeSource, /saved\?\.changed!==changes\.length/);
   assert.doesNotMatch(nativeSource, /if \(current === String\(change\.after\.userId\)\) continue;/);
   assert.match(nativeSource, /return \{changed, skipped, moved:migrationRecords\.length, outcomes:migrationOutcomes\};/);
+});
+test('CodeDaddy 假退出：清理本产品扩展共享登录文件并写退出标记 不动其它产品', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-shared-auth-'));
+  try {
+    const file = (name) => path.join(tmp, name);
+    const shared = (name, domain) => fs.writeFileSync(file(name), JSON.stringify({ account: { uid: 'u' }, auth: { accessToken: 't', domain } }));
+    shared('Tencent-Cloud.genie-ide-cn@codebuddycn.info', 'www.codebuddy.cn');
+    shared('Tencent-Cloud.genie-ide-ai@codebuddy.ai.info', 'www.codebuddy.ai');
+    fs.writeFileSync(file('workbuddy-desktop.info'), '{}');
+    const fn = (name) => { const start = daemonSource.indexOf(`function ${name}(`); return daemonSource.slice(start, daemonSource.indexOf('\n}\n', start) + 2); };
+    const sandbox = { fs, path, crypto, process, plat: { extensionAuth: tmp }, PROFILE: { id: 'codebuddy-cn', kind: 'codebuddy', apiHost: 'https://www.codebuddy.cn', authApiHost: 'https://copilot.tencent.com' } };
+    vm.createContext(sandbox);
+    vm.runInContext(fn('profileAuthHosts') + fn('writeLogoutMarkerForAuth') + fn('clearCodeBuddyOfficialSharedAuthForLogout'), sandbox);
+    const lines = [];
+    assert.equal(sandbox.clearCodeBuddyOfficialSharedAuthForLogout((line) => lines.push(String(line))), 1);
+    assert.deepEqual([
+      fs.existsSync(file('Tencent-Cloud.genie-ide-cn@codebuddycn.info')),
+      fs.existsSync(file('Tencent-Cloud.genie-ide-cn@codebuddycn.info.logged-out')),
+      fs.existsSync(file('Tencent-Cloud.genie-ide-ai@codebuddy.ai.info')),
+      fs.existsSync(file('Tencent-Cloud.genie-ide-ai@codebuddy.ai.info.logged-out')),
+      fs.existsSync(file('workbuddy-desktop.info')),
+    ], [false, true, true, false, true]);
+    assert.ok(lines.some((line) => /清理扩展共享登录文件/.test(line)));
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+test('CodeDaddy 假退出：先隐藏旧窗口再退出原生登录态 紧接着退出旧客户端 再清文件与状态后重开', () => {
+  const branchStart = daemonSource.indexOf('if (codeBuddyNative) return (async () => {');
+  const branch = daemonSource.slice(branchStart, daemonSource.indexOf('return (async () => {', branchStart + 40));
+  const at = (text) => branch.indexOf(text);
+  const hideAt = at('await codeBuddyNative.hideWindows()');
+  const logoutAt = at('await codeBuddyNative.logout()');
+  assert.ok(hideAt > 0 && logoutAt > hideAt, '清登录态前先隐藏旧窗口 防止用户在旧窗口发起登录');
+  const quitAt = branch.indexOf('await quitWorkBuddy();', logoutAt);
+  const clearAt = branch.indexOf('clearCodeBuddyOfficialSharedAuthForLogout(log)', logoutAt);
+  const stateAt = branch.indexOf('writeCodeBuddyNativeState(logoutUid, true)', clearAt);
+  const relaunchAt = branch.indexOf('await relaunchWorkBuddy();', stateAt);
+  assert.ok(quitAt > logoutAt && clearAt > quitAt, '退出旧客户端后才清共享文件与状态');
+  assert.ok(stateAt > clearAt && relaunchAt > stateAt, '状态落盘后才重新拉起客户端');
+  assert.match(nativeSource, /hideWindows:async\(\)=>\{await connect\(\);return setWindowsVisible\(false\);/, '原生模块提供最小化与还原窗口');
+  assert.match(nativeSource, /setWindowsVisible\(visible\)[\s\S]{0,900}w\.minimize\(\)/, '最小化旧窗口 不能用 hide 隐藏全部窗口会触发客户端退出');
+  assert.doesNotMatch(nativeSource.slice(nativeSource.indexOf('async function setWindowsVisible'), nativeSource.indexOf('async function call(')), /w\.hide\(\)/, '不能用 hide 隐藏全部窗口');
 });

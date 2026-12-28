@@ -4481,6 +4481,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '以不让当前账号登录身份过期的方式切到登录页 可以登录新账号 也可以切回已登录账号': 'Goes to the login page without letting the current account expire; log in a new account or switch back to an existing one.',
     '不退出 {brand} 在浏览器完成授权后新账号自动加入列表': 'Keeps {brand} running; after authorizing in the browser, the new account is added to the list automatically.',
     '正在发起授权': 'Starting authorization…', '再想想': 'Not now',
+    '正在重启客户端到登录页 请稍候 看到登录页后再登录': 'Restarting the client to the login page, please wait and sign in once the login page appears',
     '如果未完成 继续执行 已完成则停止': 'If unfinished, continue; if finished, reply Finished.',
     '暂无可用积分': 'No credits available', '今日消耗': 'Used today', '不限量': 'Unlimited',
     '正在': '', '安装包': 'installer package', '归档': 'archive', '重复': 'duplicate', '选择': 'selection', '读取': 'read', '尚未': 'not yet',
@@ -36670,6 +36671,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
 
       var statusEl = function () { return mask.querySelector('#wbs-login-status'); };
+      var setStatus = function (text) {
+        var el = statusEl();
+        if (el && el.textContent !== text) el.textContent = text;
+      };
+      var waitingText = '';
       var cancelLogin = mask.__wbsCancel;
       api('/api/oauth/start', { method: 'POST' })
         .then(function (r) {
@@ -36686,50 +36692,50 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               body: JSON.stringify({ url: r.verificationUri }),
             }).catch(function () {});
           }
-          var el = statusEl();
-          if (el) {
-            el.textContent = loginPage
-              ? (WDD_STANDALONE
-                ? '客户端已重启到登录页 请在客户端完成登录 新账号会自动加入账号列表并成为当前账号 原账号仍保留可随时切回'
-                : '客户端已重启到登录页 请在客户端扫码登录 新账号登录后会自动加入账号列表')
-              : '已在系统浏览器打开授权页 扫码确认后新账号会加入账号列表';
-          }
+          waitingText = loginPage
+            ? (WDD_STANDALONE
+              ? '客户端已重启到登录页 请在客户端完成登录 新账号会自动加入账号列表并成为当前账号 原账号仍保留可随时切回'
+              : '客户端已重启到登录页 请在客户端扫码登录 新账号登录后会自动加入账号列表')
+            : '已在系统浏览器打开授权页 扫码确认后新账号会加入账号列表';
+          // 登录页方式的发起请求立即返回 客户端还在后台退出并重新打开 先提示重启中 就绪后由轮询切换成登录页提示
+          setStatus(loginPage ? '正在重启客户端到登录页 请稍候 看到登录页后再登录' : waitingText);
           var poll = function () {
             if (cancelled) return;
             api('/api/oauth/poll?loginId=' + encodeURIComponent(r.loginId))
               .then(function (p) {
                 if (cancelled) return;
-                if (!p.done) { pollTimer = setTimeout(poll, 1500); return; }
+                if (!p.done) {
+                  if (loginPage && !p.restarting) setStatus(waitingText);
+                  pollTimer = setTimeout(poll, p.restarting ? 700 : 1500);
+                  return;
+                }
                 loginDone = true;
                 if (p.result) {
                   var uid = String(p.result.uid || '').trim();
                   if (!uid) {
-                    var missingUidEl = statusEl();
-                    if (missingUidEl) missingUidEl.textContent = '授权成功 但未获取到新账号 UID 请关闭后重试';
+                    setStatus('授权成功 但未获取到新账号 UID 请关闭后重试');
                     return;
                   }
                   closeLoginModal(mask);
                   var addedName = resolveAccountLabel({ uid: uid, nickname: p.result.nickname }, p.result.nickname || uid);
                   toast(WDD_STANDALONE ? ('已登录 ' + addedName + ' 已加入账号列表并成为当前账号') : ('已登录 ' + addedName + ' 已加入账号列表'), false, root);
+                  if (typeof refreshSessionsSilently === 'function') refreshSessionsSilently();
                   setBuildTimeout(refresh, 300);
                 } else {
-                  var errEl = statusEl();
-                  if (errEl) errEl.textContent = p.error || '登录失败 请关闭后重试';
+                  setStatus(p.error || '登录失败 请关闭后重试');
                 }
               })
               .catch(function (e) {
                 if (cancelled) return;
-                var errEl = statusEl();
-                if (errEl) errEl.textContent = '网络暂时失败 正在重试';
+                setStatus('网络暂时失败 正在重试');
                 pollTimer = setTimeout(poll, 1500);
               });
           };
-          pollTimer = setTimeout(poll, 1500);
+          pollTimer = setTimeout(poll, 600);
         })
         .catch(function (e) {
           if (cancelled) return;
-          var el = statusEl();
-          if (el) el.textContent = '发起授权失败: ' + (e.message || e);
+          setStatus('发起授权失败: ' + (e.message || e));
         });
     }
 
@@ -42442,6 +42448,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function render(data) {
       var previous = state.accounts;
+      state.accountRendered = true;
       var currentChanged = previous.length > 0 && (state.current && state.current.uid) !== (data.current && data.current.uid);
       state.sharedPoolEnabled = !!data.sharedPoolEnabled;
       state.tokenRefreshAdvanceDays = tokenAdvanceDays(data.tokenRefresh && data.tokenRefresh.advanceDays);
@@ -43027,6 +43034,25 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       accountFocusRefreshAt = now;
       refresh();
     });
+    // 宿主自己换了账号（在客户端登录页登录 或直接在客户端里切号 或其它产品重新登录后回到这里）时
+    // 面板收不到任何推送：轻量轮询当前账号 一旦变化立刻重拉账号列表与会话，
+    // 卡片选中态和当前账号随之更新，不会停在旧账号或「没有选择账号」。
+    var currentWatchBusy = false;
+    setBuildInterval(function () {
+      if (!alive || !state.open || !CAPS.accounts || !state.accountRendered) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (currentWatchBusy) return;
+      currentWatchBusy = true;
+      api('/api/current').then(function (current) {
+        currentWatchBusy = false;
+        if (!alive || !state.open) return;
+        var uid = String((current && current.uid) || '');
+        var known = state.current && state.current.uid ? String(state.current.uid) : '';
+        if (uid === known) return;
+        if (typeof refreshSessionsSilently === 'function') refreshSessionsSilently();
+        refresh();
+      }).catch(function () { currentWatchBusy = false; });
+    }, 2000);
 
     var activityBatchPromise = null;
     var activityBatchPending = false;

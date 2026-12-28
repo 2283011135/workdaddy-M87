@@ -53,7 +53,7 @@ test('四产品能力取值与允许差异逐项登记在能力矩阵', () => {
     assert.ok(CAPABILITY_MATRIX.differences[key], `${key} 必须登记为差异项`);
     for (const [id, value] of Object.entries(values)) assert.equal(PROFILES[id].capabilities[key], value, `${id}.${key}`);
   }
-  for (const shared of ['programIcon', 'clientTempCleanup']) {
+  for (const shared of ['programIcon', 'clientTempCleanup', 'hostDrivenLogin']) {
     assert.equal(CAPABILITY_MATRIX.differences[shared], undefined, `${shared} 四产品一致`);
     assert.equal(CAPABILITY_MATRIX.shared[shared], true);
     for (const id of Object.keys(PROFILES)) assert.equal(PROFILES[id].capabilities[shared], true);
