@@ -28,7 +28,7 @@ func parseConfig() -> HudConfig {
   return cfg
 }
 
-let CONFIG = parseConfig()
+var CONFIG = parseConfig()
 let PANEL_W: CGFloat = 600
 let PANEL_TOP_GAP: CGFloat = 56
 let PANEL_SIDE_GAP: CGFloat = 8
@@ -71,9 +71,10 @@ final class HandleView: NSView {
     let path = CGPath(roundedRect: r, cornerWidth: 3, cornerHeight: 3, transform: nil)
     ctx.addPath(path)
     ctx.clip()
+    // 翡翠绿边条：与右上角淡蓝的 MemorySafe 挂件区分。
     let colors = [
-      NSColor(calibratedRed: 0.58, green: 0.76, blue: 1.0, alpha: 0.6).cgColor,
-      NSColor(calibratedRed: 0.30, green: 0.52, blue: 0.98, alpha: 0.88).cgColor
+      NSColor(calibratedRed: 0.42, green: 0.88, blue: 0.68, alpha: 0.62).cgColor,
+      NSColor(calibratedRed: 0.06, green: 0.64, blue: 0.50, alpha: 0.92).cgColor
     ] as CFArray
     guard let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) else { return }
     ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: bounds.maxY), end: CGPoint(x: 0, y: bounds.minY), options: [])
@@ -93,6 +94,8 @@ final class HUDController: NSObject, NSApplicationDelegate, WKNavigationDelegate
   var loadFailed = false
   var nextReloadAt = Date.distantPast
   var lastFrame: CGRect = .zero
+  var loadedBuildId = ""
+  var lastBuildCheck = Date.distantPast
 
   // 启动时抢占单实例锁，防止多开重复悬浮窗；已有实例时通知它弹出面板。
   func acquireLock() -> Bool {
@@ -203,6 +206,44 @@ final class HUDController: NSObject, NSApplicationDelegate, WKNavigationDelegate
     loadFailed = false
     nextReloadAt = Date().addingTimeInterval(2.0)
     webView.load(URLRequest(url: url))
+  }
+
+  // 每 10 秒核对 daemon 构建号，升级重启后自动重载面板页，避免挂件停留在旧版页面。
+  func checkDaemonBuild(_ now: Date) {
+    if now.timeIntervalSince(lastBuildCheck) < 10 { return }
+    lastBuildCheck = now
+    guard let url = URL(string: CONFIG.url), let scheme = url.scheme, let host = url.host else { return }
+    let port = url.port ?? 80
+    guard let statusURL = URL(string: "\(scheme)://\(host):\(port)/api/status") else { return }
+    var req = URLRequest(url: statusURL)
+    req.timeoutInterval = 2
+    URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+      guard let data = data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let buildId = obj["buildId"] as? String, !buildId.isEmpty else { return }
+      DispatchQueue.main.async {
+        guard let self = self else { return }
+        if self.loadedBuildId.isEmpty { self.loadedBuildId = buildId; return }
+        if buildId != self.loadedBuildId {
+          self.loadedBuildId = buildId
+          self.reloadWithFreshTicket()
+        }
+      }
+    }.resume()
+  }
+
+  // 升级后重载面板页：优先读取最新 panel ticket，避免旧 ticket 失效。
+  func reloadWithFreshTicket() {
+    let dir = CONFIG.dataDir.isEmpty
+      ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WorkDaddy")
+      : URL(fileURLWithPath: CONFIG.dataDir)
+    let ticketFile = dir.appendingPathComponent(".panel-ticket")
+    if let raw = try? String(contentsOf: ticketFile, encoding: .utf8) {
+      let ticket = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !ticket.isEmpty, let old = URL(string: CONFIG.url), let scheme = old.scheme, let host = old.host {
+        CONFIG.url = "\(scheme)://\(host):\(old.port ?? 80)/panel?window=1&ticket=\(ticket)"
+      }
+    }
+    hudLog("daemon build changed -> reload build=\(loadedBuildId)")
+    loadPanel()
   }
 
   // 页面加载失败标记，轮询时自动重载。
@@ -339,6 +380,7 @@ final class HUDController: NSObject, NSApplicationDelegate, WKNavigationDelegate
   // 主循环：窗口跟随、热区悬停判定、自动隐藏与页面重载。
   func tick() {
     let now = Date()
+    checkDaemonBuild(now)
     guard let pid = workBuddyPid(), let wb = workBuddyWindow(pid) else {
       if pinned && window.isVisible { return }
       hide()

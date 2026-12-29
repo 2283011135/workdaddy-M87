@@ -9,7 +9,7 @@
 [**下载最新版**](https://github.com/2283011135/workdaddy-M87/releases) · [Gitee 发行版](https://gitee.com/M87monster/workdaddy-M87/releases) · [CLI 插件](#官方-codebuddy-cli-插件) · [常见问题](#常见问题) · [开发与构建](#开发与构建)
 
 - 仓库 [2283011135/workdaddy-M87](https://github.com/2283011135/workdaddy-M87) · 镜像 [M87monster/workdaddy-M87](https://gitee.com/M87monster/workdaddy-M87)
-- 当前版本：`5.2.0.24`（`DAEMON_BUILD_ID = release-5.2.0.24-local.1`；版本号跟随上游，本地修订号放在 Release tag，更新检查跟随上游仓库）
+- 当前版本：`5.2.0.24`（`DAEMON_BUILD_ID = release-5.2.0.24-local.2`；版本号跟随上游，本地修订号放在 Release tag，更新检查跟随上游仓库）
 - 支持平台：Windows 10/11、macOS 11+、Linux amd64 / arm64
 - 支持产品：Workbuddy、Workbuddy国际版、Workbuddy Code、Workbuddy Code国际版、Workbuddy Code CLI
 
