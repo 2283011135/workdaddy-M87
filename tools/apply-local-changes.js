@@ -223,7 +223,7 @@ replaceOnce(
     "    const id = '00000000-0000-4000-8000-' + String(index).padStart(12, '0');\n" +
     "    return request(base, '/v1/events', {\n" +
     "      method: 'POST',\n" +
-    "      body: payload(id, 'workbuddy-cn', { '2026-12-27': { active: 1, tabs: { account: 1 } } }),\n" +
+    "      body: payload(id, 'workbuddy-cn', { '2026-12-27': { active: 1, features: { token_stats: 1 } } }),\n" +
     '    });\n' +
     '  }));',
   '  // macOS 默认监听队列上限 128，200 并发连接会被内核重置：分批 50 并发保持语义\n' +
@@ -233,7 +233,7 @@ replaceOnce(
     "      const id = '00000000-0000-4000-8000-' + String(offset + position).padStart(12, '0');\n" +
     "      return request(base, '/v1/events', {\n" +
     "        method: 'POST',\n" +
-    "        body: payload(id, 'workbuddy-cn', { '2026-12-27': { active: 1, tabs: { account: 1 } } }),\n" +
+    "        body: payload(id, 'workbuddy-cn', { '2026-12-27': { active: 1, features: { token_stats: 1 } } }),\n" +
     '      });\n' +
     '    })));\n' +
     '  }',

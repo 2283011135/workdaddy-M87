@@ -124,3 +124,25 @@ test('请求级归属：账单查不到时退回原有归属链', (t) => {
   assert.equal(byAccount(stats)['account-a'], 88);
   assert.equal(stats.unattributed.total, 0);
 });
+test('会话与小时维度：跨文件去重后总额守恒、携带工作目录与请求映射、支持账号模型过滤', (t) => {
+  const tsA = NOW - 3 * HOUR, tsB = NOW - 2 * HOUR;
+  const lineAt = (sid, ts, input, output, rid) => {
+    const obj = JSON.parse(usageLine(sid, ts, input, output, rid));
+    obj.cwd = 'D:/demo/' + sid;
+    return JSON.stringify(obj);
+  };
+  const files = [
+    ['sess-1', [lineAt('sess-1', tsA, 1000, 100, 'req-1'), lineAt('sess-1', tsB, 2000, 200, 'req-2')]],
+    ['sess-2', [lineAt('sess-2', tsA, 500, 50, 'req-3')]],
+  ];
+  const all = scan(t, files, { includeDimensions: true, sessionAccounts: { 'sess-1': 'account-a', 'sess-2': 'account-b' } });
+  const sumDim = (rows) => rows.reduce((s, r) => s + r.total, 0);
+  assert.equal(sumDim(all.sessionBreakdown), all.totals.total, '会话维度相加严格等于 tokenTotal');
+  assert.equal(sumDim(all.hourlyBreakdown), all.totals.total, '小时维度相加严格等于 tokenTotal');
+  assert.equal(all.requestSessions['req-1'], 'sess-1');
+  assert.equal(all.requestSessions['req-3'], 'sess-2');
+  assert.equal(all.sessionCwds['sess-1'], 'D:/demo/sess-1', '从 jsonl 记录采集 cwd 供工作区回退');
+  const onlyA = scan(t, files, { includeDimensions: true, account: 'account-a', sessionAccounts: { 'sess-1': 'account-a', 'sess-2': 'account-b' } });
+  assert.equal(sumDim(onlyA.sessionBreakdown), onlyA.totals.total, '账号过滤下会话维度与过滤后总量一致');
+  assert.equal(onlyA.sessionBreakdown.every((r) => r.sessionId === 'sess-1'), true);
+});

@@ -6,19 +6,52 @@ const { randomUUID } = require('node:crypto');
 const { fetchUsageSinceAnchor, startOfLocalDay } = require('./credit-request-usage.js');
 
 const CREDIT_HISTORY_CACHE_VERSION = 2;
+const MAX_HISTORY_DAYS = 365;
+// 单次向官方接口拉取的日期跨度：年度查询按月左右分块，避免单个缺口分页超过 100 页上限。
+const FETCH_CHUNK_DAYS = 31;
+const DAY_MS = 24 * 3600 * 1000;
 
 function dateString(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+function parseLocalDate(text) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(text || ''));
+  if (!match) return null;
+  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+  const date = new Date(year, month - 1, day, 0, 0, 0, 0);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+  return date;
+}
+
 function historyRange(days = 7, now = new Date()) {
   days = Number(days);
   if (!Number.isSafeInteger(days) || days < 1) throw new Error('用量日期范围无效');
-  days = Math.min(90, days);
+  days = Math.min(MAX_HISTORY_DAYS, days);
   const endTime = new Date(now);
   const startTime = startOfLocalDay(endTime);
   startTime.setDate(startTime.getDate() - days + 1);
   return { days, startTime, endTime, from: dateString(startTime), to: dateString(endTime) };
+}
+
+// 任意自然日期区间（含首尾），结束时间不超过当前时刻；最大跨度 365 天。
+function rangeFromDates(from, to, now = new Date()) {
+  const startTime = parseLocalDate(from);
+  const endDay = parseLocalDate(to);
+  if (!startTime || !endDay) throw new Error('用量日期范围无效');
+  if (startTime.getTime() > endDay.getTime()) throw new Error('用量日期范围无效');
+  const endTime = new Date(endDay);
+  endTime.setHours(23, 59, 59, 999);
+  const cappedEnd = new Date(Math.min(endTime.getTime(), new Date(now).getTime()));
+  if (cappedEnd.getTime() < startTime.getTime()) throw new Error('用量日期范围无效');
+  if (cappedEnd.getTime() - startTime.getTime() > MAX_HISTORY_DAYS * DAY_MS) throw new Error('用量日期范围不能超过 365 天');
+  const days = Math.floor((startOfLocalDay(cappedEnd).getTime() - startTime.getTime()) / DAY_MS) + 1;
+  return { days, startTime, endTime: cappedEnd, from: dateString(startTime), to: dateString(cappedEnd) };
+}
+
+function resolveRange(options, now) {
+  if (options && options.from && options.to) return rangeFromDates(options.from, options.to, now);
+  return historyRange(options && options.days !== undefined ? options.days : 7, now);
 }
 
 // Only validated daily API totals are persisted, including verified zero days.
@@ -63,10 +96,33 @@ function createCreditHistorySync(options) {
   let job = null;
   let completion = Promise.resolve({ running: false });
   function status() { return job ? JSON.parse(JSON.stringify(job)) : { running: false }; }
-  function start({ accounts, days }) {
-    const range = historyRange(days, clock());
+
+  // 上一周期的汇总只读缓存、不额外请求官方接口；缓存不完整时 complete=false。
+  function summarizeCached(selected, fromDate, toDate) {
+    if (!selected.length || fromDate.getTime() > toDate.getTime()) return null;
+    let used = 0, calls = 0, expected = 0, found = 0;
+    for (const account of selected) {
+      for (const date = new Date(fromDate); date.getTime() <= toDate.getTime(); date.setDate(date.getDate() + 1)) {
+        expected += 1;
+        const row = cache.get(key(account.uid, dateString(date)));
+        if (!row) continue;
+        found += 1;
+        used += Number(row.used) || 0;
+        calls += Number(row.count) || 0;
+      }
+    }
+    if (!expected) return null;
+    return { from: dateString(fromDate), to: dateString(toDate), used: Math.round(used * 100) / 100, calls, complete: found === expected };
+  }
+
+  function start(request = {}) {
+    const range = resolveRange(request, clock());
+    const detailOnly = request.detail === true;
+    const nowTime = clock().getTime();
+    const accounts = Array.isArray(request.accounts) ? request.accounts : [];
     const selected = Array.from(new Map(accounts.map(a => [a.uid, { uid: a.uid, nickname: a.nickname || a.uid }])).values());
     const sameScope = job && job.from === range.from && job.to === range.to &&
+      !!job.detailOnly === detailOnly &&
       job.accounts.map(a => a.uid).sort().join(',') === selected.map(a => a.uid).sort().join(',');
     if (job && job.running) {
       if (sameScope) return status();
@@ -74,20 +130,34 @@ function createCreditHistorySync(options) {
       error.status = 409;
       throw error;
     }
-    const cutoff = historyRange(90, range.endTime).from;
-    for (const [id, row] of cache) if (row.date < cutoff || row.queriedAt > range.endTime.getTime()) cache.delete(id);
+    // 保留窗口始终以当前时刻为基准：查询历史旧区间时不能把刚查好的近期缓存清掉；
+    // 同时不再按 range.endTime 清理 queriedAt。物理多留 1 天边界，返回 daily 仍按请求区间截取。
+    const cutoffDate = startOfLocalDay(new Date(nowTime));
+    cutoffDate.setDate(cutoffDate.getDate() - MAX_HISTORY_DAYS);
+    const cutoff = dateString(cutoffDate);
+    const todayKey = dateString(new Date(nowTime));
+    for (const [id, row] of cache) if (row.date < cutoff || row.date > todayKey) cache.delete(id);
     const dates = [];
-    for (const date = new Date(range.startTime); date <= range.endTime; date.setDate(date.getDate() + 1)) dates.push(new Date(date));
+    for (const date = new Date(range.startTime); date.getTime() <= range.endTime.getTime(); date.setDate(date.getDate() + 1)) dates.push(new Date(date));
     const fresh = row => row && (row.final || (row.date === range.to && range.endTime.getTime() - row.queriedAt < todayTtl));
+    const detailSynced = typeof options.isDetailSynced === 'function' ? options.isDetailSynced : null;
     const plans = selected.map(account => {
       const gaps = [];
+      let current = null;
       for (const date of dates) {
-        if (fresh(cache.get(key(account.uid, dateString(date))))) continue;
+        const dayKey = dateString(date);
+        const hasDay = fresh(cache.get(key(account.uid, dayKey)));
+        const hasDetail = !detailOnly || !detailSynced || detailSynced(account.uid, dayKey);
+        if (hasDay && hasDetail) { current = null; continue; }
         const end = new Date(date); end.setDate(end.getDate() + 1); end.setSeconds(end.getSeconds() - 1);
         const endTime = new Date(Math.min(end.getTime(), range.endTime.getTime()));
-        const previous = gaps[gaps.length - 1];
-        if (previous && previous.endTime.getTime() + 1000 === date.getTime()) previous.endTime = endTime;
-        else gaps.push({ startTime: date, endTime });
+        if (current && current.endTime.getTime() + 1000 === date.getTime() && current.days < FETCH_CHUNK_DAYS) {
+          current.endTime = endTime;
+          current.days += 1;
+        } else {
+          current = { startTime: new Date(date), endTime, days: 1 };
+          gaps.push(current);
+        }
       }
       return { account, gaps };
     });
@@ -97,9 +167,12 @@ function createCreditHistorySync(options) {
     }
     const initial = readDaily();
     const cacheHit = plans.every(plan => !plan.gaps.length);
-    job = { id: randomUUID(), running: !cacheHit, from: range.from, to: range.to,
+    const prevEnd = new Date(range.startTime); prevEnd.setDate(prevEnd.getDate() - 1); prevEnd.setHours(0, 0, 0, 0);
+    const prevStart = new Date(range.startTime); prevStart.setDate(prevStart.getDate() - range.days);
+    const previous = summarizeCached(selected, prevStart, prevEnd);
+    job = { id: randomUUID(), running: !cacheHit, detailOnly, from: range.from, to: range.to,
       source: 'server', accounts: selected, daily: initial, queriedAt: range.endTime.getTime(),
-      cacheHit, hasCachedData: initial.length > 0, total: selected.length,
+      cacheHit, hasCachedData: initial.length > 0, total: selected.length, previous,
       completed: 0, synced: 0, failures: [], current: '', page: 0, pages: 0, records: 0, percent: 0 };
     const active = job;
     if (cacheHit) {
@@ -128,7 +201,7 @@ function createCreditHistorySync(options) {
               },
             });
             const daily = new Map();
-            for (const date = new Date(gap.startTime); date <= gap.endTime; date.setDate(date.getDate() + 1)) {
+            for (const date = new Date(gap.startTime); date.getTime() <= gap.endTime.getTime(); date.setDate(date.getDate() + 1)) {
               const day = dateString(date);
               daily.set(day, { uid: account.uid, date: day, used: 0, count: 0, models: {},
                 queriedAt: range.endTime.getTime(), final: day < range.to });
@@ -152,6 +225,22 @@ function createCreditHistorySync(options) {
                 modelUsage.used = Math.round(modelUsage.used * 100) / 100;
               });
               cache.set(key(day.uid, day.date), day);
+            }
+            // 请求级明细同步写入 SQLite（含 credit_history_days 完成标记），长期保存不随 JSON 滚动丢失。
+            // 今天尚未结束：请求行照常 upsert，但完成标记最多只打到昨天，下次明细同步仍会刷新今天。
+            if (typeof options.saveHistoryUsage === 'function') {
+              try {
+                const yesterday = startOfLocalDay(new Date(nowTime));
+                yesterday.setDate(yesterday.getDate() - 1);
+                await options.saveHistoryUsage({
+                  uid: account.uid,
+                  records: result.records || [],
+                  from: dateString(gap.startTime),
+                  to: dateString(gap.endTime),
+                  markThrough: dateString(yesterday),
+                  syncedAt: nowTime,
+                });
+              } catch (_) { /* 本地明细落盘失败不影响本次官方日汇总返回 */ }
             }
             persist();
           }
@@ -178,4 +267,4 @@ function createCreditHistorySync(options) {
   return { start, status, wait: () => completion };
 }
 
-module.exports = { createCreditHistorySync, historyRange };
+module.exports = { createCreditHistorySync, historyRange, rangeFromDates, MAX_HISTORY_DAYS };

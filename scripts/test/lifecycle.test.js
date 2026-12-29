@@ -134,3 +134,43 @@ test('关键接线：watchdog 按意图决定重启，shutdown 不公开且关�
   const inject = readSource('inject.js');
   assert.ok(!inject.includes('wbs-service-stop-btn'), '关于页不再提供手动停止入口');
 });
+
+test('宿主重启占位：有效期内暂停自动退出，过期、损坏与超长占位不阻挡', t => {
+  const dir = temporaryRoot(t);
+  const now = Date.parse('2026-12-28T12:00:00Z');
+  assert.equal(exitIntent.hostRestartHeld(dir, now), false, '无占位文件不暂停');
+  const written = exitIntent.writeHostRestartHold(dir, 120000, now);
+  assert.deepEqual([written.pid, written.until], [process.pid, now + 120000]);
+  assert.equal(exitIntent.hostRestartHeld(dir, now + 1000), true);
+  assert.equal(exitIntent.hostRestartHeld(dir, now + 120001), false, '过期占位失效');
+  exitIntent.clearHostRestartHold(dir);
+  assert.equal(exitIntent.hostRestartHeld(dir, now + 1000), false, '清理后不再暂停');
+
+  fs.writeFileSync(exitIntent.hostRestartFile(dir), '{bad', 'utf8');
+  assert.equal(exitIntent.hostRestartHeld(dir, now), false, '损坏内容按无占位处理');
+  fs.writeFileSync(exitIntent.hostRestartFile(dir), JSON.stringify({
+    pid: process.pid, until: now + 60 * 60 * 1000,
+  }), 'utf8');
+  assert.equal(exitIntent.hostRestartHeld(dir, now + 1000), false, '时钟回拨超长占位不可信');
+});
+
+test('关键接线：主动退出宿主写占位，重新拉起与守护进程退出清占位', () => {
+  const daemon = readSource('daemon.js');
+  const quitStart = daemon.indexOf('async function quitWorkBuddy()');
+  const quitEnd = daemon.indexOf('/** 探测 WorkDaddy.app', quitStart);
+  assert.ok(quitStart > 0 && quitEnd > quitStart, 'quitWorkBuddy 可定位');
+  const quitBlock = daemon.slice(quitStart, quitEnd);
+  assert.ok(quitBlock.includes('writeHostRestartHold(DATA_DIR, 120000)'), '退出宿主前写占位');
+  assert.ok(quitBlock.includes('clearHostRestartHold(DATA_DIR)'), '退出失败撤销占位');
+
+  const relaunchStart = daemon.indexOf('function relaunchWorkBuddy()');
+  const relaunchEnd = daemon.indexOf('/* ================= 自动领取积分', relaunchStart);
+  assert.ok(relaunchStart > 0 && relaunchEnd > relaunchStart, 'relaunchWorkBuddy 可定位');
+  const relaunchBlock = daemon.slice(relaunchStart, relaunchEnd);
+  assert.equal((relaunchBlock.match(/clearHostRestartHold\(DATA_DIR\)/g) || []).length, 3, '三个平台拉起宿主后清占位');
+
+  const stopStart = daemon.indexOf('function requestDaemonStop(reason, detail)');
+  const stopEnd = daemon.indexOf('/* ================= 自动备份', stopStart);
+  assert.ok(stopStart > 0 && stopEnd > stopStart, 'requestDaemonStop 可定位');
+  assert.ok(daemon.slice(stopStart, stopEnd).includes('clearHostRestartHold(DATA_DIR)'), '守护进程退出清占位');
+});

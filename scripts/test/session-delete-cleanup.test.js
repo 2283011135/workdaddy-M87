@@ -7,8 +7,10 @@ const path = require('node:path');
 const test = require('node:test');
 const {
   createSessionDeleteCleanupQueue,
+  createSessionSoftDeleteQueue,
   cleanupOrphanEditorSdkDirs,
   CLEANUP_FILE,
+  SOFT_DELETE_FILE,
   ORPHAN_WORKSPACE_BACKUP_DIR,
 } = require('../session-delete-cleanup.js');
 
@@ -87,6 +89,92 @@ test('队列：start 恢复上次残留并清理', async (t) => {
   const removed = [];
   const q = queue(t, dir, { isAlive: async () => false, removeFiles: async (id) => { removed.push(id); } });
   assert.deepEqual([(await q.start()).cleaned, removed, q.pendingIds()], [1, ['sess-restart'], []]);
+});
+
+test('队列：入队后 1 秒首次快清理，成功后回调刷新统计；仍占用则退回常规退避', async (t) => {
+  const dir = tempDir(t);
+  let attempts = 0;
+  const cleanedCalls = [];
+  const q = queue(t, dir, {
+    isAlive: async () => false,
+    removeFiles: async () => { attempts += 1; },
+    onCleaned: (count) => cleanedCalls.push(count),
+  });
+  q.enqueue('sess-fast');
+  // 常规退避是 60 秒；首次只等 1 秒，不必让残留文件挂到下一次慢重试。
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.equal(attempts, 1, '1 秒内自动尝试清理');
+  assert.deepEqual([q.pendingIds(), cleanedCalls], [[], [1]], '清理完成后回调一次并出队');
+
+  const lockedDir = tempDir(t);
+  let lockedAttempts = 0;
+  const locked = queue(t, lockedDir, {
+    isAlive: async () => false,
+    removeFiles: async () => {
+      lockedAttempts += 1;
+      const error = new Error('file busy'); error.code = 'EBUSY'; throw error;
+    },
+  });
+  locked.enqueue('sess-locked-fast');
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.equal(lockedAttempts, 1, '仍被占用时只快试一次');
+  assert.deepEqual(locked.pendingIds(), ['sess-locked-fast'], '保留条目等常规退避重试');
+});
+
+const readSoftEntries = (dir) => JSON.parse(fs.readFileSync(path.join(dir, SOFT_DELETE_FILE), 'utf8')).entries;
+
+test('软删队列：入队落盘去重，未到期不硬删，到期只收仍处删除态的行', async (t) => {
+  const dir = tempDir(t);
+  const finalized = [];
+  const logs = [];
+  const q = createSessionSoftDeleteQueue({
+    dataDir: dir, delayMs: 60000, log: (line) => logs.push(line),
+    finalize: async (ids) => { finalized.push(ids); return ids.length; },
+  });
+  t.after(() => q.stop());
+  assert.equal(q.enqueue(['sess-1', 'sess-2', 'sess-1', '../evil', '']), 2);
+  assert.equal(q.enqueue(['sess-2']), 0, '重复入队不重复排期');
+  assert.deepEqual(q.pendingIds(), ['sess-1', 'sess-2']);
+  assert.deepEqual(readSoftEntries(dir).map((entry) => entry.id), ['sess-1', 'sess-2']);
+  assert.deepEqual([(await q.flush()).finalized, finalized], [0, []], '宽限期内不动行');
+
+  const due = await q.flush(Date.now() + 120000);
+  assert.deepEqual([due.finalized, finalized, q.pendingIds(), readSoftEntries(dir)], [2, [['sess-1', 'sess-2']], [], []]);
+
+  const brokenDir = tempDir(t);
+  const brokenLogs = [];
+  const broken = createSessionSoftDeleteQueue({ dataDir: brokenDir, delayMs: 60000, log: (line) => brokenLogs.push(line) });
+  t.after(() => broken.stop());
+  fs.writeFileSync(path.join(brokenDir, SOFT_DELETE_FILE), '{broken');
+  assert.deepEqual(broken.pendingIds(), [], '损坏文件不阻塞启动');
+  assert.ok(brokenLogs.some((line) => /损坏/.test(line)));
+});
+
+test('软删队列：写库失败保留条目稍后重试，重启恢复定时器自动到期', async (t) => {
+  const dir = tempDir(t);
+  const finalized = [];
+  let fail = true;
+  const q = createSessionSoftDeleteQueue({
+    dataDir: dir, delayMs: 30,
+    finalize: async (ids) => {
+      if (fail) { fail = false; throw new Error('db busy'); }
+      finalized.push(ids);
+      return ids.length;
+    },
+  });
+  t.after(() => q.stop());
+  q.enqueue('sess-retry');
+  await assert.rejects(() => q.flush(Date.now() + 1000), /db busy/);
+  assert.deepEqual(q.pendingIds(), ['sess-retry'], '失败不丢硬删任务');
+  assert.deepEqual([(await q.flush(Date.now() + 1000)).finalized, finalized], [1, [['sess-retry']]]);
+
+  const restartDir = tempDir(t);
+  fs.writeFileSync(path.join(restartDir, SOFT_DELETE_FILE),
+    JSON.stringify({ version: 1, entries: [{ id: 'sess-restart', at: Date.now() - 1000 }] }));
+  const due = [];
+  const resumed = createSessionSoftDeleteQueue({ dataDir: restartDir, delayMs: 100, finalize: async (ids) => { due.push(...ids); return ids.length; } });
+  t.after(() => resumed.stop());
+  assert.deepEqual([(await resumed.start()).finalized, due, resumed.pendingIds()], [1, ['sess-restart'], []]);
 });
 
 function writeDir(sessionsRoot, name, files = {}, mtime) {

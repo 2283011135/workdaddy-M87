@@ -29,8 +29,8 @@ function capsFor(id, overrides) {
   assert.ok(profile, `未知产品 ${id}`);
   return { ...profile.capabilities, appName: profile.appName, ...(overrides || {}) };
 }
-function renderThemePane(caps) {
-  const sandbox = { CAPS: caps, WDD_STANDALONE: false, WBS_BRAND: caps.appName || 'WorkDaddy', WBS_PROFILE_IS_AI: false, themePane: { dataset: {}, innerHTML: '' }, wireThemePane() {}, applyAvatar() {}, esc: String, escAttr: String, toast() {}, root: {} };
+function renderThemePane(caps, standalone) {
+  const sandbox = { CAPS: caps, WDD_STANDALONE: !!standalone, WBS_BRAND: caps.appName || 'WorkDaddy', WBS_PROFILE_IS_AI: false, themePane: { dataset: {}, innerHTML: '', querySelectorAll: () => [] }, wireThemePane() {}, applyAvatar() {}, esc: String, escAttr: String, toast() {}, root: {} };
   vm.createContext(sandbox);
   vm.runInContext(THEME_SOURCE + '\nbuildThemePane();', sandbox);
   return sandbox.themePane.innerHTML;
@@ -156,6 +156,21 @@ test('图标卡由 programIcon 独立驱动，与毛玻璃选项互不连坐', (
   assert.equal(CAPABILITY_MATRIX.differences.programIcon, undefined);
   assert.equal(CAPABILITY_MATRIX.shared.programIcon, true);
   assert.equal(CAPABILITY_MATRIX.differences.avatarLibrary, undefined);
+});
+
+test('独立应用主题页保留悬浮机器人外观卡 只有白色与黑色 自动贴边开关由启动器实现 没有毛玻璃', () => {
+  for (const productId of PRODUCTS) {
+    const html = renderThemePane(capsFor(productId), true);
+    assert.equal(hasSelector(html, '.wbs-fab-settings'), true, `${productId}: 独立应用应保留悬浮机器人设置卡`);
+    assert.equal(hasSelector(html, 'input[name=wbs-robot-style][value=white]'), true);
+    assert.equal(hasSelector(html, 'input[name=wbs-robot-style][value=black]'), true);
+    assert.equal(hasSelector(html, 'input[name=wbs-robot-style][value=glass]'), false, `${productId}: 独立应用不提供毛玻璃外观`);
+    assert.equal(hasSelector(html, 'input[name=wbs-robot-style][value=theme]'), false);
+    assert.equal(hasSelector(html, '#wbs-fab-auto-dock'), true, `${productId}: 独立应用的自动贴边开关同样显示`);
+    assert.equal(hasSelector(html, '.wbs-switch') && hasSelector(html, '.wbs-switch-slider'), true, `${productId}: 自动贴边沿用已有切换开关样式`);
+    const hostHtml = renderThemePane(capsFor(productId), false);
+    assert.equal(hasSelector(hostHtml, '#wbs-fab-auto-dock'), true, `${productId}: 宿主形态仍保留自动贴边开关`);
+  }
 });
 
 test('电脑页分为电脑睡眠与存储占用两框，睡眠三模式与存储清理行齐全', () => {

@@ -46,6 +46,12 @@ type WebView interface {
 	// NSWindow pointer, when using Win32 backend the pointer is HWND pointer.
 	Window() unsafe.Pointer
 
+	// SetVisible toggles the WebView2 controller IsVisible property (Windows).
+	// A window created with WindowOptions.Hidden must call SetVisible(false)
+	// followed by SetVisible(true) after it is shown, otherwise the WebView2
+	// render child windows stay invisible.
+	SetVisible(visible bool) error
+
 	// SetTitle updates the title of the native window. Must be called from the UI
 	// thread.
 	SetTitle(title string)

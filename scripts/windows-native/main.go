@@ -794,7 +794,98 @@ func workBuddyProcessNames(profile string) []string {
 	if profile == profileCodeIntl {
 		return []string{"WorkBuddy Code.exe", "CodeBuddy.exe"}
 	}
-	return []string{workBuddyImage(profile)}
+	if profile == profileAI {
+		// 官方 AI 客户端实际运行的主进程是 WorkBuddyAI-app.exe 安装入口与旧安装还叫 WorkBuddyAI.exe 与 WorkBuddy-app.exe。
+		return []string{"WorkBuddyAI.exe", "WorkBuddyAI-app.exe", "WorkBuddy-app.exe"}
+	}
+	// 官方桌面客户端实际运行的主进程是 WorkBuddy-app.exe 桌面入口是 WorkBuddy.exe。
+	return []string{"WorkBuddy.exe", "WorkBuddy-app.exe"}
+}
+
+// workBuddyExclusiveBinaryNames 各产品安装目录里独有的可执行文件名。
+// 部分版本的 AI 客户端与国内版共用实体进程名 WorkBuddy-app.exe 只凭进程名分不清属于哪个产品
+// 所以再看安装目录：有其他产品独有的文件且没有本产品独有的文件 就不是本产品的进程。
+var workBuddyExclusiveBinaryNames = map[string][]string{
+	profileCN:       {"WorkBuddy.exe"},
+	profileAI:       {"WorkBuddyAI.exe", "WorkBuddyAI-app.exe"},
+	profileCodeCN:   {"WorkBuddy Code CN.exe", "CodeBuddy CN.exe"},
+	profileCodeIntl: {"WorkBuddy Code.exe"},
+}
+
+// installRootOf 返回可执行文件所在的安装根：官方安装把实体进程放在 <安装根>\versions\<版本>\ 下。
+func installRootOf(binary string) string {
+	dir := filepath.Dir(filepath.Clean(binary))
+	if strings.EqualFold(filepath.Base(filepath.Dir(dir)), "versions") {
+		return filepath.Dir(filepath.Dir(dir))
+	}
+	return dir
+}
+
+// withinInstallRoot 判断目录是否位于安装根目录内（含根目录自身）。
+// 官方安装版采用 Squirrel 版本化布局：根目录 WorkBuddy.exe 只是启动桩，
+// 实际运行的实体进程在 versions/<版本>/WorkBuddy-app.exe，直接用同目录比较
+// 会把已运行的宿主误判为未运行，导致每次启动都重复拉起一个客户端。
+func withinInstallRoot(dir, installRoot string) bool {
+	if installRoot == "" {
+		return false
+	}
+	dir = filepath.Clean(dir)
+	root := filepath.Clean(installRoot)
+	if strings.EqualFold(dir, root) {
+		return true
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(strings.ToLower(dir), strings.ToLower(prefix))
+}
+
+// isForeignProductInstall 判断可执行文件是否落在其他产品的安装目录里 规则与 windows-process-boundary.js 的
+// isForeignProductInstall 一致。只有绝对路径才判断 相对路径或空值一律不算。
+func isForeignProductInstall(profile, binary string) bool {
+	binary = strings.TrimSpace(binary)
+	if binary == "" || !filepath.IsAbs(binary) {
+		return false
+	}
+	root := installRootOf(binary)
+	present := func(names []string) bool {
+		for _, name := range names {
+			if info, err := os.Stat(filepath.Join(root, name)); err == nil && !info.IsDir() {
+				return true
+			}
+		}
+		return false
+	}
+	// 安装目录里出现且只出现某些产品的独有文件时 目录就归这些产品 其他产品一律视为外来。
+	// 一个产品的独有文件都没有时不判断 交给进程名。
+	owners := 0
+	belongs := false
+	for id, names := range workBuddyExclusiveBinaryNames {
+		if present(names) {
+			owners++
+			belongs = belongs || id == profile
+		}
+	}
+	return owners > 0 && !belongs
+}
+
+// workBuddyProcessBelongsToProfile 判断一份可执行文件是否是当前产品的宿主：文件名在本产品的进程名里
+// 且不在其他产品的安装目录里。
+func workBuddyProcessBelongsToProfile(profile, binary string) bool {
+	binary = strings.TrimSpace(binary)
+	if binary == "" {
+		return false
+	}
+	name := filepath.Base(binary)
+	matched := false
+	for _, candidate := range mergeUniqueProcessNames(workBuddyProcessNames(profile), hostTargetProcessNames(profile)) {
+		if strings.EqualFold(name, strings.TrimSpace(candidate)) {
+			matched = true
+			break
+		}
+	}
+	return matched && !isForeignProductInstall(profile, binary)
 }
 
 func processNamesForBinary(binary string) []string {
@@ -900,6 +991,10 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 	if len(target.ProcessNames) > 0 {
 		expectedNames = target.ProcessNames
 	}
+	installRoot := ""
+	if target.Binary != "" {
+		installRoot = installRootOf(target.Binary)
+	}
 	matched := make([]processRecord, 0)
 	for _, record := range records {
 		nameMatches := false
@@ -910,10 +1005,11 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 			}
 		}
 		pathMatches := target.Binary == "" || (record.Path != "" &&
-			samePath(filepath.Dir(record.Path), filepath.Dir(target.Binary)) &&
+			withinInstallRoot(filepath.Dir(record.Path), installRoot) &&
 			strings.EqualFold(filepath.Base(record.Path), record.Name))
 		identityMatches := target.Binary != "" || codeBuddyBinaryMatches(profile, record.Path)
-		if nameMatches && pathMatches && identityMatches {
+		// 同名进程可能来自其他产品的安装目录 例如国内版与 AI 版都有 WorkBuddy-app.exe
+		if nameMatches && pathMatches && identityMatches && !isForeignProductInstall(profile, record.Path) {
 			matched = append(matched, record)
 		}
 	}

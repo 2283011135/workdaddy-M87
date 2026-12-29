@@ -10,7 +10,8 @@
 // 客户端上报：
 //   POST /v1/events   成功返回 204 + X-WorkDaddy-Usage: 1
 //
-// 只保存匿名安装标识、产品、版本、系统、页签点击与功能使用次数；不保存 IP、账号、会话或任何文件内容。
+// 只保存匿名安装标识、产品、版本、系统与功能使用次数；不保存 IP、账号、会话或任何文件内容。
+// 旧版客户端继续上报的页签与偏好字段会被直接忽略，协议保持 v1 兼容。
 // 计数采用「按天累计 + 取最大值」幂等写入，客户端重试或重装后重复上报都不会放大计数。
 // 生产部署请放在 HTTPS 反向代理（Caddy / Nginx）后面，并把 HOST 保持为 127.0.0.1。
 
@@ -34,13 +35,14 @@ const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 // 与 scripts/usage-analytics.js 的白名单保持一致（collector.test.js 会校验两边不漂移）。
 const PRODUCTS = Object.freeze(['workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl']);
-const TABS = Object.freeze(['account', 'theme', 'sessions', 'automations', 'pc', 'about']);
 const FEATURES = Object.freeze([
   'account_switch', 'account_login', 'account_export', 'account_import', 'session_copy',
   'session_delete', 'session_export', 'session_import', 'session_dedupe', 'session_pool',
-  'session_sync', 'session_search', 'automation_run', 'automation_save', 'automation_import',
-  'automation_export', 'theme_apply', 'wallpaper_set', 'language_switch', 'storage_cleanup',
-  'update_install', 'sleep_mode', 'growth_claim',
+  'session_sync', 'session_search', 'session_restore', 'session_cleanup',
+  'automation_run', 'automation_save', 'automation_import', 'automation_export',
+  'theme_apply', 'theme_save', 'wallpaper_set', 'wallpaper_rotation', 'language_switch',
+  'storage_cleanup', 'update_install', 'sleep_mode', 'growth_claim',
+  'token_stats', 'usage_export', 'auto_renew',
 ]);
 
 function usageDay(time) {
@@ -182,18 +184,15 @@ function createCollector(options = {}) {
   `);
 
   const upsertUser = db.prepare(`
-    INSERT INTO users (product, id, first_seen, last_seen, version, platform, arch, os_release, locale, mode, theme)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO users (product, id, first_seen, last_seen, version, platform, arch, os_release)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(product, id) DO UPDATE SET
       first_seen = CASE WHEN excluded.first_seen < users.first_seen THEN excluded.first_seen ELSE users.first_seen END,
       last_seen = CASE WHEN excluded.last_seen > users.last_seen THEN excluded.last_seen ELSE users.last_seen END,
       version = CASE WHEN excluded.last_seen >= users.last_seen THEN excluded.version ELSE users.version END,
       platform = CASE WHEN excluded.last_seen >= users.last_seen THEN excluded.platform ELSE users.platform END,
       arch = CASE WHEN excluded.last_seen >= users.last_seen THEN excluded.arch ELSE users.arch END,
-      os_release = CASE WHEN excluded.last_seen >= users.last_seen THEN excluded.os_release ELSE users.os_release END,
-      locale = CASE WHEN excluded.last_seen >= users.last_seen THEN excluded.locale ELSE users.locale END,
-      mode = CASE WHEN excluded.last_seen >= users.last_seen THEN excluded.mode ELSE users.mode END,
-      theme = CASE WHEN excluded.last_seen >= users.last_seen AND excluded.theme <> '' THEN excluded.theme ELSE users.theme END
+      os_release = CASE WHEN excluded.last_seen >= users.last_seen THEN excluded.os_release ELSE users.os_release END
   `);
   const insertActive = db.prepare('INSERT OR IGNORE INTO daily_active (product, id, day) VALUES (?, ?, ?)');
   const upsertCounter = db.prepare(`
@@ -212,10 +211,6 @@ function createCollector(options = {}) {
     const version = cleanText(payload.version, 24) || 'unknown';
     const platform = ['win32', 'darwin', 'linux'].includes(payload.platform) ? payload.platform : 'unknown';
     const arch = cleanText(payload.arch, 16) || 'unknown';
-    const osRelease = cleanText(payload.osRelease, 40);
-    const locale = payload.locale === 'en' ? 'en' : 'zh';
-    const mode = payload.mode === 'standalone' ? 'standalone' : 'host';
-    let theme = cleanText(payload.theme, 24).toLowerCase().replace(/[^a-z0-9_-]/g, '');
     if (!payload.days || typeof payload.days !== 'object' || Array.isArray(payload.days)) throw badRequest('invalid days');
 
     const today = usageDay(now());
@@ -226,25 +221,16 @@ function createCollector(options = {}) {
       if (!DAY_PATTERN.test(day) || day < minDay || day > maxDay) continue;
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const active = raw.active === 1 || raw.active === true;
-      const tabs = cleanCounters(raw.tabs, TABS);
+      // 旧版客户端上报的 tabs / meta 与 locale / theme / mode / osRelease 一律忽略，不再入库。
       const features = cleanCounters(raw.features, FEATURES);
-      const meta = {};
-      if (raw.meta && typeof raw.meta === 'object') {
-        if (raw.meta.locale === 'en' || raw.meta.locale === 'zh') meta.locale = raw.meta.locale;
-        const rawTheme = cleanText(raw.meta.theme, 24).toLowerCase().replace(/[^a-z0-9_-]/g, '');
-        if (rawTheme) meta.theme = rawTheme;
-      }
-      if (!active && !Object.keys(tabs).length && !Object.keys(features).length) continue;
-      entries.push({ day, tabs, features, meta });
+      if (!active && !Object.keys(features).length) continue;
+      entries.push({ day, active, features });
     }
     if (!entries.length) throw badRequest('empty days');
     entries.sort((left, right) => left.day.localeCompare(right.day));
     const firstDay = entries[0].day;
     const lastDay = entries[entries.length - 1].day;
-    for (const entry of entries) {
-      if (entry.meta.theme) theme = entry.meta.theme;
-    }
-    return { product, id, firstDay, lastDay, version, platform, arch, osRelease, locale, mode, theme, entries };
+    return { product, id, firstDay, lastDay, version, platform, arch, entries };
   }
 
   function writeRecords(records) {
@@ -253,12 +239,10 @@ function createCollector(options = {}) {
     try {
       for (const record of records) {
         upsertUser.run(record.product, record.id, record.firstDay, record.lastDay, record.version, record.platform,
-          record.arch, record.osRelease, record.locale, record.mode, record.theme);
+          record.arch, '');
         for (const entry of record.entries) {
+          // 功能使用同样代表当天活跃：只发增量字段时也要保证 daily_active 有记录。
           insertActive.run(record.product, record.id, entry.day);
-          for (const [name, count] of Object.entries(entry.tabs)) {
-            upsertCounter.run(record.product, record.id, entry.day, 'tab', name, count);
-          }
           for (const [name, count] of Object.entries(entry.features)) {
             upsertCounter.run(record.product, record.id, entry.day, 'feature', name, count);
           }
@@ -461,14 +445,10 @@ function createCollector(options = {}) {
       },
       products,
       daily,
-      tabs: counterRows('tab'),
       features: counterRows('feature'),
       meta: {
         versions: distribution('version'),
         platforms: distribution('platform'),
-        locales: distribution('locale'),
-        modes: distribution('mode'),
-        themes: distribution('theme', " AND theme <> ''"),
       },
     };
   }
@@ -651,4 +631,4 @@ if (require.main === module) {
   process.on('SIGTERM', shutdown);
 }
 
-module.exports = { createCollector, usageDay, dayOffset, PRODUCTS, TABS, FEATURES };
+module.exports = { createCollector, usageDay, dayOffset, PRODUCTS, FEATURES };

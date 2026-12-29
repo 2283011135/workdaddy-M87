@@ -4,9 +4,9 @@
 //
 // 客户端备份/索引服务会短暂锁住 projects/.../<id>.jsonl 或 workspace/sessions/<id>/，
 // Windows 上 rm/rename 会直接抛 EBUSY/EPERM。删除接口不能让一次文件锁把整单事务
-// 回滚（用户点了删除却永远失败），所以先把数据库行删掉，把没搬走/没删掉的会话 id
-// 记进本队列，由后续定时重试清理残留文件。清理前先确认库里没有同 id 的会话，
-// 避免误删后来恢复或同名导入的正文。
+// 回滚（用户点了删除却永远失败），所以先按官方删除语义写 deleted_at 保留行，
+// 把没搬走/没删掉的会话 id 记进本队列，由后续定时重试清理残留文件。清理前先确认
+// 库里没有同 id 的未删除会话，避免误删后来恢复或同名导入的正文。
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -14,7 +14,14 @@ const { replaceFileWithRetry } = require('./atomic-file-write.js');
 
 const CLEANUP_FILE = 'session-delete-cleanup.json';
 const CLEANUP_VERSION = 1;
+const SOFT_DELETE_FILE = 'session-soft-delete.json';
+// 官方客户端按 deleted_at 感知会话删除；保留软删行 5 分钟给它刷新侧边栏，
+// 之后再由延迟队列硬删。期间若用户在官方回收站恢复，finalize 会跳过该行。
+const DEFAULT_FINALIZE_DELAY_MS = 5 * 60 * 1000;
 const DEFAULT_RETRY_DELAY_MS = 30 * 1000;
+// 首次重试只等 1 秒：多数占用来自客户端备份/索引服务的短暂文件锁，删完马上补一次
+// 就能收掉；仍被占用再退回常规退避，避免长期 EBUSY 高频空转。
+const FAST_RETRY_DELAY_MS = 1000;
 const MAX_ENTRIES = 200;
 // 官方内嵌编辑器每次实例会留下 editor-sdk-<pid>-<随机串> 工作区目录；它们不属于
 // 会话库，真删会话只按会话 id 清理，导致这类空目录只增不减。回收规则保持保守：
@@ -39,6 +46,7 @@ function createSessionDeleteCleanupQueue(options = {}) {
   const file = path.join(dataDir, CLEANUP_FILE);
   const removeFiles = typeof options.removeFiles === 'function' ? options.removeFiles : null;
   const isAlive = typeof options.isAlive === 'function' ? options.isAlive : null;
+  const onCleaned = typeof options.onCleaned === 'function' ? options.onCleaned : null;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const retryDelayMs = Number.isFinite(options.retryDelayMs) && options.retryDelayMs > 0
     ? Number(options.retryDelayMs)
@@ -108,7 +116,7 @@ function createSessionDeleteCleanupQueue(options = {}) {
     entries.push({ id: value, at: Date.now() });
     while (entries.length > MAX_ENTRIES) entries.shift();
     save();
-    scheduleRetry();
+    scheduleRetry(FAST_RETRY_DELAY_MS);
     return true;
   }
 
@@ -160,6 +168,9 @@ function createSessionDeleteCleanupQueue(options = {}) {
       if (dropped.size) {
         entries = entries.filter((entry) => !dropped.has(entry));
         save();
+      }
+      if (cleaned > 0 && onCleaned) {
+        try { onCleaned(cleaned); } catch (_) {}
       }
       if (entries.length) scheduleRetry();
       return { cleaned, remaining: entries.length };
@@ -379,9 +390,119 @@ function cleanupOrphanEditorSdkDirs(options = {}) {
   return result;
 }
 
+// 软删后延迟硬删队列：官方客户端只认 sessions.deleted_at，面板直接 DELETE 会让
+// 官方侧边栏还留着幽灵行（点开变成新对话）。这里先按官方语义写 deleted_at，
+// 由本队列在宽限期后硬删行；恢复的会话不再满足 deleted_at IS NOT NULL，自动跳过。
+function createSessionSoftDeleteQueue(options = {}) {
+  const dataDir = text(options.dataDir);
+  if (!dataDir) throw new Error('缺少软删延迟清理队列数据目录');
+  const file = path.join(dataDir, SOFT_DELETE_FILE);
+  const finalize = typeof options.finalize === 'function' ? options.finalize : null;
+  const log = typeof options.log === 'function' ? options.log : () => {};
+  const delayMs = Number.isFinite(options.delayMs) && options.delayMs > 0
+    ? Number(options.delayMs)
+    : DEFAULT_FINALIZE_DELAY_MS;
+  const maxEntries = 500;
+  let entries = [];
+  let loaded = false;
+  let timer = null;
+  let flushing = null;
+
+  function load() {
+    let raw;
+    try { raw = fs.readFileSync(file, 'utf8'); }
+    catch (error) { if (error && error.code === 'ENOENT') return; throw error; }
+    try {
+      const parsed = JSON.parse(raw);
+      const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.entries) ? parsed.entries : []);
+      const seen = new Set();
+      for (const item of list) {
+        const rawId = item && typeof item === 'object' ? item.id : item;
+        const id = typeof rawId === 'string' ? rawId.trim() : '';
+        if (!validSessionId(id) || seen.has(id)) continue;
+        seen.add(id);
+        entries.push({ id, at: Number(item && typeof item === 'object' ? item.at : 0) || Date.now() });
+      }
+    } catch (error) {
+      log('软删队列文件损坏 已忽略: ' + (error && error.message || error));
+    }
+  }
+  function ensureLoaded() {
+    if (loaded) return;
+    loaded = true;
+    try { load(); }
+    catch (error) { log('读取软删队列失败: ' + (error && error.message || error)); }
+  }
+  function save() {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      replaceFileWithRetry(file, JSON.stringify({ version: CLEANUP_VERSION, entries }, null, 2), 0o600);
+    } catch (error) {
+      log('写入软删队列失败（本次进程仍会重试）: ' + (error && error.message || error));
+    }
+  }
+  function schedule(now = Date.now(), extraDelay = 0) {
+    if (timer || !entries.length) return;
+    const wait = Math.max(0, Math.min(delayMs, Math.min(...entries.map((entry) => entry.at + delayMs - now))) + extraDelay);
+    timer = setTimeout(() => {
+      timer = null;
+      flush().catch((error) => log('延迟硬删失败: ' + (error && error.message || error)));
+    }, wait);
+    if (timer.unref) timer.unref();
+  }
+  function enqueue(ids) {
+    ensureLoaded();
+    const list = (Array.isArray(ids) ? ids : [ids]).map((id) => text(id)).filter(validSessionId);
+    const existing = new Set(entries.map((entry) => entry.id));
+    const now = Date.now();
+    let added = 0;
+    for (const id of list) {
+      if (existing.has(id)) continue;
+      existing.add(id);
+      entries.push({ id, at: now });
+      added += 1;
+    }
+    while (entries.length > maxEntries) entries.shift();
+    if (added) { save(); schedule(now); }
+    return added;
+  }
+  async function flush(now = Date.now()) {
+    if (flushing) return flushing;
+    flushing = (async () => {
+      ensureLoaded();
+      const due = entries.filter((entry) => entry.at + delayMs <= now).map((entry) => entry.id);
+      if (!due.length) { schedule(now); return { finalized: 0, remaining: entries.length }; }
+      try {
+        const finalized = finalize ? await finalize(due) : due.length;
+        entries = entries.filter((entry) => !due.includes(entry.id));
+        save();
+        schedule(now);
+        return { finalized: Number(finalized) || 0, remaining: entries.length };
+      } catch (error) {
+        // 写库失败保留条目稍后重试；不因一次占用丢掉硬删任务。
+        schedule(Date.now(), 30 * 1000);
+        throw error;
+      }
+    })();
+    try { return await flushing; }
+    finally { flushing = null; }
+  }
+  return {
+    enqueue,
+    flush,
+    start() { ensureLoaded(); return flush(); },
+    pendingIds() { ensureLoaded(); return entries.map((entry) => entry.id); },
+    stop() {
+      if (timer) { clearTimeout(timer); timer = null; }
+    },
+  };
+}
+
 module.exports = {
   CLEANUP_FILE,
+  SOFT_DELETE_FILE,
   ORPHAN_WORKSPACE_BACKUP_DIR,
   createSessionDeleteCleanupQueue,
+  createSessionSoftDeleteQueue,
   cleanupOrphanEditorSdkDirs,
 };

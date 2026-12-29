@@ -64,6 +64,9 @@ type WindowOptions struct {
 	Height uint
 	IconId uint
 	Center bool
+	// WorkDaddy：创建窗口后先不显示，交由宿主按 DWM 透明合成与悬浮机器人位置准备好再显示 避免启动白框闪现。
+	// 隐藏创建的窗口显示后必须调用 SetVisible(false)、SetVisible(true) 让 WebView2 渲染子窗口可见。
+	Hidden bool
 }
 
 type WebViewOptions struct {
@@ -77,6 +80,10 @@ type WebViewOptions struct {
 	// AutoFocus will try to keep the WebView2 widget focused when the window
 	// is focused.
 	AutoFocus bool
+
+	// TransparentBackground makes the WebView2 default background transparent
+	// so pages can draw anti-aliased shapes over the host window (DWM backdrop).
+	TransparentBackground bool
 
 	// WindowOptions customizes the window that is created to embed the
 	// WebView2 widget.
@@ -109,13 +116,22 @@ func NewWithOptions(options WebViewOptions) WebView {
 	if !w.CreateWithOptions(options.WindowOptions) {
 		return nil
 	}
+	if options.TransparentBackground {
+		if chromium, ok := w.browser.(*edge.Chromium); ok {
+			if controller := chromium.GetController(); controller != nil {
+				if controller2 := controller.GetICoreWebView2Controller2(); controller2 != nil {
+					_ = controller2.PutDefaultBackgroundColor(edge.COREWEBVIEW2_COLOR{A: 0, R: 0, G: 0, B: 0})
+				}
+			}
+		}
+	}
 
 	settings, err := chromium.GetSettings()
 	if err != nil {
 		log.Fatal(err)
 	}
-	// WorkDaddy：保留右键菜单（输入框粘贴/复制），开发者工具仍随 Debug 开关关闭
-	err = settings.PutAreDefaultContextMenusEnabled(true)
+	// WorkDaddy：独立应用不显示浏览器默认右键菜单（复制粘贴仍可用快捷键），开发者工具随 Debug 开关关闭
+	err = settings.PutAreDefaultContextMenusEnabled(false)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -333,9 +349,11 @@ func (w *webview) CreateWithOptions(opts WindowOptions) bool {
 	)
 	setWindowContext(w.hwnd, w)
 
-	_, _, _ = w32.User32ShowWindow.Call(w.hwnd, w32.SWShow)
-	_, _, _ = w32.User32UpdateWindow.Call(w.hwnd)
-	_, _, _ = w32.User32SetFocus.Call(w.hwnd)
+	if !opts.Hidden {
+		_, _, _ = w32.User32ShowWindow.Call(w.hwnd, w32.SWShow)
+		_, _, _ = w32.User32UpdateWindow.Call(w.hwnd)
+		_, _, _ = w32.User32SetFocus.Call(w.hwnd)
+	}
 
 	if !w.browser.Embed(w.hwnd) {
 		return false
@@ -346,6 +364,19 @@ func (w *webview) CreateWithOptions(opts WindowOptions) bool {
 
 func (w *webview) Destroy() {
 	_, _, _ = w32.User32PostMessageW.Call(w.hwnd, w32.WMClose, 0, 0)
+}
+
+// SetVisible 切换 WebView2 控制器的 IsVisible 属性。
+// 以 WindowOptions.Hidden 创建的窗口显示后 必须先 SetVisible(false) 再 SetVisible(true)，
+// 否则 WebView2 的渲染子窗口会一直保持不可见 窗口内容全透明。
+func (w *webview) SetVisible(visible bool) error {
+	if c, ok := w.browser.(*edge.Chromium); ok {
+		if visible {
+			return c.Show()
+		}
+		return c.Hide()
+	}
+	return nil
 }
 
 func (w *webview) Run() {

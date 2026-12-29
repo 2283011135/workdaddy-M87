@@ -241,57 +241,53 @@ test('原生启动器自己弹出独立应用窗口 不再是额外浏览器窗�
   assert.ok(goWindow.includes('"WorkDaddy.Launcher." + profile'), '同一 exe 切换产品时按 profile 独立分组');
   assert.ok(goWindow.includes('ExtractIconExW') && goWindow.includes('wmSetIcon'), '窗口图标取启动器自身图标');
   assert.ok(goWindow.includes('isStandaloneAppProfile'));
-  // 默认窗口大小对齐 WorkBuddy 宿主窗口（逻辑 862x600，150% 下 1293x900 物理像素） 超出工作区时收窄
-  assert.ok(goWindow.includes('standaloneWindowWidth  = 862') && goWindow.includes('standaloneWindowHeight = 600') && goWindow.includes('workW > 0 && width > workW') && goWindow.includes('workH > 0 && height > workH'), '默认尺寸超出工作区时收窄到工作区');
-  // 记住用户上次使用的窗口大小与最大化状态 下次打开沿用
-  assert.ok(goWindow.includes('window-size.json') && goWindow.includes('loadStandaloneWindowSize') && goWindow.includes('saveStandaloneWindowSize') && goWindow.includes('standaloneWindowBounds(profile)') && goWindow.includes('scheduleStandaloneWindowSizeSave'), '窗口尺寸按产品保存与读取 启动时优先用上次尺寸');
-  assert.ok(goWindow.includes('Maximized bool `json:"maximized"`') && goWindow.includes('loadStandaloneWindowPrefs') && goWindow.includes('saveStandaloneWindowMaximized'), '最大化状态与窗口尺寸一起按产品保存与读取');
-  assert.ok(goWindow.includes('wmExitSizeMove') && goWindow.includes('case wmClose:') && goWindow.includes('wmSizeRestored'), '缩放结束 关闭 尺寸变化时保存普通窗口尺寸');
-  const closeBlock = goWindow.slice(goWindow.indexOf('case wmClose:'), goWindow.indexOf('var result uintptr'));
+  // 面板宽度默认 720 最小可缩到 520 高度默认 600 最小 460 超出工作区时收窄 宽高都会记住
+  assert.ok(/standaloneWindowWidth\s+= 720/.test(goWindow) && /standaloneWindowHeight\s+= 600/.test(goWindow) && /standaloneMinWidth\s+= 520/.test(goWindow) && /standaloneMinHeight\s+= 460/.test(goWindow) && goWindow.includes('workW > 0 && width > workW') && goWindow.includes('workH > 0 && height > workH'), '超出工作区时收窄');
+  assert.ok(goWindow.includes('window-size.json') && goWindow.includes('savedStandaloneWindowSize') && goWindow.includes('saveStandaloneWindowSize') && goWindow.includes('saveStandalonePanelPosition') && goWindow.includes('func standalonePanelSize(profile string, dpi int32, work windowRect)') && goWindow.includes('standalonePanelSize(standaloneWindowProfile, dpi, work)') && goWindow.includes('standalonePanelMinTrackSize'), '面板宽度高度与位置按产品保存与读取 由系统拖拽调整并限制最小尺寸');
+  assert.ok(goWindow.includes('json:"panelPlaced"') && goWindow.includes('json:"robotPlaced"') && goWindow.includes('loadStandaloneWindowPrefs') && !goWindow.includes('maximize-toggle') && !goWindow.includes('swMaximize'), '不再提供最大化 记住面板位置与机器人位置');
+  const closeBlock = goWindow.slice(goWindow.indexOf('func standaloneBeginClose('), goWindow.indexOf('// standaloneRequestQuit'));
   const startupBlock = goWindow.slice(goWindow.indexOf('func runStandaloneAppWindow('));
-  const chromeBlock = goWindow.slice(goWindow.indexOf('func applyOwnWindowChrome('), goWindow.indexOf('func findStandaloneWindow('));
-  const sizeBlock = goWindow.slice(goWindow.indexOf('case wmSize:'), goWindow.indexOf('case wmExitSizeMove:'));
-  const toggleBlock = goWindow.slice(goWindow.indexOf('case "maximize-toggle":'), goWindow.indexOf('case "close":'));
-  assert.ok(closeBlock.includes('procIsZoomed') && closeBlock.includes('saveStandaloneWindowMaximized') && closeBlock.includes('saveStandaloneWindowSize'), '关闭时按最大化与否落盘状态并保留上次普通尺寸');
-  assert.ok(startupBlock.includes('initialPrefs, _ := loadStandaloneWindowPrefs(profile)') && startupBlock.includes('applyOwnWindowChrome(hwnd, profile, initialWidth, initialHeight, workArea, initialPrefs.Maximized)'), '上次最大化时下次打开仍按最大化恢复');
-  assert.ok(chromeBlock.includes('swShowNormal') && chromeBlock.includes('procShowWindow.Call(hwnd, swMaximize)'), '普通窗口按普通尺寸显示 最大化窗口按工作区最大化');
-  assert.ok(sizeBlock.includes('saveStandaloneWindowMaximized(standaloneWindowProfile, maximized)'), '最大化与还原状态变化时即时落盘');
-  assert.ok(toggleBlock.indexOf('saveStandaloneWindowSize(standaloneWindowProfile)') < toggleBlock.indexOf('procShowWindow.Call(hwnd, swMaximize)'), '最大化前先落盘普通尺寸');
-  // 最小尺寸允许缩到紧凑窗口
-  assert.ok(goWindow.includes('standaloneMinWidth  = 520') && goWindow.includes('standaloneMinHeight = 460') && goWindow.includes('Width:  uint(initialWidth)') && goWindow.includes('Height: uint(initialHeight)'));
-  assert.ok(goWindow.includes('installStandaloneWindowHook'), '需要接管窗口过程设置最小尺寸与自绘标题栏命中');
-  assert.ok(goWindow.includes('wmGetMinMaxInfo') && goWindow.includes('info.MinTrackSize.X = minW'), '设置最小拖拽尺寸');
-  // 自绘标题栏：去掉系统标题栏 页面标题栏左侧图钉置顶按钮位于最小化左边 保留边缘缩放与标题栏拖动
+  assert.ok(goWindow.includes('case wmClose:') && closeBlock.includes('saveStandaloneWindowSize') && closeBlock.includes('saveStandalonePanelPosition') && closeBlock.includes('procKillTimer') && closeBlock.includes('procUnhookWinEvent') && closeBlock.includes('standaloneRemoveTrayIcon'), '关闭时保存高度与位置 停止前台轮询并移除托盘图标');
+  assert.ok(startupBlock.includes('standaloneWindowMode = standaloneModeRobot') && startupBlock.includes('standalonePlaceRobot()') && startupBlock.includes('standaloneSyncRobotWindowGeometry()'), '默认以悬浮机器人形态启动并按记住的锚点摆放');
+  assert.ok(startupBlock.includes('standaloneAddTrayIcon(robotHandle)') && startupBlock.includes('standalonePresenceTimerID') && startupBlock.includes('standaloneApplyPresence()'), '启动时注册托盘图标并开始轮询宿主前台状态');
+  assert.ok(!goWindow.includes('standaloneWindowPinned') && !goWindow.includes('pin-toggle'), '图钉手动静止置顶已由宿主前台自动置顶取代');
+  assert.ok(goWindow.includes('scheduleStandaloneWindowSizeSave') && !goWindow.includes('__wddSetWindowMaximized'), '面板尺寸由系统缩放后防抖保存 不再同步最大化状态');
+  // 双窗口原生模型：面板窗口真实可缩放 机器人透明小窗只画机器人 不再用固定大窗加窗口区域模拟尺寸
+  assert.ok(/standaloneTitlebarButtonCount\s+= 2/.test(goWindow) && /standaloneMinHeight\s+= 460/.test(goWindow) && goWindow.includes('Width:  uint(panelWidth)') && goWindow.includes('Height: uint(panelHeight)') && goWindow.includes('Center: false'));
+  assert.ok(goWindow.includes('installStandaloneWindowHook'), '需要接管窗口过程处理拖动缩放 托盘 最小化与关闭');
+  assert.ok(!goWindow.includes('procSetWindowRgn') && !goWindow.includes('standaloneEnsureSurface') && !goWindow.includes('applyStandaloneWindowRegion') && goWindow.includes('func standalonePanelRectForRobot(') && goWindow.includes('func standalonePanelMinTrackSize('), '窗口尺寸由系统原生拖拽改变 展开位置按机器人位置计算');
+  // 悬浮机器人 宿主前台自动置顶与系统托盘的详细行为见 standalone-robot-tray.test.js 这里锁定启动器接线
+  assert.ok(goWindow.includes('standaloneRobotWindowSize  = 57') && goWindow.includes('procDwmEnableBlurBehindWindow') && goWindow.includes('wsExToolWindow') && goWindow.includes('setStandaloneToolWindow'));
+  assert.ok(goWindow.includes('case "expand":') && goWindow.includes('case "minimize", "collapse":') && goWindow.includes('wmSysCommand') && goWindow.includes('scMinimize'), '最小化与收起为悬浮机器人走同一路径');
+  assert.ok(goWindow.includes('func standaloneHostForeground(') && goWindow.includes('procSetTimer.Call') && goWindow.includes('wmTimer') && goWindow.includes('standaloneApplyPresence()'));
+  assert.ok(goWindow.includes('type notifyIconData struct') && goWindow.includes('procShellNotifyIconW.Call(nimAdd') && goWindow.includes('registerStandaloneTaskbarCreatedMessage') && goWindow.includes('TaskbarCreated'));
+  // 自绘标题栏：最小化即收起为悬浮机器人 与关闭两个按钮 标题栏与边缘由启动器按系统命中处理
   assert.ok(goWindow.includes('wmNcCalcSize') && goWindow.includes('wmNcHitTest'), '接管非客户区实现自绘标题栏');
   assert.ok(goWindow.includes('standaloneTitlebarHeight') && goWindow.includes('standaloneTitlebarButtonWidth'));
-  assert.ok(goWindow.includes('standaloneHitTest') && goWindow.includes('htCaption') && goWindow.includes('htTopLeft'), '标题栏拖动与边缘缩放交给系统');
+  assert.ok(goWindow.includes('func standalonePanelHitTest(') && goWindow.includes('return htCaption') && !goWindow.includes('standaloneHitTest('), '标题栏与四边四角缩放由启动器按坐标返回系统命中码');
   assert.ok(goWindow.includes('standaloneWindowAction') && goWindow.includes('wddWindowAction'), '页面标题栏按钮调用窗口操作');
-  assert.ok(goWindow.includes('pin-toggle') && goWindow.includes('hwndTopmost') && goWindow.includes('hwndNoTopmost'), '图钉按钮切换窗口置顶');
-  assert.ok(goWindow.includes('swMinimize') && goWindow.includes('swMaximize') && goWindow.includes('wmClose'), '最小化 最大化 关闭按钮可用');
-  // WebView 覆盖客户区时由页面拖动标题栏/边缘热区调用系统原生移动与缩放循环
-  assert.ok(goWindow.includes('startNativeWindowLoop') && goWindow.includes('procReleaseCapture') && goWindow.includes('wmNclButtonDown'), '通过 WM_NCLBUTTONDOWN 启动系统拖动与缩放');
-  assert.ok(goWindow.includes('case "drag":') && goWindow.includes('startNativeWindowLoop(hwnd, htCaption)'), '标题栏拖动走系统原生移动循环');
-  assert.ok(goWindow.includes('standaloneResizeHitCode') && goWindow.includes('resize-top-left') && goWindow.includes('htBottomRight'), '窗口边缘缩放走系统原生缩放循环');
-  assert.ok(goWindow.includes('standaloneWindowDispatch = w.Dispatch'), '窗口移动缩放循环派发回 UI 线程');
+  assert.ok(goWindow.includes('func startNativeWindowLoop(') && goWindow.includes('standaloneRobotPointerDown()') && goWindow.includes('standaloneRobotCaptionClick('), '页面按下后交给系统原生拖动循环 松手位移过小算单击');
+  assert.ok(goWindow.includes('style &^= wsMaximizeBox') && goWindow.includes('if command == scMaximize {'), '去掉最大化按钮 不响应最大化');
+  // 面板窗口真实可缩放：最小尺寸由 WM_GETMINMAXINFO 限制 缩放结束保存尺寸与位置
+  assert.ok(goWindow.includes('case wmGetMinMaxInfo:') && goWindow.includes('info.MinTrackSize.X = minW') && goWindow.includes('case wmExitSizeMove:') && goWindow.includes('saveStandaloneWindowSize(standaloneWindowProfile)'), '系统拖拽缩放限制最小尺寸 结束时保存宽高与位置');
+  assert.ok(goWindow.includes('standaloneUIDispatch = panelWV.Dispatch'), '页面脚本执行派发回 UI 线程');
   assert.ok(goWindow.includes('enablePerMonitorDPI') && goWindow.includes('SetProcessDpiAwarenessContext'), '进程需按显示器 DPI 感知 自适应缩放');
-  assert.ok(goWindow.includes('standaloneWindowBounds') && goWindow.includes('scaledStandaloneDimension') && goWindow.includes('primaryWorkArea'), '默认尺寸按系统缩放换算并按工作区收窄居中');
-  assert.ok(goWindow.includes('wmDpiChanged'), '跨屏 DPI 变化时按系统建议矩形重排');
+  assert.ok(goWindow.includes('standalonePanelSize') && goWindow.includes('standalonePanelRectForRobot') && goWindow.includes('scaledStandaloneDimension') && goWindow.includes('primaryWorkArea'), '面板宽度高度按记住的值换算 以机器人位置为基准展开');
+  assert.ok(goWindow.includes('standalonePanelRectForRobot(standaloneRobotRect, width, height, dpi, work, standaloneRobotDockSide())') && goWindow.includes('saveStandalonePanelPosition(standaloneWindowProfile, standalonePanelRect)'), '展开时机器人位置不变并记住面板位置');
+  assert.ok(goWindow.includes('if !ok || !prefs.RobotAutoDockSet {') && goWindow.includes('prefs.RobotAutoDockSet = true'), '自动贴边默认关闭 用户手动切换后记住');
+  assert.ok(goWindow.includes('wmDpiChanged'), '跨屏 DPI 变化时重算固定宽度与高度');
   // 窗口顶部标题栏跟随面板主题：深色主题不再保留浅色标题栏
   assert.ok(goWindow.includes('DwmSetWindowAttribute') && goWindow.includes('applyTitleBarTheme'), '原生窗口需按主题设置标题栏深浅色');
   assert.ok(goWindow.includes('dwmwaUseImmersiveDarkMode') && goWindow.includes('dwmwaCaptionColor'), '深色主题设置深色标题栏并染成主题色');
   assert.ok(goWindow.includes('hostDarkCaptionColor') && goWindow.includes('#1f1f1f'), '标题栏兜底颜色与宿主深色一致 不用纯黑');
-  assert.ok(goWindow.includes('systemUsesDarkApps'), '跟随系统主题时按系统深浅色设置标题栏');
-  assert.ok(goWindow.includes('/panel/theme') && goWindow.includes('watchWindowTheme'), '轮询主题接口 面板切换主题后标题栏同步变化');
-  assert.ok(goWindow.includes('applyTitleBarTheme(hwnd, initialTheme)'), '创建窗口时先应用当前主题再显示');
+  assert.ok(goWindow.includes('systemUsesDarkApps') && goWindow.includes('/panel/theme') && goWindow.includes('watchWindowTheme'), '跟随系统主题 轮询主题接口 面板切换主题后标题栏同步变化');
+  assert.ok(goWindow.includes('applyTitleBarTheme(panelHandle, initialTheme)'), '创建窗口时先应用当前主题再显示');
   assert.ok(goWindow.includes('procIsIconic') && goWindow.includes('procShowWindow.Call(hwnd, swRestore)'), '重复点击启动器只在窗口最小化时恢复 不改变最大化或调整过的窗口');
-  assert.ok(!goWindow.includes('--start-maximized'), '回退浏览器窗口不应强制最大化');
-  assert.ok(goWindow.includes('standaloneWindowWidth)+","+strconv.Itoa(standaloneWindowHeight)'), '回退浏览器窗口沿用同一默认尺寸');
+  assert.ok(!goWindow.includes('--start-maximized') && goWindow.includes('standaloneWindowWidth)+","+strconv.Itoa(standaloneWindowHeight)'), '回退浏览器窗口沿用同一默认尺寸 不强制最大化');
   // 依赖已 vendor 离线可构建 构建脚本使用模块模式与 vendor
   assert.ok(fs.existsSync(path.join(ROOT, 'windows-native', 'go.mod')) && fs.existsSync(path.join(ROOT, 'windows-native', 'vendor')));
-  const psBuild = fs.readFileSync(path.join(ROOT, 'build-windows-native.ps1'), 'utf8');
-  assert.ok(psBuild.includes('-mod=vendor'));
-  const shBuild = fs.readFileSync(path.join(ROOT, 'build-win-zip.sh'), 'utf8');
-  assert.ok(shBuild.includes('-mod=vendor'));
+  assert.ok(fs.readFileSync(path.join(ROOT, 'build-windows-native.ps1'), 'utf8').includes('-mod=vendor') && fs.readFileSync(path.join(ROOT, 'build-win-zip.sh'), 'utf8').includes('-mod=vendor'));
+  assert.ok(fs.existsSync(path.join(ROOT, 'windows-native', 'go.mod')) && fs.existsSync(path.join(ROOT, 'windows-native', 'vendor')));
 });
 
 test('启动器带动宿主客户端启动 且不阻塞独立应用窗口', () => {
@@ -341,7 +337,7 @@ test('独立应用已删除悬浮工具列 版本号显示在原生标题栏', (
   const inject = fs.readFileSync(path.join(ROOT, 'inject.js'), 'utf8');
   // 独立应用无法注入宿主：移除增强页签与依赖宿主页面的主题设置卡 灵感/快捷短语按钮
   assert.ok(inject.includes('CAPS.enhance === false || WDD_STANDALONE'));
-  assert.ok(inject.includes("'.wbs-fab-settings, #wbs-text-shadow-card, .wbs-usage-card, .wbs-message-usage-card'"));
+  assert.ok(inject.includes("themePane.querySelectorAll('#wbs-text-shadow-card, .wbs-usage-card, .wbs-message-usage-card')") && !inject.includes("'.wbs-fab-settings, #wbs-text-shadow-card"), '独立应用保留悬浮机器人外观设置卡');
   assert.ok(!inject.includes("'.wbs-fab-settings, .wbs-wallpaper-card,"), '独立应用毛玻璃需要恢复壁纸与设置卡');
   assert.ok(inject.includes('var wallpaperCard ='));
   // 独立应用登录统一走宿主登录页：单按钮 + 二次确认说明登录流程与效果
@@ -375,22 +371,20 @@ test('独立应用已删除悬浮工具列 版本号显示在原生标题栏', (
   assert.ok(!goWindow.includes('wddDockResize') && !goWindow.includes('dockCmd'));
   assert.ok(goWindow.includes('func fetchWindowVersion(') && goWindow.includes('/panel/version'), '原生标题栏显示版本号');
   assert.ok(goWindow.includes('windowTitle += " v" + version'));
-  // 独立窗口默认不置顶 由标题栏图钉按钮切换置顶 重复点击启动器按标题前缀找回已有窗口
-  assert.ok(goWindow.includes('hwndNoTopmost') && goWindow.includes('hwndTopmost'), '默认不置顶 图钉按钮切换置顶');
+  // 窗口置顶跟随宿主前台状态自动切换 重复点击启动器按标题前缀找回已有窗口
+  assert.ok(goWindow.includes('hwndNoTopmost') && goWindow.includes('hwndTopmost') && goWindow.includes('standaloneHostForeground'), '宿主前台时置顶 切走后取消置顶');
   assert.ok(goWindow.includes('func findStandaloneWindow(') && goWindow.includes('strings.HasPrefix(title, prefix+" v")'));
-  // 页面自绘标题栏：图钉在最小化左边 还有最大化与关闭 只在启动器内嵌窗口显示
+  // 页面自绘标题栏：最小化即收起为悬浮机器人 与关闭两个按钮 不再有最大化按钮
   const titleHtml = render();
   assert.ok(titleHtml.includes('id="wdd-titlebar"'));
-  assert.ok(titleHtml.includes('id="wdd-tb-pin"') && titleHtml.includes('id="wdd-tb-min"') && titleHtml.includes('id="wdd-tb-max"') && titleHtml.includes('id="wdd-tb-close"'));
-  assert.ok(titleHtml.indexOf('id="wdd-tb-pin"') < titleHtml.indexOf('id="wdd-tb-min"'), '图钉按钮位于最小化左边');
-  assert.ok(titleHtml.includes('#wdd-titlebar .wdd-tb-pin{color:var(--wb-color-text-tertiary') && titleHtml.includes('#wdd-titlebar .wdd-tb-pin:hover{color:var(--wb-color-text-primary'), '未置顶图钉用最弱文字色 悬停回到主文字色');
-  assert.ok(titleHtml.includes('#wdd-titlebar .wdd-tb-pin[aria-pressed="true"]{color:var(--wb-color-text-brand-default') && titleHtml.includes('#wdd-titlebar .wdd-tb-pin[aria-pressed="true"] svg{fill:currentColor}'), '置顶图钉用品牌色令牌并填充实心');
-  assert.ok(titleHtml.indexOf('.wdd-tb-pin:hover{color') < titleHtml.indexOf('.wdd-tb-pin[aria-pressed="true"]{color'), '置顶样式覆盖悬停样式');
-  assert.ok(titleHtml.includes('--wb-color-text-brand-default:#e6e6eb') && titleHtml.includes('--wb-color-text-brand-default:#33333a') && !titleHtml.includes('--wb-color-text-brand-default:#ffffff') && !titleHtml.includes('--wb-color-text-brand-default:#000000'), '默认置顶图钉为柔和灰白与炭黑 不用刺眼纯黑白');
-  assert.ok(titleHtml.includes('wddWindowAction') && titleHtml.includes('wdd-native-titlebar') && titleHtml.includes('top:36px !important;height:calc(100vh - 36px) !important'), '自绘标题栏占顶部 36px 面板内容随之下移');
-  // 标题栏拖动 双击最大化与窗口边缘缩放热区
-  assert.ok(titleHtml.includes("call('drag')") && titleHtml.includes("addEventListener('dblclick'") && titleHtml.includes('setPointerCapture') && titleHtml.includes('id="wdd-resize-handles"') && titleHtml.includes('data-resize="top-left"') && titleHtml.includes('data-resize="bottom-right"'));
-  assert.ok(titleHtml.includes("call('resize-' + dir)") && titleHtml.includes('wdd-window-maximized'));
+  assert.ok(titleHtml.includes('id="wdd-tb-min"') && titleHtml.includes('id="wdd-tb-close"') && !titleHtml.includes('wdd-tb-collapse'));
+  assert.ok(!titleHtml.includes('wdd-tb-max') && !titleHtml.includes('maximize-toggle'), '标题栏不再提供最大化按钮');
+  assert.ok(!titleHtml.includes('wdd-tb-pin') && !titleHtml.includes('pin-toggle'), '图钉手动静止置顶已被宿主前台自动置顶取代');
+  assert.ok(titleHtml.includes('title="最小化"') && titleHtml.includes('title="关闭"') && titleHtml.includes("call('minimize')") && !titleHtml.includes("call('hide-to-tray')"), '标题栏最小化按钮收起为悬浮机器人');
+  assert.ok(titleHtml.includes('html.wdd-native-titlebar body[data-wdd-standalone="1"] .wbs-root{top:36px !important;height:calc(100vh - 36px) !important}'), '面板内容铺满窗口 扣除 36px 自绘标题栏');
+  // 面板窗口是系统原生可缩放窗口：标题栏与边缘命中交由启动器处理 页面不再绘制缩放把手或用固定大窗模拟几何
+  assert.ok(titleHtml.includes('wddWindowAction') && titleHtml.includes('wdd-native-titlebar') && !titleHtml.includes('id="wdd-robot"') && !titleHtml.includes('wdd-resize-handles'), '面板页不再包含机器人小窗内容与页面缩放把手');
+  assert.ok(!titleHtml.includes('panel-drag-start') && !titleHtml.includes('panel-resize-start') && !titleHtml.includes('__wddSetGeometry') && !titleHtml.includes('wddGeometry'), '页面不再承担拖动缩放与几何计算');
   // 背景蒙版 / 背景毛玻璃设置行样式：标题说明与百分比一行 滑杆独占下一行 带填充进度
   const injectSrcForSlider = fs.readFileSync(path.join(ROOT, 'inject.js'), 'utf8');
   assert.ok(injectSrcForSlider.includes('wbs-mask-head') && injectSrcForSlider.includes('--wbs-slider-pct') && injectSrcForSlider.includes('::-webkit-slider-thumb') && injectSrcForSlider.includes('-webkit-appearance:none'));

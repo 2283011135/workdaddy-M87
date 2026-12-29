@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const test = require('node:test');
 const { writeSessionBusChanges, reconcileSessionMigrations } = require('../codebuddy-native');
 const { createCodeBuddyFiles } = require('../codebuddy-files');
+const { createMigration, withMigration } = require('../codebuddy-migration');
 const { createCodeBuddySessionStore } = require('../codebuddy-session-store');
 function fixture(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codedaddy-migration-'));
@@ -62,6 +63,274 @@ test('文件阶段批量失败在 catalog 写入前完整回滚', async (t) => {
   await assert.rejects(files.commit([change('one'), change('two')], async () => { throw new Error('must not write'); }));
   for (const id of ['one', 'two']) assert.equal(fs.existsSync(dirFor('old', id)), true, id);
   assert.equal(fs.existsSync(files.journalPath), false);
+});
+
+function conflictFixture(t) {
+  const fx = fixture(t);
+  const {dirFor, indexFor} = fx;
+  const target = dirFor('new', 'one');
+  const oldIndex = JSON.parse(fs.readFileSync(indexFor('old'),'utf8'));
+  oldIndex.conversations.unshift({id:'one', name:'updated source', type:'craft', pinned:true});
+  oldIndex.current = 'one';
+  fs.writeFileSync(indexFor('old'), JSON.stringify(oldIndex));
+  fs.mkdirSync(target, {recursive:true});
+  fs.writeFileSync(path.join(target, 'body.json'), 'target history');
+  const index = JSON.stringify({conversations:[{id:'one', name:'original target', localFlag:true}], current:'one'});
+  fs.writeFileSync(indexFor('new'), index);
+  const checkpoint = user => dirFor(user,'one').replace(path.sep+'history'+path.sep, path.sep+'check-point'+path.sep);
+  for (const user of ['old','new']) {
+    fs.mkdirSync(checkpoint(user), {recursive:true});
+    fs.writeFileSync(path.join(checkpoint(user),'checkpoint'), user);
+  }
+  const read = file => fs.readFileSync(file,'utf8');
+  const verifyOriginals = (committedIds = []) => {
+    const source = JSON.parse(read(indexFor('old')));
+    assert.equal(source.current, 'one');
+    assert.deepEqual(source.conversations, oldIndex.conversations.filter(item => !committedIds.includes(item.id)));
+    const restored = JSON.parse(read(indexFor('new')));
+    assert.deepEqual(restored.conversations.map(c=>c.id), ['one', ...committedIds]);
+    assert.deepEqual(restored.conversations[0], JSON.parse(index).conversations[0]);
+    assert.equal(restored.current, 'one');
+    assert.equal(read(path.join(target,'body.json')), 'target history');
+    assert.equal(JSON.parse(read(path.join(dirFor('old','one'),'body.json'))).owner, 'old');
+    for (const user of ['old','new']) assert.equal(read(path.join(checkpoint(user),'checkpoint')), user);
+  };
+  return {...fx, target, checkpoint, read, verifyOriginals};
+}
+
+test('共享池同名历史和检查点分别保留，迁回后原始归档不变', async t => {
+  const {files, root, change, target, checkpoint, read, dirFor} = conflictFixture(t);
+  let archive;
+  const options = {preserveConflicts:true, onArchive:dir => { archive=path.join(root,dir); }};
+  const changes = [change('one'),change('two')];
+  await files.commit(changes, async()=>({moved:2}), options);
+  assert.equal(path.dirname(archive),path.join(root,'.codedaddy-pool-conflicts'));
+  const {entries} = JSON.parse(read(path.join(archive,'manifest.json')));
+  const saved = file => {
+    const relative = path.relative(root,path.dirname(file)).split(path.sep).join('/');
+    const entry = entries.find(item=>item.target===relative);
+    assert.ok(entry && entry.slot.length<relative.length);
+    return path.join(archive,entry.slot,path.basename(file));
+  };
+  assert.equal(JSON.parse(read(path.join(target,'body.json'))).owner,'old');
+  assert.equal(read(path.join(checkpoint('new'),'checkpoint')),'old');
+  assert.equal(read(saved(path.join(checkpoint('new'),'checkpoint'))),'new');
+  assert.equal(read(saved(path.join(target,'body.json'))),'target history');
+  const entry = JSON.parse(read(path.join(path.dirname(target),'index.json'))).conversations.find(c=>c.id==='one');
+  assert.deepEqual([entry.name,entry.pinned,entry.localFlag],['updated source',true,true]);
+  await files.commit(changes.map(({id,before,after})=>({id,before:after,after:before})),async()=>({moved:2}), options);
+  assert.equal(read(saved(path.join(target,'body.json'))),'target history');
+  assert.ok(fs.existsSync(dirFor('old','one')));
+  assert.ok(!fs.existsSync(files.journalPath));
+});
+
+test('Windows 日志和索引短暂占用：只重试文件操作，每个会话合并记录目录计划', {skip:process.platform!=='win32'}, async t => {
+  const {files,change,dirFor,indexFor} = conflictFixture(t);
+  const originalRename = fs.renameSync, originalUnlink = fs.unlinkSync;
+  let journals = 0, writes = 0, locks = 0, removes = 0, indexes = 0;
+  const before = [], temps = new Set();
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    if (to === files.journalPath) {
+      if (journals === 1 && locks < 3) {
+        temps.add(from);
+        before.push(fs.readFileSync(to,'utf8'));
+        throw Object.assign(Error('locked'),{code:['EPERM','EACCES','EBUSY'][locks++]});
+      }
+      journals++;
+    }
+    if (to === indexFor('old') && indexes++ === 0) throw Object.assign(Error('locked'),{code:'EPERM'});
+    return originalRename(from,to);
+  });
+  t.mock.method(fs,'unlinkSync',file=>{
+    if (file===files.journalPath && removes++ === 0) throw Object.assign(Error('locked'),{code:'EPERM'});
+    return originalUnlink(file);
+  });
+  await files.commit([change('one')],async()=>{
+    writes++;
+    const record=JSON.parse(fs.readFileSync(files.journalPath,'utf8')).records[0];
+    assert.equal(record.moves.length,2);
+    return {changed:1};
+  },{preserveConflicts:true});
+  assert.deepEqual([writes,journals,locks,removes,indexes,temps.size,new Set(before).size],[1,3,3,2,2,1,1]);
+  assert.ok(fs.existsSync(dirFor('new','one')));
+  assert.ok(!fs.existsSync(files.journalPath));
+});
+
+test('Windows 持续占用日志：有界退出，回滚本批文件和索引，不提交本批数据库', {skip:process.platform!=='win32'}, async t => {
+  const {files,change,verifyOriginals} = conflictFixture(t);
+  const rename = fs.renameSync;
+  let attempts=0, writes=0, waited=0;
+  const migration = createMigration({now:()=>0,sleep:async ms=>{waited+=ms;}});
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    if (to===files.journalPath && JSON.parse(fs.readFileSync(from,'utf8')).records[1].targetPublished) {
+      attempts++;
+      throw Object.assign(Error('locked'),{code:'EPERM'});
+    }
+    return rename(from,to);
+  });
+  await assert.rejects(withMigration(()=>files.commit([change('one'),change('two')],async()=>{writes++;return {changed:2};},
+    {preserveConflicts:true}),migration), error=>error.code==='CODEBUDDY_MIGRATION_TIMEOUT' &&
+    error.cause.cause.code==='EPERM' && /迁移记录/.test(error.message));
+  assert.ok(attempts>1);
+  assert.equal(waited,30000);
+  assert.equal(writes,0);
+  verifyOriginals();
+  assert.deepEqual(fs.readdirSync(path.dirname(files.journalPath)),[]);
+});
+
+test('同名目录迁移写入失败或中断后，回滚保留双方文件及目标原有索引', async t => {
+  for (const immediate of [true,false]) {
+    const {files, change, verifyOriginals} = conflictFixture(t);
+    const reconcile = async () => [{id:'one',status:'not_committed'}];
+    await assert.rejects(files.commit([change('one')], async()=>{throw Error('offline');},
+      {preserveConflicts:true, reconcile:immediate ? reconcile : undefined}), immediate ? /offline/ : /迁移状态已保存/);
+    if (!immediate) await files.recoverMigrations(reconcile);
+    verifyOriginals();
+    assert.ok(!fs.existsSync(files.journalPath));
+  }
+});
+
+test('同名目录刚移到保留区即中断，重启核对后能恢复原目录', async t => {
+  const {root, files, change, verifyOriginals} = conflictFixture(t);
+  await assert.rejects(files.commit([change('one')], async()=>{throw Error('timeout');},
+    {preserveConflicts:true}), /迁移状态已保存/);
+  const journal = JSON.parse(fs.readFileSync(files.journalPath,'utf8'));
+  const move = journal.records[0].moves.at(-1);
+  fs.renameSync(path.join(root,move.target),path.join(root,move.source));
+  await files.recoverMigrations(async()=>[{id:'one',status:'not_committed'}]);
+  verifyOriginals();
+});
+
+test('丢失写响应后必须逐 ID 确认提交，不能重复写或误认其他会话', async t => {
+  for (const id of ['one','other']) {
+    const {files, change, dirFor} = fixture(t);
+    let writes = 0;
+    const result = files.commit([change('one')], async()=>{writes++;throw Error('lost');},
+      {reconcile:async()=>[{id,status:'committed'}]});
+    if (id === 'one') assert.equal((await result).moved,1);
+    else await assert.rejects(result,/迁移状态已保存/);
+    assert.equal(writes,1);
+    assert.equal(fs.existsSync(files.journalPath),id === 'other');
+    assert.ok(fs.existsSync(dirFor('new','one')));
+  }
+});
+
+test('纯迁移写入抛错或返回空响应时按实际归属结算，部分提交只恢复失败项', async t => {
+  for (const lost of ['throw', 'empty']) {
+    for (const partial of [false, true]) {
+      const {files, change, dirFor} = fixture(t);
+      let writes = 0;
+      const job = files.commit([change('one'), change('two')], async () => {
+        writes++;
+        if (lost === 'throw') throw Error('lost response');
+      }, {
+        reconcile: async records => records.map(({id}) => ({
+          id, status:partial && id === 'two' ? 'not_committed' : 'committed',
+        })),
+      });
+      if (partial) {
+        await assert.rejects(job, error => error.code === 'CODEBUDDY_MIGRATION_FAILED' &&
+          error.outcomes[0].status === 'committed' && error.outcomes[1].status === 'not_committed');
+      } else assert.equal((await job).moved, 2);
+      assert.equal(writes, 1);
+      assert.ok(fs.existsSync(dirFor('new','one')));
+      assert.ok(fs.existsSync(dirFor(partial ? 'old' : 'new','two')));
+      assert.ok(!fs.existsSync(files.journalPath));
+    }
+  }
+});
+
+test('旧日志目录回滚覆盖已恢复、原地未动、目标冲突和两端缺失', async t => {
+  for (const scenario of ['restored','untouched','conflict','missing','missing-archive','missing-source','moved']) {
+    const {files,root,dirFor,change} = fixture(t);
+    const before = dirFor('old','one'), after = dirFor('new','one');
+    const relative = dir => path.relative(root,dir).split(path.sep).join('/');
+    const move = {source:relative(before), target:relative(after), moved:true};
+    const displaced = '.codedaddy-pool-conflicts/old-version/' + relative(after);
+    if (['restored','missing-archive','missing-source'].includes(scenario)) move.displaced = displaced;
+    fs.mkdirSync(path.dirname(after), {recursive:true});
+    if (['conflict','restored','missing-source'].includes(scenario)) fs.mkdirSync(after);
+    if (['missing','missing-source'].includes(scenario)) fs.renameSync(before, path.join(root,'elsewhere'));
+    if (scenario === 'moved') fs.renameSync(before,after);
+    fs.mkdirSync(path.dirname(files.journalPath),{recursive:true});
+    const record = {...change('one'), moves:[move], outcome:'not_committed'};
+    fs.writeFileSync(files.journalPath,JSON.stringify({version:1, records:[record]}));
+    if (['restored','untouched','moved'].includes(scenario)) {
+      await files.recoverMigrations();
+      assert.equal(fs.existsSync(files.journalPath),false);
+      assert.ok(fs.existsSync(path.join(before,'body.json')));
+      assert.equal(fs.existsSync(after),scenario==='restored');
+    } else {
+      await assert.rejects(files.recoverMigrations(),{code:'CODEBUDDY_MIGRATION_RECOVERY_REQUIRED'});
+      assert.ok(fs.existsSync(files.journalPath),scenario);
+    }
+  }
+});
+
+test('创建临时日志时短暂占用可重试，永久错误保留原始原因并停止写入', async t => {
+  const {files,change} = fixture(t);
+  const original = fs.openSync;
+  const denied = Object.assign(new Error('disk full'), {code:'ENOSPC'});
+  let failures = 0, writes = 0;
+  const delays = [];
+  const migration = createMigration({platform:'win32', now:()=>0, sleep:async ms=>delays.push(ms)});
+  t.mock.method(fs,'openSync',(file,...args)=>{
+    if (String(file).startsWith(files.journalPath + '.')) {
+      if (++failures <= 2) throw Object.assign(Error('busy'),{code:'EPERM'});
+      throw denied;
+    }
+    return original(file,...args);
+  });
+  await assert.rejects(withMigration(()=>files.commit([change('one')],async()=>{writes++;}),migration),
+    error=>error.cause === denied && error.code==='ENOSPC' && error.message.includes('disk full'));
+  assert.equal(denied.message,'disk full');
+  assert.deepEqual(delays,[25,50]);
+  assert.equal(writes,0);
+  assert.deepEqual(fs.readdirSync(path.dirname(files.journalPath)),[]);
+});
+
+test('多批迁移共用累计 30 秒预算，等待异步退避，后续新迁移独立计时', async t => {
+  const {files,change,dirFor} = fixture(t);
+  const delays = [];
+  const migration = createMigration({platform:'win32', now:()=>0, sleep:async ms=>{
+    delays.push(ms);
+    assert.equal(migration.snapshot().waitingFor,'file');
+    await new Promise(resolve=>setImmediate(resolve));
+  }});
+  const original = fs.renameSync;
+  let attempts=0, writes=0, yielded=false;
+  setImmediate(()=>{yielded=true;});
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    if ((to===dirFor('new','one') && attempts++<7) || to===dirFor('new','two')) {
+      throw Object.assign(Error('locked'),{code:'EPERM'});
+    }
+    return original(from,to);
+  });
+  await withMigration(async()=>{
+    const save = async()=>{writes++; return {changed:1};};
+    await files.commit([change('one')], save);
+    assert.ok(yielded);
+    assert.deepEqual(delays,[25,50,100,200,400,800,1000]);
+    await assert.rejects(files.commit([change('two')],save),{code:'CODEBUDDY_MIGRATION_TIMEOUT'});
+  },migration);
+  assert.equal(writes,1);
+  assert.equal(Math.max(...delays),1000);
+  assert.equal(delays.reduce((a,b)=>a+b,0),30000);
+  assert.equal(migration.snapshot().waitedMs,30000);
+  assert.equal(createMigration().snapshot().waitedMs,0);
+  assert.ok(fs.existsSync(dirFor('new','one')));
+  assert.ok(fs.existsSync(dirFor('old','two')));
+});
+
+test('同名文件遇到空写响应先保留日志，核对后只回滚未提交项', async t => {
+  const {files, change, dirFor, verifyOriginals} = conflictFixture(t);
+  await assert.rejects(files.commit([change('one'),change('two')], async()=>undefined,
+    {preserveConflicts:true}), /迁移状态已保存/);
+  assert.ok(files.inspectMigration().recoveryRequired);
+  await files.recoverMigrations(async()=>[{id:'one',status:'not_committed'},{id:'two',status:'committed'}]);
+  verifyOriginals(['two']);
+  assert.ok(fs.existsSync(dirFor('new','two')));
+  assert.ok(!fs.existsSync(files.journalPath));
 });
 test('CDP 超时不盲目回滚，恢复已提交数据且不重复搬移', async (t) => {
   const { files, change, dirFor } = fixture(t), timeout = async () => { throw new Error('CodeBuddy 主进程请求超时'); }, recoveryRequired = (error) => error.code === 'CODEBUDDY_MIGRATION_RECOVERY_REQUIRED';

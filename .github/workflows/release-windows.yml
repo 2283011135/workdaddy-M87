@@ -927,8 +927,9 @@ jobs:
         env:
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
-          # 版本说明约定放在 docs/releases/v<版本>.md：一级标题为版本号，其下依次且
-          # 仅含「更新」「修复」两个二级板块，内容只写本次变更。格式由 release-notes.js
+          # 版本说明约定放在 docs/releases/v<版本>.md：一级标题为版本号，其下依次为
+          # 「适配版本」（v5.2.0.24 起必填，写明适配的对应版本）、「更新」「修复」二级
+          # 板块，可在最后附加「安全警告」，内容只写本次变更。格式由 release-notes.js
           # 校验，不合规即中止发布；存在且合规时作为 Release 正文，缺失或空白时回退到
           # GitHub 自动生成的说明。Gitee 发行版沿用 GitHub 正文。
           $bodyPath = (node scripts/release-notes.js --version $env:VERSION | Out-String).Trim()

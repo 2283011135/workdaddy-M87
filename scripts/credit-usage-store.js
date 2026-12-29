@@ -235,16 +235,20 @@ function createCreditUsageStore(options = {}) {
     }
   }
 
-  async function saveHistoryUsage({ uid, records, from, to, syncedAt }) {
+  async function saveHistoryUsage({ uid, records, from, to, syncedAt, markThrough }) {
     await initialize();
     const accountUid = validIdentity(uid, 'uid');
     const start = localDayRange(validDate(from)).start;
     const end = localDayRange(validDate(to)).start;
-    if (start > end || end - start > 90 * 86400000) throw new Error('用量日期范围无效');
+    if (start > end || end - start > 365 * 86400000) throw new Error('用量日期范围无效');
     if (!Number.isSafeInteger(syncedAt) || syncedAt < 0) throw new Error('同步时间无效');
     await saveRecords(accountUid, records);
+    // markThrough 用于限制 credit_history_days 完成标记的截止自然日：当天仍在产生请求，
+    // 只能写入请求明细行，不能把当天标成「明细已完整同步」，否则后续增量不再拉当天。
+    const markEnd = markThrough === undefined ? end : localDayRange(validDate(markThrough)).start;
+    const markerEnd = Math.min(end, markEnd);
     const days = [];
-    for (const date = new Date(start); date.getTime() <= end; date.setDate(date.getDate() + 1)) {
+    for (const date = new Date(start); date.getTime() <= markerEnd; date.setDate(date.getDate() + 1)) {
       const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
       days.push({ sql: `INSERT INTO credit_history_days (profile_id, uid, usage_date, synced_at)
         VALUES (?, ?, ?, ?) ON CONFLICT(profile_id, uid, usage_date) DO UPDATE SET synced_at = excluded.synced_at`,
@@ -340,6 +344,42 @@ function createCreditUsageStore(options = {}) {
       result.set(key, item);
     }
     return Array.from(result.values()).sort((a, b) => a.date.localeCompare(b.date) || a.uid.localeCompare(b.uid));
+  }
+
+  // 读取时间窗内的请求级明细（供用量洞察的小时节律与会话关联使用，只读不删历史）。
+  async function listRequestRows(uids, fromTime, toTime) {
+    await initialize();
+    const accountUids = Array.from(new Set((Array.isArray(uids) ? uids : []).map((uid) => validIdentity(uid, 'uid'))));
+    if (!accountUids.length) return [];
+    const start = Number(fromTime);
+    const end = Number(toTime);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) throw new Error('用量时间范围无效');
+    const placeholders = accountUids.map(() => '?').join(',');
+    return db.all(
+      `SELECT uid, request_id AS requestId, request_time AS requestTime, usage_date AS usageDate,
+              credit, model, client, agent_purpose AS agentPurpose
+       FROM credit_usage_records
+       WHERE profile_id = ? AND request_time >= ? AND request_time < ? AND uid IN (${placeholders})
+       ORDER BY request_time ASC`,
+      [profileId, start, end, ...accountUids]
+    );
+  }
+
+  // credit_history_days 已确认完整拉取的自然日集合，键为 uid:YYYY-MM-DD。
+  async function listSyncedDayKeys(uids, fromDate, toDate) {
+    await initialize();
+    const accountUids = Array.from(new Set((Array.isArray(uids) ? uids : []).map((uid) => validIdentity(uid, 'uid'))));
+    if (!accountUids.length) return new Set();
+    const from = validDate(fromDate);
+    const to = validDate(toDate);
+    if (from > to) throw new Error('用量日期范围无效');
+    const placeholders = accountUids.map(() => '?').join(',');
+    const rows = await db.all(
+      `SELECT uid, usage_date FROM credit_history_days
+       WHERE profile_id = ? AND usage_date >= ? AND usage_date <= ? AND uid IN (${placeholders})`,
+      [profileId, from, to, ...accountUids]
+    );
+    return new Set(rows.map((row) => String(row.uid) + ':' + String(row.usage_date)));
   }
 
   // ---- 请求级真实归属 ----
@@ -941,6 +981,8 @@ function createCreditUsageStore(options = {}) {
   return {
     dailyUsageForUid,
     listDailyUsageRange,
+    listRequestRows,
+    listSyncedDayKeys,
     listModelUsage,
     listModelCreditTotals,
     listModelCreditSamples,

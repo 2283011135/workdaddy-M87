@@ -149,3 +149,31 @@ test('CodeDaddy 假退出：先隐藏旧窗口再退出原生登录态 紧接着
   assert.match(nativeSource, /setWindowsVisible\(visible\)[\s\S]{0,900}w\.minimize\(\)/, '最小化旧窗口 不能用 hide 隐藏全部窗口会触发客户端退出');
   assert.doesNotMatch(nativeSource.slice(nativeSource.indexOf('async function setWindowsVisible'), nativeSource.indexOf('async function call(')), /w\.hide\(\)/, '不能用 hide 隐藏全部窗口');
 });
+
+test('原生会话读取只重试两次并计入当前迁移预算，其他错误立即返回', async () => {
+  const {readSessionItemsWithRetry} = require('../codebuddy-native');
+  const {createMigration, withMigration} = require('../codebuddy-migration');
+  const delays = [];
+  const migration = createMigration({now:()=>0, sleep:async ms=>delays.push(ms)});
+  const transient = Object.assign(Error('temporary'), {code:'CODEBUDDY_SESSION_EXCEPTION'});
+  await withMigration(async () => {
+    let calls = 0;
+    assert.equal(await readSessionItemsWithRetry(async () => {
+      if (++calls < 3) throw transient;
+      return 'ok';
+    }), 'ok');
+    assert.equal(calls,3);
+    await assert.rejects(readSessionItemsWithRetry(async () => {
+      calls++;
+      throw transient;
+    }), /temporary/);
+    assert.equal(calls,6);
+    await assert.rejects(readSessionItemsWithRetry(async () => {
+      calls++;
+      throw Error('permanent');
+    }), /permanent/);
+    assert.equal(calls,7);
+  },migration);
+  assert.deepEqual(delays,[200,400,200,400]);
+  assert.equal(migration.snapshot().waitedMs,1200);
+});

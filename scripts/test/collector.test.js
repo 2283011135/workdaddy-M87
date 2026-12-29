@@ -1,5 +1,5 @@
 'use strict';
-// 匿名使用统计接收端：幂等写入、按产品独立去重、页签与功能排行、留存口径与管理员鉴权。
+// 匿名使用统计接收端：幂等写入、按产品独立去重、功能排行、留存口径、旧客户端兼容与管理员鉴权。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -67,8 +67,7 @@ function request(base, pathname, options = {}) {
 
 function payload(id, product, days, extra = {}) {
   return {
-    v: 1, id, product, version: '5.2.0.21', platform: 'win32', arch: 'x64',
-    osRelease: '10.0.26100', mode: 'standalone', locale: 'zh', theme: 'nebula', days, ...extra,
+    v: 1, id, product, version: '5.2.0.23', platform: 'win32', arch: 'x64', days, ...extra,
   };
 }
 
@@ -87,44 +86,63 @@ async function stats(base, query = '') {
 test('同一安装重复上报与重装只计一个用户 计数取最大值不叠加', async (t) => {
   const { base, clock } = await startCollector(t);
   const first = payload(UUID_A, 'workbuddy-cn', {
-    '2026-12-26': { active: 1, tabs: { account: 2, sessions: 1 }, features: { account_switch: 1 } },
-    '2026-12-27': { active: 1, tabs: { account: 3 } },
+    '2026-12-26': { active: 1, features: { account_switch: 1 } },
+    '2026-12-27': { active: 1 },
   });
   await ingest(base, first);
   await ingest(base, first); // 网络重试重复提交
   await ingest(base, payload(UUID_A, 'workbuddy-cn', {
-    '2026-12-26': { active: 1, tabs: { account: 2, sessions: 1 }, features: { account_switch: 1 } },
-    '2026-12-27': { active: 1, tabs: { account: 5 } },
+    '2026-12-26': { features: { account_switch: 1 } },
+    '2026-12-27': { active: 1, features: { token_stats: 2 } },
   }));
   let data = await stats(base, '?days=7&product=all');
   assert.equal(data.totals.users, 1);
   assert.equal(data.totals.activeToday, 1);
   assert.equal(data.totals.wau, 1);
   assert.equal(data.totals.new7, 1);
-  const accountTab = data.tabs.find((item) => item.name === 'account');
-  assert.equal(accountTab.clicks, 7);
-  assert.equal(accountTab.users, 1);
+  assert.equal(data.tabs, undefined, '页签点击不再返回');
   assert.equal(data.features.find((item) => item.name === 'account_switch').clicks, 1);
+  assert.equal(data.features.find((item) => item.name === 'token_stats').clicks, 2);
+  assert.equal(data.features.find((item) => item.name === 'token_stats').users, 1);
   assert.equal(data.daily.find((item) => item.day === '2026-12-26').newUsers, 1);
   assert.equal(data.daily.find((item) => item.day === '2026-12-27').total, 1);
 
   // 卸载重装：新版本、新数据目录，但沿用同一安装标识，用户数保持 1。
   clock.now = Date.parse('2026-12-28T02:00:00Z');
-  await ingest(base, payload(UUID_A, 'workbuddy-cn', { '2026-12-28': { active: 1, tabs: { about: 1 } } }, { version: '5.2.0.22' }));
+  await ingest(base, payload(UUID_A, 'workbuddy-cn', { '2026-12-28': { active: 1 } }, { version: '5.2.0.24' }));
   data = await stats(base, '?days=30');
   assert.equal(data.totals.users, 1);
-  assert.equal(data.meta.versions[0].name, '5.2.0.22');
+  assert.equal(data.meta.versions[0].name, '5.2.0.24');
+  assert.deepEqual(Object.keys(data.meta).sort(), ['platforms', 'versions'], '不再返回语言主题运行模式分布');
   assert.equal(data.daily.find((item) => item.day === '2026-12-28').total, 1);
-  // 首次出现日期不被重装刷新。
-  const collectorData = await stats(base, '?days=30');
-  assert.equal(collectorData.products[0].users, 1);
+  assert.equal(data.products[0].users, 1);
+});
+
+test('旧客户端继续发页签与偏好字段 服务端接受但忽略', async (t) => {
+  const { base } = await startCollector(t);
+  const legacy = {
+    v: 1, id: UUID_A, product: 'workbuddy-cn', version: '5.2.0.23', platform: 'win32', arch: 'x64',
+    osRelease: '10.0.26100', mode: 'standalone', locale: 'en', theme: 'nebula',
+    days: {
+      '2026-12-27': {
+        active: 1, tabs: { account: 4, sessions: 2 }, features: { token_stats: 1 },
+        meta: { locale: 'en', theme: 'nebula' },
+      },
+    },
+  };
+  await ingest(base, legacy);
+  const data = await stats(base, '?days=7');
+  assert.equal(data.totals.users, 1);
+  assert.equal(data.tabs, undefined);
+  assert.equal(data.features.find((item) => item.name === 'token_stats').clicks, 1);
+  assert.equal(data.features.some((item) => item.name === 'account'), false);
 });
 
 test('四个产品各自独立统计 同一安装标识跨产品按产品分别计数', async (t) => {
   const { base } = await startCollector(t);
-  await ingest(base, payload(UUID_A, 'workbuddy-cn', { '2026-12-27': { active: 1, tabs: { account: 2 } } }));
-  await ingest(base, payload(UUID_A, 'workbuddy-ai', { '2026-12-27': { active: 1, tabs: { sessions: 1 } } }));
-  await ingest(base, payload(UUID_B, 'workbuddy-ai', { '2026-12-27': { active: 1, tabs: { sessions: 4 } } }));
+  await ingest(base, payload(UUID_A, 'workbuddy-cn', { '2026-12-27': { active: 1, features: { token_stats: 2 } } }));
+  await ingest(base, payload(UUID_A, 'workbuddy-ai', { '2026-12-27': { active: 1, features: { session_search: 1 } } }));
+  await ingest(base, payload(UUID_B, 'workbuddy-ai', { '2026-12-27': { active: 1, features: { session_search: 3 } } }));
   await ingest(base, payload(UUID_C, 'codebuddy-cn', { '2026-12-27': { active: 1, features: { session_copy: 2 } } }));
 
   const all = await stats(base, '?days=7&product=all');
@@ -134,19 +152,18 @@ test('四个产品各自独立统计 同一安装标识跨产品按产品分别�
   assert.equal(byProduct['workbuddy-ai'].users, 2);
   assert.equal(byProduct['codebuddy-cn'].users, 1);
   assert.equal(byProduct['codebuddy-intl'].users, 0);
-  assert.equal(all.tabs.find((item) => item.name === 'sessions').clicks, 5);
-  assert.equal(all.tabs.find((item) => item.name === 'sessions').users, 2);
+  assert.equal(all.features.find((item) => item.name === 'session_search').clicks, 4);
+  assert.equal(all.features.find((item) => item.name === 'session_search').users, 2);
 
   const ai = await stats(base, '?days=7&product=workbuddy-ai');
   assert.equal(ai.totals.users, 2);
   assert.deepEqual(ai.products.map((row) => row.product), ['workbuddy-ai']);
-  assert.equal(ai.tabs.find((item) => item.name === 'sessions').clicks, 5);
-  assert.equal(ai.tabs.some((item) => item.name === 'account'), false);
-  assert.equal(ai.features.length, 0);
+  assert.equal(ai.features.find((item) => item.name === 'session_search').clicks, 4);
+  assert.equal(ai.features.some((item) => item.name === 'token_stats'), false);
   assert.equal(ai.daily[ai.daily.length - 1].total, 2);
 });
 
-test('未知页签与功能名被丢弃 非法载荷返回 400', async (t) => {
+test('未知功能名被丢弃 非法载荷返回 400', async (t) => {
   const { base } = await startCollector(t);
   await ingest(base, payload(UUID_A, 'workbuddy-cn', {
     '2026-12-27': {
@@ -156,8 +173,8 @@ test('未知页签与功能名被丢弃 非法载荷返回 400', async (t) => {
     },
   }));
   const data = await stats(base, '?days=7');
-  assert.deepEqual(data.tabs.map((item) => item.name), ['account']);
   assert.deepEqual(data.features.map((item) => item.name), ['language_switch']);
+  assert.equal(data.tabs, undefined);
 
   const badCases = [
     { ...payload('not-a-uuid', 'workbuddy-cn', { '2026-12-27': { active: 1 } }) },
@@ -300,7 +317,7 @@ test('并发上报合并事务写入 不丢数据也不阻塞', async (t) => {
       const id = '00000000-0000-4000-8000-' + String(offset + position).padStart(12, '0');
       return request(base, '/v1/events', {
         method: 'POST',
-        body: payload(id, 'workbuddy-cn', { '2026-12-27': { active: 1, tabs: { account: 1 } } }),
+        body: payload(id, 'workbuddy-cn', { '2026-12-27': { active: 1, features: { token_stats: 1 } } }),
       });
     })));
   }
@@ -308,7 +325,7 @@ test('并发上报合并事务写入 不丢数据也不阻塞', async (t) => {
   const data = await stats(base, '?days=7');
   assert.equal(data.totals.users, total);
   assert.equal(data.totals.activeToday, total);
-  assert.equal(data.tabs.find((item) => item.name === 'account').clicks, total);
+  assert.equal(data.features.find((item) => item.name === 'token_stats').clicks, total);
 });
 
 test('声明超长请求体直接拒绝 不读取正文', async (t) => {
@@ -322,13 +339,13 @@ test('声明超长请求体直接拒绝 不读取正文', async (t) => {
   assert.equal(response.status, 413);
 });
 
-test('看板标签覆盖全部页签与功能 反向代理子路径末尾斜杠已处理', { skip: hasDashboard ? false : '看板页面未入库' }, () => {
+test('看板标签覆盖全部功能 不再展示页签点击 子路径末尾斜杠已处理', { skip: hasDashboard ? false : '看板页面未入库' }, () => {
   const html = fs.readFileSync(DASHBOARD_PATH, 'utf8');
   const collector = require('../../collector/server.js');
-  const tabBlock = /var TAB_NAMES = \{([\s\S]*?)\};/.exec(html);
   const featureBlock = /var FEATURE_NAMES = \{([\s\S]*?)\};/.exec(html);
-  assert.ok(tabBlock && featureBlock, '看板必须定义页签与功能标签');
-  for (const tab of collector.TABS) assert.ok(tabBlock[1].includes(tab + ':'), '缺少页签标签 ' + tab);
+  assert.ok(featureBlock, '看板必须定义功能标签');
   for (const feature of collector.FEATURES) assert.ok(featureBlock[1].includes(feature + ':'), '缺少功能标签 ' + feature);
+  assert.equal(/var TAB_NAMES/.test(html), false, '页签标签已移除');
+  assert.equal(html.includes('页签点击'), false, '看板不再展示页签点击');
   assert.ok(html.includes("replace(/\\/+$/, '')"), '子路径部署必须去掉末尾斜杠再拼接接口');
 });

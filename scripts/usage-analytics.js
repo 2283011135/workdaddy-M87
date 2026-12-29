@@ -1,8 +1,9 @@
 'use strict';
 
-// 匿名使用统计（客户端）：只上报匿名安装标识、产品版本、页签点击与功能使用次数。
+// 匿名使用统计（客户端）：只上报匿名安装标识、产品版本、平台架构、每日活跃与功能使用次数。
 // 不上报账号、会话、提示词、路径或任何文件内容；关于页有总开关，关闭后立即停止上传并清空待发队列。
-// 计数按天累计保存，服务端对同一天同一项取最大值（幂等），断网重试或同一天再次上报都不会重复计数。
+// 计数按天累计保存在内存中并防抖落盘；上传只发送自上次确认后有变化的字段，服务端对同一天同一项取最大值（幂等）。
+// 首次安装启动后立即注册上报（0–3 秒抖动）；之后同一安装两次上传至少间隔 30 分钟并加 ±20% 抖动。
 // 唯一用户按 (product, id) 去重；安装标识保存在应用数据目录之外，卸载重装后保持不变。
 
 const fs = require('fs');
@@ -17,13 +18,17 @@ const SCHEMA_VERSION = 1;
 const DAY_MS = 24 * 3600 * 1000;
 const KEEP_DAYS = 14;
 const REQUEST_TIMEOUT_MS = 10000;
-// 合并上报窗口与最小发送间隔：同一用户最多每 10 分钟发一次，后台周期检查只补发未上报的变化，
+// 合并上报窗口与最小发送间隔：首次变化 30 秒内发一次，之后同一安装至少间隔 30 分钟并加 ±20% 抖动，
 // 避免上万用户同时在线时每个点击都触发一次请求。
 const FLUSH_DEBOUNCE_MS = 30000;
-const MIN_SEND_INTERVAL_MS = 10 * 60 * 1000;
+const MIN_SEND_INTERVAL_MS = 30 * 60 * 1000;
+const MIN_SEND_JITTER_RATIO = 0.2;
+// 全新安装首次启动后 0–3 秒内立即上报安装标识与当天活跃，不依赖面板打开或任何功能使用。
+const INSTALL_FLUSH_JITTER_MS = 3000;
 const STARTUP_FLUSH_DELAY_MS = 5000;
 const STARTUP_JITTER_MS = 40000;
 const PERIODIC_FLUSH_MS = 30 * 60 * 1000;
+const PERSIST_DEBOUNCE_MS = 1000;
 const RETRY_BASE_MS = 5 * 60 * 1000;
 const RETRY_MAX_MS = 60 * 60 * 1000;
 const RETRY_JITTER_RATIO = 0.2;
@@ -37,19 +42,19 @@ const PINNED_HOST = '140.143.246.193';
 const PINNED_CA_FILE = path.join(__dirname, 'usage-collector-ca.pem');
 
 const PRODUCTS = Object.freeze(['workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl']);
-const TABS = Object.freeze(['account', 'theme', 'sessions', 'automations', 'pc', 'about']);
 // 功能名白名单：客户端只发这些稳定短名，服务端也只接受这些名字。
 const FEATURES = Object.freeze([
   'account_switch', 'account_login', 'account_export', 'account_import', 'session_copy',
   'session_delete', 'session_export', 'session_import', 'session_dedupe', 'session_pool',
-  'session_sync', 'session_search', 'automation_run', 'automation_save', 'automation_import',
-  'automation_export', 'theme_apply', 'wallpaper_set', 'language_switch', 'storage_cleanup',
-  'update_install', 'sleep_mode', 'growth_claim',
+  'session_sync', 'session_search', 'session_restore', 'session_cleanup',
+  'automation_run', 'automation_save', 'automation_import', 'automation_export',
+  'theme_apply', 'theme_save', 'wallpaper_set', 'wallpaper_rotation', 'language_switch',
+  'storage_cleanup', 'update_install', 'sleep_mode', 'growth_claim',
+  'token_stats', 'usage_export', 'auto_renew',
 ]);
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const THEME_PATTERN = /^[a-z0-9_-]{1,24}$/i;
 
 function usageDay(time) {
   return new Date(Number(time) + 8 * 3600000).toISOString().slice(0, 10);
@@ -153,14 +158,19 @@ function readOrCreateClientId(options = {}) {
   return { id: generated, persistent: false, created: true };
 }
 
+let pinnedCaCache = null;
+let pinnedCaLoaded = false;
 function pinnedCaFor(hostname) {
   if (String(hostname || '').toLowerCase() !== PINNED_HOST) return undefined;
+  if (pinnedCaLoaded) return pinnedCaCache;
+  pinnedCaLoaded = true;
   try {
     const pem = fs.readFileSync(PINNED_CA_FILE, 'utf8');
-    return /-----BEGIN CERTIFICATE-----/.test(pem) ? pem : undefined;
+    pinnedCaCache = /-----BEGIN CERTIFICATE-----/.test(pem) ? pem : undefined;
   } catch (_) {
-    return undefined;
+    pinnedCaCache = undefined;
   }
+  return pinnedCaCache;
 }
 
 function postUsage(endpoint, payload) {
@@ -225,35 +235,38 @@ function cleanCounterMap(value, allowlist) {
   return out;
 }
 
-function sanitizeState(raw) {
-  const state = { v: SCHEMA_VERSION, days: {}, lastSentAt: 0, lastSentDay: '', retryDelayMs: 0, retryAt: 0, lastMeta: {}, dirty: false };
-  if (!raw || typeof raw !== 'object') return state;
-  if (Number.isFinite(Number(raw.lastSentAt))) state.lastSentAt = Number(raw.lastSentAt);
-  if (DAY_PATTERN.test(String(raw.lastSentDay || ''))) state.lastSentDay = String(raw.lastSentDay);
-  if (Number.isFinite(Number(raw.retryDelayMs))) state.retryDelayMs = Math.max(0, Number(raw.retryDelayMs));
-  if (Number.isFinite(Number(raw.retryAt))) state.retryAt = Math.max(0, Number(raw.retryAt));
-  if (raw.lastMeta && typeof raw.lastMeta === 'object') {
-    if (raw.lastMeta.locale === 'en' || raw.lastMeta.locale === 'zh') state.lastMeta.locale = raw.lastMeta.locale;
-    if (THEME_PATTERN.test(String(raw.lastMeta.theme || ''))) state.lastMeta.theme = String(raw.lastMeta.theme).toLowerCase();
-  }
-  if (!raw.days || typeof raw.days !== 'object' || Array.isArray(raw.days)) return state;
-  for (const [day, bucket] of Object.entries(raw.days)) {
+function cleanDayMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [day, bucket] of Object.entries(raw)) {
     if (!DAY_PATTERN.test(day) || !bucket || typeof bucket !== 'object') continue;
-    const tabs = cleanCounterMap(bucket.tabs, TABS);
     const features = cleanCounterMap(bucket.features, FEATURES);
     const active = bucket.active ? 1 : 0;
-    if (!active && !Object.keys(tabs).length && !Object.keys(features).length) continue;
-    const entry = { active: 1, tabs, features };
-    if (bucket.meta && typeof bucket.meta === 'object') {
-      const meta = {};
-      if (bucket.meta.locale === 'en' || bucket.meta.locale === 'zh') meta.locale = bucket.meta.locale;
-      if (THEME_PATTERN.test(String(bucket.meta.theme || ''))) meta.theme = String(bucket.meta.theme).toLowerCase();
-      if (Object.keys(meta).length) entry.meta = meta;
-    }
-    state.days[day] = entry;
+    if (!active && !Object.keys(features).length) continue;
+    const entry = {};
+    if (active) entry.active = 1;
+    if (Object.keys(features).length) entry.features = features;
+    out[day] = entry;
   }
-  // 旧版状态没有 dirty 字段：还有待发日期时视为未上报，升级后立即补发一次。
-  if (raw.dirty === true || (raw.dirty === undefined && Object.keys(state.days).length > 0)) state.dirty = true;
+  return out;
+}
+
+function sanitizeState(raw) {
+  const state = {
+    v: SCHEMA_VERSION, days: {}, acked: {}, registered: false, blocked: false,
+    lastSentAt: 0, nextSendAt: 0, retryDelayMs: 0, retryAt: 0,
+  };
+  if (!raw || typeof raw !== 'object') return state;
+  if (Number.isFinite(Number(raw.lastSentAt))) state.lastSentAt = Number(raw.lastSentAt);
+  if (Number.isFinite(Number(raw.nextSendAt))) state.nextSendAt = Math.max(0, Number(raw.nextSendAt));
+  if (Number.isFinite(Number(raw.retryDelayMs))) state.retryDelayMs = Math.max(0, Number(raw.retryDelayMs));
+  if (Number.isFinite(Number(raw.retryAt))) state.retryAt = Math.max(0, Number(raw.retryAt));
+  state.blocked = raw.blocked === true;
+  state.days = cleanDayMap(raw.days);
+  state.acked = cleanDayMap(raw.acked);
+  // 旧版状态没有 registered 字段：有历史计数或发送记录的老用户视为已注册，升级不触发立即上报。
+  state.registered = raw.registered === true || Object.keys(state.days).length > 0 ||
+    state.lastSentAt > 0 || DAY_PATTERN.test(String(raw.lastSentDay || ''));
   return state;
 }
 
@@ -271,8 +284,6 @@ function createUsageAnalytics(options = {}) {
   const isEnabled = options.enabled || (() => telemetryEnabled(env));
   const platform = options.platform || process.platform;
   const arch = options.arch || process.arch;
-  const osRelease = String(options.osRelease || os.release() || '').slice(0, 40);
-  const mode = options.mode === 'standalone' ? 'standalone' : 'host';
   const getIdentity = options.identity || (() => readOrCreateClientId({
     idFile: options.idFile,
     clientId: options.clientId,
@@ -282,12 +293,21 @@ function createUsageAnalytics(options = {}) {
     home: options.home,
   }));
 
+  let stateCache = null;
+  let persistTimer = null;
   let flushTimer = null;
   let flushTimerDue = 0;
   let periodicTimer = null;
   let inFlight = null;
   let generation = 0;
   let started = false;
+  let freshInstallCache = null;
+
+  // 首次安装判定：安装标识首次创建才算全新安装；老用户升级或卸载重装沿用原标识，不重复弹首启告知。
+  function firstInstall() {
+    if (freshInstallCache === null) freshInstallCache = !!getIdentity().created;
+    return freshInstallCache;
+  }
 
   function loadState() {
     try {
@@ -319,11 +339,35 @@ function createUsageAnalytics(options = {}) {
     }
   }
 
+  function getState() {
+    if (!stateCache) stateCache = loadState();
+    return stateCache;
+  }
+
+  function persistNow() {
+    if (!stateCache) return;
+    if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+    saveState(stateCache);
+  }
+
+  // 状态常驻内存，磁盘写入合并到 1 秒窗口；上报前与停止时强制落盘，崩溃最多丢 1 秒内的计数。
+  function persistSoon() {
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (stateCache) saveState(stateCache);
+    }, PERSIST_DEBOUNCE_MS);
+    if (persistTimer.unref) persistTimer.unref();
+  }
+
   function pruneDays(state) {
     const cutoff = usageDay(now() - (KEEP_DAYS - 1) * DAY_MS);
     const today = usageDay(now());
     for (const day of Object.keys(state.days)) {
       if (day < cutoff || day > today) delete state.days[day];
+    }
+    for (const day of Object.keys(state.acked)) {
+      if (!state.days[day]) delete state.acked[day];
     }
   }
 
@@ -336,17 +380,18 @@ function createUsageAnalytics(options = {}) {
   function clearTimers() {
     if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; flushTimerDue = 0; }
     if (periodicTimer) { clearInterval(periodicTimer); periodicTimer = null; }
+    if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
   }
 
-  function scheduleFlush(delay, lastSentAt) {
+  function gateFor(state) {
+    const minGate = Number(state.nextSendAt) || ((Number(state.lastSentAt) || 0) + MIN_SEND_INTERVAL_MS);
+    return Math.max(minGate, Number(state.retryAt) || 0);
+  }
+
+  function scheduleFlush(delay, gateAt) {
     if (!isEnabled()) return;
-    let wait = Math.max(0, Number(delay) || 0);
-    const last = Number(lastSentAt) || 0;
-    if (last > 0) {
-      const minWait = last + MIN_SEND_INTERVAL_MS - now();
-      if (minWait > wait) wait = minWait;
-    }
-    const due = Date.now() + wait;
+    const wait = Math.max(0, Number(delay) || 0);
+    const due = Math.max(Date.now() + wait, Number(gateAt) || 0);
     if (flushTimer && flushTimerDue <= due) return;
     if (flushTimer) clearTimeout(flushTimer);
     flushTimerDue = due;
@@ -361,62 +406,71 @@ function createUsageAnalytics(options = {}) {
   function dayBucket(state, day) {
     let bucket = state.days[day];
     if (!bucket) {
-      bucket = { active: 1, tabs: {}, features: {} };
+      bucket = { active: 1, features: {} };
       state.days[day] = bucket;
     }
     bucket.active = 1;
-    if (!bucket.tabs) bucket.tabs = {};
     if (!bucket.features) bucket.features = {};
     return bucket;
   }
 
+  // 只取「当前累计值 > 上次已确认值」的字段：仍发累计值，服务端取最大值即可幂等。
+  function buildChanges(state) {
+    const changes = {};
+    for (const [day, bucket] of Object.entries(state.days)) {
+      const acked = state.acked[day] || {};
+      const out = {};
+      if (bucket.active && !acked.active) out.active = 1;
+      const features = {};
+      for (const [name, count] of Object.entries(bucket.features || {})) {
+        const sent = Number(acked.features && acked.features[name]) || 0;
+        if (count > sent) features[name] = count;
+      }
+      if (Object.keys(features).length) out.features = features;
+      if (out.active || out.features) changes[day] = out;
+    }
+    return changes;
+  }
+
   function track(kind, name, count) {
     if (!isEnabled()) return false;
-    if (kind !== 'tab' && kind !== 'feature') return false;
+    if (kind !== 'feature') return false;
     const clean = String(name || '');
-    const allowlist = kind === 'tab' ? TABS : FEATURES;
-    if (!allowlist.includes(clean)) return false;
+    if (!FEATURES.includes(clean)) return false;
     const add = Math.max(1, Math.min(100, Math.floor(Number(count) || 1)));
-    const state = loadState();
+    const state = getState();
     pruneDays(state);
     const bucket = dayBucket(state, usageDay(now()));
-    const counters = kind === 'tab' ? bucket.tabs : bucket.features;
-    counters[clean] = Math.min(1000000, (counters[clean] || 0) + add);
-    state.dirty = true;
-    saveState(state);
-    scheduleFlush(FLUSH_DEBOUNCE_MS, state.lastSentAt);
+    bucket.features[clean] = Math.min(1000000, (bucket.features[clean] || 0) + add);
+    state.blocked = false;
+    persistSoon();
+    scheduleFlush(FLUSH_DEBOUNCE_MS, gateFor(state));
     return true;
   }
 
-  function active(meta) {
+  function active() {
     if (!isEnabled()) return false;
-    const state = loadState();
+    const state = getState();
     pruneDays(state);
-    const day = usageDay(now());
-    const previous = state.days[day] && state.days[day].meta ? JSON.stringify(state.days[day].meta) : '';
-    const bucket = dayBucket(state, day);
-    const locale = meta && meta.locale === 'en' ? 'en' : 'zh';
-    const theme = meta && THEME_PATTERN.test(String(meta.theme || '')) ? String(meta.theme).toLowerCase() : '';
-    bucket.meta = { locale };
-    if (theme) bucket.meta.theme = theme;
-    state.lastMeta = bucket.meta;
-    if (state.lastSentDay !== day || previous !== JSON.stringify(bucket.meta)) state.dirty = true;
-    saveState(state);
-    scheduleFlush(FLUSH_DEBOUNCE_MS, state.lastSentAt);
+    dayBucket(state, usageDay(now()));
+    state.blocked = false;
+    persistSoon();
+    scheduleFlush(FLUSH_DEBOUNCE_MS, gateFor(state));
     return true;
   }
 
-  function buildDays(state) {
-    const days = {};
-    for (const [day, bucket] of Object.entries(state.days)) {
-      const out = {};
-      if (bucket.active) out.active = 1;
-      if (bucket.tabs && Object.keys(bucket.tabs).length) out.tabs = bucket.tabs;
-      if (bucket.features && Object.keys(bucket.features).length) out.features = bucket.features;
-      if (bucket.meta && Object.keys(bucket.meta).length) out.meta = bucket.meta;
-      if (Object.keys(out).length) days[day] = out;
-    }
-    return days;
+  // 全新安装首次启动：写入当天活跃并立即安排上报（0–3 秒随机抖动），不等面板打开或任何功能使用。
+  function register() {
+    if (!isEnabled()) return false;
+    const state = getState();
+    pruneDays(state);
+    if (state.registered) return false;
+    state.registered = true;
+    dayBucket(state, usageDay(now()));
+    state.blocked = false;
+    persistNow();
+    scheduleFlush(Math.round(Math.min(1, Math.max(0, Number(random()) || 0)) * INSTALL_FLUSH_JITTER_MS), 0);
+    return true;
   }
 
   function flush() {
@@ -429,15 +483,15 @@ function createUsageAnalytics(options = {}) {
       const identity = getIdentity();
       // 临时标识无法跨重装保持，不上报，避免卸载重装被重复计为新用户。
       if (!identity || !identity.id || !identity.persistent) return { skipped: 'no-persistent-id' };
-      let state = loadState();
+      let state = getState();
       pruneDays(state);
-      if (!state.dirty) return { skipped: 'unchanged' };
+      if (state.blocked) return { skipped: 'unchanged' };
+      const changes = buildChanges(state);
+      if (!Object.keys(changes).length) return { skipped: 'unchanged' };
       // 最小发送间隔与失败退避统一在 flush 内把关 周期任务 启动补发 面板手动触发都不能绕过。
-      const gateAt = Math.max((Number(state.lastSentAt) || 0) + MIN_SEND_INTERVAL_MS, Number(state.retryAt) || 0);
+      const gateAt = gateFor(state);
       if (now() < gateAt) return { skipped: 'throttled', retryInMs: gateAt - now() };
-      const days = buildDays(state);
-      if (!Object.keys(days).length) return { skipped: 'empty' };
-      const meta = state.lastMeta || {};
+      persistNow();
       const payload = {
         v: SCHEMA_VERSION,
         id: identity.id,
@@ -445,43 +499,50 @@ function createUsageAnalytics(options = {}) {
         version,
         platform,
         arch,
-        osRelease,
-        mode,
-        locale: meta.locale === 'en' ? 'en' : 'zh',
-        theme: meta.theme || '',
-        days,
+        days: changes,
       };
       let result;
       try { result = await send(endpoint, payload); } catch (_) { result = { ok: false, status: 0 }; }
       if (gen !== generation || !isEnabled()) return { skipped: 'disabled' };
-      // 等待响应期间 track/active 可能已写入新的点击或跨天数据：必须重读最新状态再合并 不能拿旧快照覆盖。
-      state = loadState();
+      // 等待响应期间 track/active 可能已写入新计数或跨天数据：必须重读最新状态再合并 不能拿旧快照覆盖。
+      state = getState();
       pruneDays(state);
       const status = (result && result.status) || 0;
       if (result && result.ok) {
         const today = usageDay(now());
-        for (const day of Object.keys(state.days)) {
-          // 当天计数仍可能继续增长，保留并重发累计值；历史日期服务端已定稿，可以删除。
-          if (day < today) delete state.days[day];
+        for (const [day, sent] of Object.entries(changes)) {
+          const ack = state.acked[day] || (state.acked[day] = {});
+          if (sent.active) ack.active = 1;
+          if (sent.features) {
+            if (!ack.features) ack.features = {};
+            for (const [name, value] of Object.entries(sent.features)) {
+              ack.features[name] = Math.max(Number(ack.features[name]) || 0, value);
+            }
+          }
         }
-        const remaining = buildDays(state);
-        const unchanged = Object.keys(remaining).every((day) => JSON.stringify(remaining[day]) === JSON.stringify(days[day]));
+        for (const day of Object.keys(state.days)) {
+          if (day >= today) continue;
+          const remaining = buildChanges({ days: { [day]: state.days[day] }, acked: { [day]: state.acked[day] || {} } });
+          // 历史日期服务端已定稿：没有发送期间新增的变化就删除，有变化则保留待下一轮补发。
+          if (!Object.keys(remaining).length) {
+            delete state.days[day];
+            delete state.acked[day];
+          }
+        }
         state.lastSentAt = now();
-        state.lastSentDay = today;
+        state.nextSendAt = state.lastSentAt + jitterDelay(MIN_SEND_INTERVAL_MS, MIN_SEND_JITTER_RATIO);
         state.retryAt = 0;
         state.retryDelayMs = 0;
-        // 发送期间有新变化时保持 dirty 下一轮继续补发 没有变化才清空。
-        state.dirty = !unchanged;
-        saveState(state);
-        if (state.dirty) scheduleFlush(MIN_SEND_INTERVAL_MS, state.lastSentAt);
+        persistNow();
+        if (Object.keys(buildChanges(state)).length) scheduleFlush(0, state.nextSendAt);
         return { sent: true, status: status || 204 };
       }
       if (PERMANENT_STATUSES.has(status)) {
         // 载荷或白名单不匹配属于永久拒绝：暂停自动重试 等本地出现新变化再试 避免无限重试流量。
-        state.dirty = false;
+        state.blocked = true;
         state.retryAt = 0;
         state.retryDelayMs = 0;
-        saveState(state);
+        persistNow();
         return { sent: false, status, permanent: true };
       }
       const nextBase = Math.min(RETRY_MAX_MS, Math.max(RETRY_BASE_MS, (state.retryDelayMs || 0) * 2));
@@ -489,8 +550,8 @@ function createUsageAnalytics(options = {}) {
       if (Number(result && result.retryAfterMs) > 0) delay = Math.min(RETRY_MAX_MS, Math.max(delay, Number(result.retryAfterMs)));
       state.retryDelayMs = delay;
       state.retryAt = now() + delay;
-      saveState(state);
-      scheduleFlush(delay, 0);
+      persistNow();
+      scheduleFlush(delay, state.retryAt);
       return { sent: false, status };
     })().catch(() => ({ sent: false, status: 0 })).finally(() => { inFlight = null; });
     return inFlight;
@@ -500,39 +561,47 @@ function createUsageAnalytics(options = {}) {
     generation += 1;
     if (!enabled) {
       clearTimers();
-      const state = loadState();
+      const state = getState();
       state.days = {};
-      state.dirty = false;
-      state.lastSentDay = '';
+      state.acked = {};
+      state.blocked = false;
       state.lastSentAt = 0;
+      state.nextSendAt = 0;
       state.retryAt = 0;
       state.retryDelayMs = 0;
-      saveState(state);
+      persistNow();
       return;
     }
-    scheduleFlush(1500, 0);
+    const state = getState();
+    if (!state.registered) register();
+    else scheduleFlush(1500, 0);
   }
 
   function start() {
     if (started) return;
     started = true;
-    // 启动后随机延迟 5-45 秒再首次上报 把大量客户端的启动流量摊开。
-    scheduleFlush(STARTUP_FLUSH_DELAY_MS + Math.round(Math.min(1, Math.max(0, Number(random()) || 0)) * STARTUP_JITTER_MS), 0);
+    const state = getState();
+    // 全新安装先安排 0–3 秒内立即注册上报；老用户维持 5–45 秒错峰启动补发。
+    register();
+    // 启动后随机延迟 5-45 秒再首次补发 把大量客户端的启动流量摊开。
+    scheduleFlush(STARTUP_FLUSH_DELAY_MS + Math.round(Math.min(1, Math.max(0, Number(random()) || 0)) * STARTUP_JITTER_MS), gateFor(state));
     periodicTimer = setInterval(() => { flush().catch(() => {}); }, PERIODIC_FLUSH_MS);
     if (periodicTimer.unref) periodicTimer.unref();
   }
 
   function stop() {
     started = false;
+    if (stateCache) persistNow();
     clearTimers();
   }
 
   function status() {
-    const state = loadState();
+    const state = getState();
     return {
       enabled: !!isEnabled(),
       endpointConfigured: !!endpoint,
-      pendingDays: Object.keys(buildDays(state)).length,
+      pendingDays: Object.keys(buildChanges(state)).length,
+      registered: !!state.registered,
       lastSentAt: Number(state.lastSentAt) || 0,
     };
   }
@@ -540,11 +609,13 @@ function createUsageAnalytics(options = {}) {
   return {
     track,
     active,
+    register,
     flush,
     start,
     stop,
     onSettingChanged,
     status,
+    firstInstall,
     endpoint: () => endpoint,
   };
 }
@@ -556,7 +627,6 @@ module.exports = {
   PINNED_HOST,
   PINNED_CA_FILE,
   PRODUCTS,
-  TABS,
   FEATURES,
   usageDay,
   normalizeEndpoint,

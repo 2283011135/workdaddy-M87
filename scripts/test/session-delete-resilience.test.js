@@ -5,8 +5,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 const quarantine = require('../session-quarantine.js');
 const ops = require('../session-ops.js');
+const { createSessionSoftDeleteQueue } = require('../session-delete-cleanup.js');
+const daemon = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8').replace(/\r\n/g, '\n');
 
 function tempDir(t, label) {
   // macOS 的 /var 是符号链接：实现里 realpathSync 过路径，mock 比较必须先解析到真实路径
@@ -124,5 +127,51 @@ test('事务搬运：全部文件被占用时清理空日志与空隔离目录�
   assert.equal(op.journal().entries.some((entry) => entry.t === 'files-out'), false, '无搬迁项不能留下 files-out');
   assert.equal(fs.readdirSync(path.join(ops.opsDir(dir), 'quarantine', op.id)).length, 0, '空隔离目录被清理');
   assert.equal((await op.rollback({ deleteRows: async () => {} })).ok, true, '不因占用触发整单回滚');
+});
+
+test('软删优先：面板删除写 deleted_at，延迟硬删只清仍处删除态的行', async (t) => {
+  const txStart = daemon.indexOf('async function deleteSessionCopiesTransactional(rows) {');
+  const txEnd = daemon.indexOf('\nasync function deleteSessionCopies(', txStart);
+  const copiesEnd = daemon.indexOf('\nfunction handleApi(', txEnd);
+  assert.ok(txStart > 0 && txEnd > txStart && copiesEnd > txEnd, '两条删除路径必须可定位');
+  const tx = daemon.slice(txStart, txEnd);
+  const copies = daemon.slice(txEnd, copiesEnd);
+  assert.match(tx, /UPDATE sessions SET deleted_at = \?, updated_at = \? WHERE id IN \(/);
+  assert.match(tx, /sessionSoftDelete\.enqueue\(ids\)/);
+  assert.doesNotMatch(tx, /DELETE FROM sessions WHERE id IN/);
+  assert.match(copies, /UPDATE sessions SET deleted_at = \?, updated_at = \? WHERE id IN \(/);
+  assert.match(copies, /sessionSoftDelete\.enqueue\(ids\)/);
+  assert.match(daemon, /isAlive: async \(id\) => \{[\s\S]{0,200}deleted_at IS NULL LIMIT 1/, '软删宽限期不阻断残留文件清理');
+  assert.match(daemon, /\.then\(\(\) => sessionSoftDelete\.start\(\)\)/, '重启恢复延迟硬删任务');
+
+  const start = daemon.indexOf('const SOFT_DELETE_FINALIZE_DELAY_MS =');
+  const end = daemon.indexOf('// 删除完成后统一收口缓存与统计', start);
+  assert.ok(start > 0 && end > start, '软删队列接线必须可定位');
+  const dataDir = tempDir(t, 'soft-delete');
+  const calls = { transactions: [], revisions: 0, sizes: [], search: [], logs: [] };
+  const sandbox = {
+    DATA_DIR: dataDir, calls, createSessionSoftDeleteQueue, process: { env: {} },
+    sqliteQuery: async (sql, ids) => {
+      assert.match(sql, /deleted_at IS NOT NULL/, '只硬删仍处于软删态的行');
+      return ids.filter((id) => id === 'sess-deleted').map((id) => ({ id }));
+    },
+    sqliteTransaction: async (statements) => { calls.transactions.push(statements); },
+    bumpSessionListRevision: () => { calls.revisions += 1; },
+    invalidateSessionSize: (id) => calls.sizes.push(id),
+    SESSION_SEARCH: { removeSession: (id) => calls.search.push(id) },
+    sqlPlaceholders: (ids) => ids.map(() => '?').join(','),
+    log: (line) => calls.logs.push(String(line)),
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(daemon.slice(start, end) + '\nthis.queue = sessionSoftDelete;', sandbox);
+  t.after(() => sandbox.queue.stop());
+  assert.equal(sandbox.queue.enqueue(['sess-deleted', 'sess-restored']), 2, '两个会话都排入宽限期');
+  assert.deepEqual(sandbox.queue.pendingIds(), ['sess-deleted', 'sess-restored']);
+  const result = await sandbox.queue.flush(Date.now() + 10 * 60 * 1000);
+  assert.deepEqual([result.finalized, result.remaining], [1, 0]);
+  assert.equal(calls.transactions.length, 1, '已恢复的 sess-restored 跳过硬删');
+  assert.equal(calls.transactions[0][0].sql, 'DELETE FROM sessions WHERE id IN (?);');
+  assert.deepEqual(Array.from(calls.transactions[0][0].params), ['sess-deleted']);
+  assert.deepEqual([calls.revisions, calls.sizes, calls.search], [1, ['sess-deleted'], ['sess-deleted']]);
 });
 

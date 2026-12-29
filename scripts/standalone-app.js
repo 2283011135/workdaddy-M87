@@ -1,7 +1,7 @@
 'use strict';
 
-// 独立应用页面：把面板脚本加载到本地页面，样式 页签 功能与客户端内一致。
-// 本模块只补宿主基础样式 主题令牌 错误采集 自动展开面板，不改面板本身的任何界面与逻辑。
+// 独立应用页面：面板窗口内嵌完整面板脚本，悬浮机器人单独一个透明小窗。
+// 窗口本身可拖拽缩放（系统原生命中），页面只负责样式 主题与标题栏按钮，不再用固定大窗加窗口区域模拟。
 
 function escapeHtml(value) {
   return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => (
@@ -60,6 +60,99 @@ function tokensToCss(colors, scheme) {
 const DARK_TOKENS = tokensToCss(HOST_DARK_COLORS, 'dark');
 const LIGHT_TOKENS = tokensToCss(HOST_LIGHT_COLORS, 'light');
 
+// 悬浮机器人外观样式：面板窗口与机器人小窗共用同一份规则（白色默认 黑色可选）。
+const ROBOT_CSS = `/* 悬浮机器人按旧版 .wbs-fab 原样实现：2 倍尺寸绘制后整体 scale(0.5) 并开启 will-change 合成缩放
+   身体 82x64 圆角 22 天线 6x16 圆点 10x10 眼睛 12x18 圆角 6 间距 14 投影滤镜挂在身体本体上 */
+#wdd-robot{display:block;position:fixed;left:0;top:0;width:57px;height:57px;right:auto;bottom:auto;z-index:2147483647;pointer-events:none;touch-action:none;user-select:none;-webkit-user-select:none;--wdd-robot-shell:#fff;--wdd-robot-eye:#111;--wdd-robot-rim:rgba(0,0,0,.14)}
+html[data-wbs-robot-style="black"] #wdd-robot{--wdd-robot-shell:#111;--wdd-robot-eye:#fff;--wdd-robot-rim:rgba(255,255,255,.14)}
+#wdd-robot .wdd-robot-pet{position:absolute;left:9px;top:16px;width:82px;height:64px;transform:scale(0.5);transform-origin:0 0;will-change:transform;cursor:grab;transition:transform .22s cubic-bezier(.22,1,.36,1)}
+#wdd-robot:active .wdd-robot-pet{transform:scale(0.5) translate(2px,2px)}
+#wdd-robot.is-dragging{cursor:grabbing}
+#wdd-robot .wdd-robot-click{position:relative;transition:transform .22s cubic-bezier(.22,1,.36,1)}
+#wdd-robot .wdd-robot-body{position:relative;left:0;top:0;transform:none;cursor:pointer;border:0;background:var(--wdd-robot-shell);box-shadow:inset 0 2px 0 var(--wdd-robot-rim),0 8px 10px rgba(0,0,0,.12);border-radius:22px;display:flex;align-items:center;justify-content:center;width:82px;height:64px;box-sizing:content-box;padding:0;margin:0;outline:none;transition:box-shadow .2s;pointer-events:auto}
+html:not([data-wbs-robot-style="black"]) #wdd-robot .wdd-robot-body{box-shadow:none;filter:drop-shadow(0 0 1px rgba(0,0,0,.08)) drop-shadow(0 0 7px rgba(0,0,0,.16))}
+#wdd-robot.is-dragging .wdd-robot-body{cursor:grabbing}
+#wdd-robot .wdd-robot-antenna{position:absolute;left:50%;top:-14px;width:6px;height:16px;transform:translateX(-50%);border-radius:6px;background:var(--wdd-robot-shell);pointer-events:none}
+#wdd-robot .wdd-robot-dot{position:absolute;left:50%;top:-18px;width:10px;height:10px;transform:translateX(-50%);border-radius:50%;background:var(--wdd-robot-shell);pointer-events:none;z-index:4}
+#wdd-robot .wdd-robot-speak{position:relative;z-index:2;font-size:13px}
+#wdd-robot .wdd-robot-wrap{display:flex;align-items:center;justify-content:center;gap:14px;height:18px}
+#wdd-robot .wdd-robot-eye{display:block;width:12px;height:18px;border-radius:6px;background:var(--wdd-robot-eye);scale:1;animation:wdd-robot-blink 7s infinite;transition:scale .18s ease}
+#wdd-robot:hover .wdd-robot-eye{scale:1.18}
+@keyframes wdd-robot-blink{0%,43%,47%,100%{transform:scaleY(1)}45%{transform:scaleY(.15)}}
+/* 自动贴边收起：只留一条贴着宿主边缘的窄条 鼠标靠近再展开（收起时机器人小窗缩成窄条宽度） */
+#wdd-robot .wdd-robot-tab{display:none;position:absolute;top:12px;left:0;width:5px;height:33px;border-radius:3px;background:var(--wdd-robot-shell);box-shadow:0 1px 3px rgba(0,0,0,.18);pointer-events:none}
+html[data-wbs-robot-style="black"] #wdd-robot .wdd-robot-tab{box-shadow:0 1px 3px rgba(0,0,0,.4)}
+html[data-wdd-docked="1"] #wdd-robot .wdd-robot-click{opacity:0;pointer-events:none;transition:opacity .16s ease,transform .22s cubic-bezier(.22,1,.36,1)}
+html[data-wdd-docked="1"] #wdd-robot .wdd-robot-tab{display:block}
+html[data-wdd-docked="1"][data-wdd-dock-side="left"] #wdd-robot .wdd-robot-tab{display:block;left:0;right:auto}
+html[data-wdd-docked="1"][data-wdd-dock-side="right"] #wdd-robot .wdd-robot-tab{display:block;right:0;left:auto}`;
+
+function robotMarkup(appName) {
+  return `<div id="wdd-robot" role="button" aria-label="${escapeHtml(appName)} 点击打开面板 可拖动"><span class="wdd-robot-tab" aria-hidden="true"></span><div class="wdd-robot-pet"><div class="wdd-robot-click"><div class="wdd-robot-body"><span class="wdd-robot-antenna" aria-hidden="true"></span><span class="wdd-robot-dot" aria-hidden="true"></span><div class="wdd-robot-speak" aria-hidden="true"><div class="wdd-robot-wrap"><span class="wdd-robot-eye"></span><span class="wdd-robot-eye"></span></div></div></div></div></div></div>`;
+}
+
+// 悬浮机器人小窗页面：只画机器人本身 样式与贴边状态由启动器通过 wddRobotState 轮询同步。
+function renderStandaloneRobot(options = {}) {
+  const appName = String(options.appName || 'WorkDaddy');
+  const profileName = String(options.profileName || '');
+  return `<!doctype html>
+<html lang="zh" data-wbs-robot-style="white">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(appName)}</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent !important;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+${ROBOT_CSS}
+</style>
+</head>
+<body data-wdd-standalone="1" data-wdd-robot-page="1" data-wdd-profile="${escapeHtml(profileName)}">
+${robotMarkup(appName)}
+<script>
+(function () {
+  var lastKey = '';
+  function apply(state) {
+    if (!state) return;
+    var style = state.style === 'black' ? 'black' : 'white';
+    var docked = !!state.docked;
+    var side = state.side === 'left' ? 'left' : 'right';
+    var key = style + '|' + (docked ? '1' : '0') + '|' + side;
+    if (key === lastKey) return;
+    lastKey = key;
+    var html = document.documentElement;
+    html.setAttribute('data-wbs-robot-style', style);
+    if (docked) {
+      html.setAttribute('data-wdd-docked', '1');
+      html.setAttribute('data-wdd-dock-side', side);
+    } else {
+      html.removeAttribute('data-wdd-docked');
+      html.removeAttribute('data-wdd-dock-side');
+    }
+  }
+  window.__wddApplyRobotState = apply;
+  // 鼠标按下交给启动器启动系统拖动循环：按住拖动小窗 松手没挪动算单击。
+  window.addEventListener('pointerdown', function (e) {
+    if (e.button !== 0) return;
+    if (typeof window.wddRobotPointerDown !== 'function') return;
+    try { window.wddRobotPointerDown(); } catch (_) {}
+  }, true);
+  function poll() {
+    if (typeof window.wddRobotState !== 'function') return;
+    try {
+      var result = window.wddRobotState();
+      if (result && typeof result.then === 'function') result.then(apply).catch(function () {});
+    } catch (_) {}
+  }
+  poll();
+  setInterval(poll, 400);
+})();
+</script>
+</body>
+</html>`;
+}
+
+// 面板窗口页面：整窗面板 + 自绘标题栏（最小化收起为悬浮机器人 关闭退出）。
+// 窗口移动与四边四角缩放由启动器按系统非客户区命中处理 页面不再用固定大窗和窗口区域模拟几何。
 function renderStandaloneApp(options = {}) {
   const script = inlineScriptSafe(options.script);
   const appName = String(options.appName || 'WorkDaddy');
@@ -80,9 +173,12 @@ function renderStandaloneApp(options = {}) {
 <style>
 html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:var(--wb-bg-primary,#f2f3f5);color:var(--wb-color-text-primary,#1f1f1f);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
 html[data-wbs-theme-id] body{transition:background-color .2s ease}
-/* 独立应用是整窗应用：面板铺满整个窗口 不再缩成右下角小面板 内部样式 页签 功能仍与客户端内同一套 */
-html body[data-wdd-standalone="1"] .wbs-root{left:0 !important;right:0 !important;top:0 !important;bottom:0 !important;width:100vw !important;height:100vh !important}
+/* 独立应用是整窗面板：面板铺满整个窗口 内部样式 页签 功能仍与客户端内同一套；
+   z-index 压到标题栏与缩放热区之下 避免面板内容盖住四边缩放热区 */
+html body[data-wdd-standalone="1"] .wbs-root{position:fixed !important;left:0 !important;right:0 !important;top:0 !important;bottom:0 !important;width:100vw !important;height:100vh !important;z-index:10 !important}
 html body[data-wdd-standalone="1"] .wbs-root .wbs-panel{left:0 !important;right:0 !important;top:0 !important;bottom:0 !important;width:100% !important;height:100% !important;max-width:none !important;max-height:none !important;box-sizing:border-box !important;border:0 !important;border-radius:0 !important;box-shadow:none !important;background:var(--wb-bg-primary,#ffffff) !important;backdrop-filter:none !important;-webkit-backdrop-filter:none !important;color:var(--wb-color-text-primary,#1f1f1f) !important}
+/* 自绘标题栏占顶部 36px 面板内容从标题栏下方开始铺满窗口 窗口尺寸变化时随之伸缩 */
+html.wdd-native-titlebar body[data-wdd-standalone="1"] .wbs-root{top:36px !important;height:calc(100vh - 36px) !important}
 /* 独立应用背景层：壁纸图片铺满窗口 蒙版与模糊强度按主题设置生效 */
 #wdd-bg-layer{position:fixed;inset:0;z-index:0;pointer-events:none;background-position:center;background-size:cover;background-repeat:no-repeat;opacity:0;transition:opacity .25s ease;transform:scale(1.04)}
 #wdd-bg-layer.show{opacity:1}
@@ -95,13 +191,32 @@ html[data-wbs-lite="1"] #wdd-bg-layer,html[data-wbs-lite="1"] #wdd-mask-layer{di
 html[data-wbs-lite="1"][data-wbs-theme-id="nebula"] body[data-wdd-standalone="1"] .wbs-root .wbs-panel{background:var(--wb-bg-primary,#0a0a0a) !important;backdrop-filter:none !important;-webkit-backdrop-filter:none !important}
 /* 独立应用本身就是整窗面板：不显示悬浮机器人入口 面板也不会收起成机器人图标 */
 html body[data-wdd-standalone="1"] .wbs-root .wbs-fab{display:none !important}
-/* 原生标题栏已经显示应用名与关闭按钮 去掉面板自带的品牌头 避免两层顶部栏叠在一起 */
+/* 自绘标题栏已经显示应用名 去掉面板自带的品牌头 避免两层顶部栏叠在一起 */
 html body[data-wdd-standalone="1"] .wbs-root .wbs-panel .wbs-head{display:none !important}
 html body[data-wdd-standalone="1"] .wbs-root .wbs-panel-resize{display:none !important}
-/* 自绘标题栏：无边框窗口顶部显示应用名与图钉 最小化 最大化 关闭按钮 拖动与双击最大化交给系统窗口过程 */
+/* 独立应用：用量统计与会话连接图作为整页出现 铺满标题栏下方的整个页面 不再是居中的圆角弹窗卡片 */
+html body[data-wdd-standalone="1"] #wbs-token-stats-modal{padding:0 !important;border-radius:0 !important;background:var(--wb-bg-primary,#f2f3f5) !important}
+html body[data-wdd-standalone="1"] #wbs-token-stats-modal>.wbs-token-stats-modal{width:100% !important;max-width:none !important;height:100% !important;max-height:none !important;border:0 !important;border-radius:0 !important;box-shadow:none !important;background:var(--wb-bg-primary,#ffffff) !important}
+html body[data-wdd-standalone="1"] #wbs-token-stats-modal .wbs-usage-header,
+html body[data-wdd-standalone="1"] #wbs-token-stats-modal>.wbs-token-stats-modal>.wbs-modal-actions{background:var(--wb-bg-primary,#ffffff) !important}
+html body[data-wdd-standalone="1"] #wbs-conn-graph.wbs-conn-mask{padding:0 !important;background:var(--wb-bg-primary,#f2f3f5) !important;z-index:50 !important}
+html body[data-wdd-standalone="1"] #wbs-conn-graph .wbs-conn-modal{width:100% !important;max-width:none !important;height:100% !important;max-height:none !important;border:0 !important;border-radius:0 !important;box-shadow:none !important;background:var(--wb-bg-primary,#ffffff) !important}
+html.wdd-native-titlebar body[data-wdd-standalone="1"] #wbs-token-stats-modal,
+html.wdd-native-titlebar body[data-wdd-standalone="1"] #wbs-conn-graph.wbs-conn-mask{top:36px !important}
+/* 自绘标题栏：面板顶部显示应用名 最小化 关闭按钮 窗口拖动与边缘缩放由启动器按系统命中处理 */
 #wdd-titlebar{display:none;position:fixed;left:0;right:0;top:0;height:36px;z-index:40;box-sizing:border-box;align-items:center;background:var(--wb-bg-primary,#ffffff);color:var(--wb-color-text-primary,#1f1f1f);border-bottom:1px solid rgba(0,0,0,.07);user-select:none;-webkit-user-select:none;font-family:inherit}
 html.wdd-native-titlebar #wdd-titlebar{display:flex}
-html.wdd-native-titlebar body[data-wdd-standalone="1"] .wbs-root{top:36px !important;height:calc(100vh - 36px) !important}
+#wdd-resize-edges{display:none;position:fixed;inset:0;z-index:2147483647;pointer-events:none}
+html.wdd-native-titlebar #wdd-resize-edges{display:block}
+#wdd-resize-edges i{position:absolute;display:block;pointer-events:auto;touch-action:none}
+#wdd-resize-edges [data-wdd-edge=left]{left:0;top:0;bottom:0;width:6px;cursor:ew-resize}
+#wdd-resize-edges [data-wdd-edge=right]{right:0;top:0;bottom:0;width:6px;cursor:ew-resize}
+#wdd-resize-edges [data-wdd-edge=top]{left:0;right:92px;top:0;height:6px;cursor:ns-resize}
+#wdd-resize-edges [data-wdd-edge=bottom]{left:0;right:0;bottom:0;height:6px;cursor:ns-resize}
+#wdd-resize-edges [data-wdd-edge=top-left]{left:0;top:0;width:10px;height:10px;cursor:nwse-resize}
+#wdd-resize-edges [data-wdd-edge=bottom-left]{left:0;bottom:0;width:10px;height:10px;cursor:nesw-resize}
+#wdd-resize-edges [data-wdd-edge=top-right]{right:0;top:0;width:10px;height:10px;cursor:nesw-resize}
+#wdd-resize-edges [data-wdd-edge=bottom-right]{right:0;bottom:0;width:10px;height:10px;cursor:nwse-resize}
 html[data-theme="dark"] #wdd-titlebar{border-bottom-color:rgba(255,255,255,.08)}
 #wdd-titlebar .wdd-tb-title{display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0;height:100%;padding:0 0 0 12px;overflow:hidden;white-space:nowrap;font-size:12px;font-weight:600;letter-spacing:.01em}
 #wdd-titlebar .wdd-tb-title img{width:16px;height:16px;flex:0 0 auto;display:block}
@@ -115,38 +230,11 @@ html[data-theme="dark"] #wdd-titlebar .wdd-tb-btn:active{background:rgba(255,255
 #wdd-titlebar .wdd-tb-btn.wdd-tb-close:hover{background:#e81123;color:#fff}
 #wdd-titlebar .wdd-tb-btn.wdd-tb-close:active{background:#f1707a;color:#fff}
 #wdd-titlebar .wdd-tb-btn svg{width:12px;height:12px;display:block;pointer-events:none}
-#wdd-titlebar .wdd-tb-pin svg{width:14px;height:14px;fill:none;stroke-width:1.6}
-/* 未置顶用最弱一级文字色描边 置顶后点亮为主题强调色并填充图钉 固定前后一眼可辨 */
-/* 默认深浅主题强调色取柔和灰白与炭黑 与标题栏协调不刺眼 六套配色主题由主题令牌覆盖为各自主色 */
-#wdd-titlebar .wdd-tb-pin{color:var(--wb-color-text-tertiary,currentColor)}
-#wdd-titlebar .wdd-tb-pin:hover{color:var(--wb-color-text-primary,currentColor)}
-html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-pin{color:var(--wb-color-text-tertiary,rgba(242,242,244,.5))}
-html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-pin:hover{color:var(--wb-color-text-primary,#f2f2f4)}
-#wdd-titlebar .wdd-tb-pin[aria-pressed="true"]{color:var(--wb-color-text-brand-default,currentColor)}
-#wdd-titlebar .wdd-tb-pin[aria-pressed="true"] svg{fill:currentColor}
-html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-pin[aria-pressed="true"]{color:var(--wb-color-text-primary,#f2f2f4)}
-#wdd-titlebar .wdd-tb-pin[aria-pressed="true"]:hover{background:rgba(0,0,0,.07)}
-html[data-theme="dark"] #wdd-titlebar .wdd-tb-pin[aria-pressed="true"]:hover{background:rgba(255,255,255,.09)}
-html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-pin[aria-pressed="true"]:hover{background:rgba(255,255,255,.12)}
 html[data-wbs-theme-id="nebula"] #wdd-titlebar{background:transparent;color:#fff;border-bottom-color:rgba(255,255,255,.08)}
 html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-btn:hover{background:rgba(255,255,255,.12)}
 html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-btn:active{background:rgba(255,255,255,.2)}
 html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-btn.wdd-tb-close:hover{background:#e81123;color:#fff}
 html[data-wbs-lite="1"][data-wbs-theme-id="nebula"] #wdd-titlebar{background:#0a0a0a}
-/* 窗口边缘缩放热区：WebView 覆盖客户区 由页面边缘热区调用系统原生缩放 最大化时隐藏 */
-#wdd-resize-handles{display:none}
-html.wdd-native-titlebar #wdd-resize-handles{display:block}
-html.wdd-window-maximized #wdd-resize-handles{display:none !important}
-#wdd-resize-handles .wdd-resize{position:fixed;z-index:2147483647;background:transparent}
-#wdd-resize-handles .wdd-resize-n{top:0;left:0;right:184px;height:5px;cursor:n-resize}
-#wdd-resize-handles .wdd-resize-s{bottom:0;left:0;right:0;height:5px;cursor:s-resize}
-#wdd-resize-handles .wdd-resize-w{left:0;top:0;bottom:0;width:5px;cursor:w-resize}
-#wdd-resize-handles .wdd-resize-e{right:0;top:0;bottom:0;width:5px;cursor:e-resize}
-#wdd-resize-handles .wdd-resize-nw{top:0;left:0;width:10px;height:10px;cursor:nwse-resize}
-#wdd-resize-handles .wdd-resize-ne{top:0;right:0;width:6px;height:6px;cursor:nesw-resize}
-#wdd-resize-handles .wdd-resize-sw{left:0;bottom:0;width:10px;height:10px;cursor:nesw-resize}
-#wdd-resize-handles .wdd-resize-se{right:0;bottom:0;width:10px;height:10px;cursor:nwse-resize}
-/* 面板关闭后仍可点右下角机器人再打开 */
 #wdd-boot-log{position:fixed;left:8px;top:44px;z-index:2147483647;max-width:70vw;max-height:40vh;overflow:auto;margin:0;padding:6px 8px;border-radius:8px;background:rgba(170,30,30,.94);color:#fff;font:12px/1.5 Consolas,monospace;white-space:pre-wrap;display:none}
 </style>
 <script>
@@ -263,21 +351,13 @@ html.wdd-window-maximized #wdd-resize-handles{display:none !important}
 <div id="wdd-titlebar" role="presentation">
   <div class="wdd-tb-title"><img src="/panel/icon.ico" alt=""><span>${escapeHtml(title)}</span></div>
   <div class="wdd-tb-buttons">
-    <button class="wdd-tb-btn wdd-tb-pin" id="wdd-tb-pin" type="button" title="置顶" aria-label="置顶" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg></button>
     <button class="wdd-tb-btn wdd-tb-min" id="wdd-tb-min" type="button" title="最小化" aria-label="最小化"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M3.5 8.5h9"/></svg></button>
-    <button class="wdd-tb-btn wdd-tb-max" id="wdd-tb-max" type="button" title="最大化" aria-label="最大化"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg></button>
     <button class="wdd-tb-btn wdd-tb-close" id="wdd-tb-close" type="button" title="关闭" aria-label="关闭"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
   </div>
 </div>
-<div id="wdd-resize-handles" aria-hidden="true">
-  <div class="wdd-resize wdd-resize-n" data-resize="top"></div>
-  <div class="wdd-resize wdd-resize-s" data-resize="bottom"></div>
-  <div class="wdd-resize wdd-resize-w" data-resize="left"></div>
-  <div class="wdd-resize wdd-resize-e" data-resize="right"></div>
-  <div class="wdd-resize wdd-resize-nw" data-resize="top-left"></div>
-  <div class="wdd-resize wdd-resize-ne" data-resize="top-right"></div>
-  <div class="wdd-resize wdd-resize-sw" data-resize="bottom-left"></div>
-  <div class="wdd-resize wdd-resize-se" data-resize="bottom-right"></div>
+<div id="wdd-resize-edges" aria-hidden="true">
+  <i data-wdd-edge="top"></i><i data-wdd-edge="left"></i><i data-wdd-edge="right"></i><i data-wdd-edge="bottom"></i>
+  <i data-wdd-edge="top-left"></i><i data-wdd-edge="top-right"></i><i data-wdd-edge="bottom-left"></i><i data-wdd-edge="bottom-right"></i>
 </div>
 <pre id="wdd-boot-log"></pre>
 <script>
@@ -305,90 +385,45 @@ html.wdd-window-maximized #wdd-resize-handles{display:none !important}
 <script>${script}</script>
 <script>
 (function () {
-  // 自绘标题栏按钮：图钉切换窗口置顶 最小化 最大化/还原 关闭 通过启动器绑定的 wddWindowAction 调用
-  var pin = document.getElementById('wdd-tb-pin');
-  var min = document.getElementById('wdd-tb-min');
-  var max = document.getElementById('wdd-tb-max');
+  // 自绘标题栏按钮：最小化即收起为悬浮机器人 关闭退出 通过启动器绑定的 wddWindowAction 调用；
+  // 标题栏拖动与四边四角缩放沿用原逻辑：页面识别按下与拖动意图 再交给启动器启动系统原生拖动缩放循环。
+  // WebView2 子窗口盖满窗口 鼠标消息到不了启动器窗口 所以入口必须在页面侧。
+  var bar = document.getElementById('wdd-titlebar');
+  var edges = document.getElementById('wdd-resize-edges');
+  var minBtn = document.getElementById('wdd-tb-min');
   var close = document.getElementById('wdd-tb-close');
-  if (!pin || !min || !max || !close) return;
   var action = (typeof window.wddWindowAction === 'function') ? window.wddWindowAction : null;
-  var MAX_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>';
-  var RESTORE_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3" y="5" width="8" height="8" rx="1"/><path d="M5.5 5V3.5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H11"/></svg>';
   function call(name) {
     if (!action) return null;
-    try { return action(name); } catch (_) { return null; }
+    try { return action(name, ''); } catch (_) { return null; }
   }
-  window.__wddSetWindowMaximized = function (maximized) {
-    var isMax = !!maximized;
-    max.setAttribute('aria-label', isMax ? '还原' : '最大化');
-    max.title = isMax ? '还原' : '最大化';
-    max.innerHTML = isMax ? RESTORE_ICON : MAX_ICON;
-    document.documentElement.classList.toggle('wdd-window-maximized', isMax);
-  };
-  window.__wddSetWindowPinned = function (pinned) {
-    var isPinned = !!pinned;
-    pin.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
-    pin.setAttribute('aria-label', isPinned ? '取消置顶' : '置顶');
-    pin.title = isPinned ? '取消置顶' : '置顶';
-  };
-  pin.addEventListener('click', function () {
-    var p = call('pin-toggle');
-    if (p && typeof p.then === 'function') p.then(function (r) { if (r && typeof r.pinned === 'boolean') window.__wddSetWindowPinned(r.pinned); }).catch(function () {});
-  });
-  min.addEventListener('click', function () { call('minimize'); });
-  max.addEventListener('click', function () {
-    var p = call('maximize-toggle');
-    if (p && typeof p.then === 'function') p.then(function (r) { if (r && typeof r.maximized === 'boolean') window.__wddSetWindowMaximized(r.maximized); }).catch(function () {});
-  });
-  close.addEventListener('click', function () { call('close'); });
-  // 标题栏拖动与双击最大化：WebView 覆盖整个客户区 由页面检测后交给系统原生窗口循环
-  var titlebar = document.getElementById('wdd-titlebar');
-  if (titlebar) {
+  if (bar) {
     var dragState = null;
-    titlebar.addEventListener('pointerdown', function (ev) {
+    bar.addEventListener('pointerdown', function (ev) {
       if (ev.button !== 0) return;
       if (ev.target && ev.target.closest && ev.target.closest('.wdd-tb-btn')) return;
       dragState = { id: ev.pointerId, x: ev.screenX, y: ev.screenY };
-      try { titlebar.setPointerCapture(ev.pointerId); } catch (_) {}
+      try { bar.setPointerCapture(ev.pointerId); } catch (_) {}
     });
-    titlebar.addEventListener('pointermove', function (ev) {
+    bar.addEventListener('pointermove', function (ev) {
       if (!dragState || ev.pointerId !== dragState.id) return;
       if (Math.abs(ev.screenX - dragState.x) + Math.abs(ev.screenY - dragState.y) < 3) return;
       dragState = null;
       call('drag');
     });
     var clearTitleDrag = function () { dragState = null; };
-    titlebar.addEventListener('pointerup', clearTitleDrag);
-    titlebar.addEventListener('pointercancel', clearTitleDrag);
-    titlebar.addEventListener('lostpointercapture', clearTitleDrag);
-    titlebar.addEventListener('dblclick', function (ev) {
-      if (ev.target && ev.target.closest && ev.target.closest('.wdd-tb-btn')) return;
-      var p = call('maximize-toggle');
-      if (p && typeof p.then === 'function') p.then(function (r) { if (r && typeof r.maximized === 'boolean') window.__wddSetWindowMaximized(r.maximized); }).catch(function () {});
-    });
+    bar.addEventListener('pointerup', clearTitleDrag);
+    bar.addEventListener('pointercancel', clearTitleDrag);
+    bar.addEventListener('lostpointercapture', clearTitleDrag);
   }
-  // 窗口边缘缩放热区：放到 body 末尾盖在面板之上 点击后调用系统原生缩放
-  var handles = document.getElementById('wdd-resize-handles');
-  if (handles) {
-    document.body.appendChild(handles);
-    handles.addEventListener('pointerdown', function (ev) {
-      if (ev.button !== 0) return;
-      var target = ev.target && ev.target.closest ? ev.target.closest('.wdd-resize') : null;
-      if (!target) return;
-      var dir = target.getAttribute('data-resize');
-      if (!dir) return;
-      ev.preventDefault();
-      call('resize-' + dir);
-    });
-  }
-  var state = call('state');
-  if (state && typeof state.then === 'function') {
-    state.then(function (r) {
-      if (!r) return;
-      if (typeof r.pinned === 'boolean') window.__wddSetWindowPinned(r.pinned);
-      if (typeof r.maximized === 'boolean') window.__wddSetWindowMaximized(r.maximized);
-    }).catch(function () {});
-  }
+  if (edges) edges.addEventListener('pointerdown', function (e) {
+    var zone = e.target && e.target.closest ? e.target.closest('[data-wdd-edge]') : null;
+    if (!zone || e.button !== 0) return;
+    e.preventDefault();
+    call('resize-' + zone.getAttribute('data-wdd-edge'));
+  });
+  if (minBtn) minBtn.addEventListener('click', function () { call('minimize'); });
+  if (close) close.addEventListener('click', function () { call('close'); });
 })();
 </script>
 <script>
@@ -421,4 +456,7 @@ html.wdd-window-maximized #wdd-resize-handles{display:none !important}
 </html>`;
 }
 
-module.exports = { renderStandaloneApp, inlineScriptSafe, safeJsonForScript, DARK_TOKENS, LIGHT_TOKENS, HOST_DARK_COLORS, HOST_LIGHT_COLORS };
+module.exports = {
+  renderStandaloneApp, renderStandaloneRobot, inlineScriptSafe, safeJsonForScript,
+  DARK_TOKENS, LIGHT_TOKENS, HOST_DARK_COLORS, HOST_LIGHT_COLORS,
+};

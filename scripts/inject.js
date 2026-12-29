@@ -2516,21 +2516,42 @@ function createBrandClickAction(options) {
 function createFabAppearance(options) {
   var styles = options.allowedStyles || ['white', 'black', 'glass'];
   var current = options.defaultStyle || 'black';
+  if (!options.sharedStyle) {
   try {
     var saved = options.storage.getItem(options.key);
-    // 主题色外观已移除：旧存档里的 theme 迁到黑色并写回，避免面板里四个单选全不亮。
+    // 主题色外观已移除：旧存档里的 theme 迁到默认外观并写回，避免面板里四个单选全不亮。
     if (saved === 'theme') {
-      saved = 'black';
+      saved = options.defaultStyle || 'black';
       options.storage.setItem(options.key, saved);
     }
     if (styles.indexOf(saved) >= 0) current = saved;
   } catch (_) {}
+  }
   if (styles.indexOf(current) < 0) current = styles[0] || 'black';
   function apply() {
     options.fab.setAttribute('data-wbs-robot-style', current);
     if (options.root) options.root.setAttribute('data-wbs-robot-style', current);
+    // 独立应用的悬浮机器人由启动器窗口直接绘制 外观设置在文档根上供页面样式读取
+    if (options.applyToDocument && document.documentElement) document.documentElement.setAttribute('data-wbs-robot-style', current);
+    // 独立应用的机器人画在启动器的悬浮小窗里 外观切换同步给启动器
+    // （共用外观还没从启动器读回来之前不回写 否则会把启动器保存的外观冲成默认值）。
+    if (ready && typeof WDD_STANDALONE !== 'undefined' && WDD_STANDALONE && window.wddSetRobotStyle) {
+      try { window.wddSetRobotStyle(current); } catch (_) {}
+    }
   }
+  var ready = !options.sharedStyle;
   apply();
+  if (options.sharedStyle) {
+    // 独立应用的机器人外观由启动器在四个产品间共用：面板打开时以启动器的当前外观为准
+    // 不再按产品各存一份 否则同一个机器人换个产品就变一种样子。
+    try {
+      Promise.resolve(options.sharedStyle()).then(function (shared) {
+        ready = true;
+        if (styles.indexOf(shared) >= 0) current = shared;
+        apply();
+      }).catch(function () { ready = true; });
+    } catch (_) { ready = true; }
+  }
   return {
     get: function () { return current; },
     set: function (value) {
@@ -3900,9 +3921,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '共享会话池': 'Shared session pool',
     '所有账号共用同一套会话和工作区 切换账号时只转移归属 不复制文件': 'All accounts share one set of sessions and workspaces. Switching accounts transfers ownership without copying files.',
     '开启共享会话池': 'Enable shared session pool',
+    '随后把现有会话的归属迁到当前账号 旧版同名目录会单独保留在 .codedaddy-pool-conflicts 下 不会合并或覆盖': 'Existing sessions will move to the signed-in account. Conflicting legacy folders are preserved separately under .codedaddy-pool-conflicts.',
+    '查看会话冲突归档': 'View archived session conflicts',
+    '暂无会话冲突归档': 'No archived session conflicts',
+    '正在迁移共享会话': 'Moving pooled sessions',
+    '已迁移 {done} / {total} 个会话': 'Moved {done} / {total} sessions',
+    '正在核对会话归属': 'Checking session ownership',
+    '文件正在占用 正在自动重试': 'File in use  Retrying',
+    '正在等待会话空闲': 'Waiting for sessions to finish',
+    '正在重试读取会话': 'Retrying the session read',
+    '累计等待 {seconds} / 30 秒': 'Total wait {seconds} / 30 s',
+    '归属迁移未完成': 'Ownership transfer incomplete',
+    '会话归属尚未确认 请先在 其他设置 中选择 切回当前账号 核对 恢复旧备份会覆盖当前会话数据库': 'Session ownership is unconfirmed. Check it using the move back option in More settings first. Restoring a backup replaces the current session database.',
+    '切号时转移归属': 'Ownership follows account switches',
+    '共享池仍有 {n} 个会话归属其他账号 可在 其他设置 中选择 切回当前账号 重试': '{n} pooled sessions still belong to other accounts. Retry from More settings using the option to move sessions back to the current account.',
     '关闭共享会话池': 'Disable shared session pool',
     '备份并开启': 'Back up and enable',
-    '开启后 所有账号共用同一套会话和工作区 切换账号只转移会话归属 不复制文件 磁盘只保留一份': 'When enabled, all accounts share the same sessions and workspaces. Switching accounts only transfers ownership; no files are copied and only one copy stays on disk.',
+    '开启后 所有账号共用同一套会话和工作区 切换账号时转移会话归属': 'All accounts share the same sessions and workspaces. Switching accounts transfers session ownership.',
     '首次开启会先备份 workbuddy.db 和 meta.json 然后合并历史同步产生的重复副本 每组保留一份 并删除其余副本的数据库记录和消息文件 此操作不可撤销': 'The first enable backs up workbuddy.db and meta.json, merges duplicate copies created by past syncs (keeping one per group), and deletes the remaining rows and message files. This cannot be undone.',
     '分支副本会保留为独立会话 {brand} 云端可能看到会话在不同账号间转移 属预期行为 如果云端同步异常 可用备份恢复': 'Branch copies remain as independent sessions. The {brand} cloud may see sessions move between accounts; this is expected. If cloud sync breaks, restore from the backup.',
     '开启后 自动同步所有会话和会话复制操作将停用': 'Automatic full sync and session copy operations are disabled while the pool is on.',
@@ -4013,6 +4048,35 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '查询参数无效 请选择近 7 30 或 90 天': 'Invalid range. Select the last 7, 30 or 90 days.',
 
     '用量统计': 'Usage statistics',
+    '导出用量报告': 'Export usage report',
+    '导出月报或年报': 'Export monthly or annual report',
+    '导出交互用量看板': 'Export Interactive Usage Dashboard',
+    '与软件内一致的交互看板': 'Interactive dashboard matching the app',
+    '单文件离线 HTML 打开即可使用': 'Saved as a single offline HTML file, open to use',
+    '页签与周期切换': 'Tabs and periods',
+    '图表与热力悬浮': 'Chart and heatmap tooltips',
+    '徽章与巅峰日下钻': 'Badges and peak day drill-down',
+    '会话搜索与排序': 'Session search and sorting',
+    '包含会话标题': 'Include session titles',
+    '取消勾选后会话标题显示为未命名会话 方便对外分享': 'When unchecked, session titles show as Untitled session for easy sharing',
+    '正在汇总本地用量快照': 'Collecting local usage snapshot',
+    '正在等待积分任务空闲': 'Waiting for the credit task to finish',
+    '正在同步积分数据': 'Syncing credit data',
+    '正在生成离线看板文件': 'Building offline dashboard file',
+    '已生成 {file}': 'Generated {file}',
+    '导出资源不可用 请重启软件后重试': 'Export runtime unavailable, please restart the app and try again',
+    '生成自包含 HTML 文件 离线可打开 可直接打印或另存 PDF': 'Creates a self-contained HTML file that opens offline and prints or saves to PDF',
+    '月报': 'Monthly report',
+    '年报': 'Annual report',
+    '类型': 'Type',
+    '周期': 'Period',
+    '本月': 'This month',
+    '今年': 'This year',
+    '生成并下载': 'Generate and download',
+    '正在准备积分数据': 'Preparing credit data…',
+    '正在汇总报告数据': 'Compiling report data…',
+    '将继续导出 Token 用量': 'Continuing with Token usage only',
+    '导出失败 请稍后重试': 'Export failed. Please retry later.',
     '更新历史积分记录': 'Update credit history',
     '正在更新历史积分记录': 'Updating credit history',
     '先显示已保存的记录 更新历史可补齐其他设备的使用记录 账号和记录越多 等待越久 可能需要数分钟': 'Saved records appear first. Update history to include usage from other devices. More accounts and records take longer; this may take several minutes.',
@@ -4173,12 +4237,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '新版文件必须输入密码 旧版导出文件可留空 导入后请在旧设备停用这些账号 多设备请分别官方登录': 'New files require a password; older exports may be left blank. Disable these accounts on the old device after importing. Sign in officially on each device.',
     '导入 {brand} 导出的账号备份或设置 选择文件后输入导出密码 迁移后请在旧设备停用这些账号': 'Import an account backup or settings exported by {brand}, then enter its export password. After migration, disable these accounts on the old device.', '新版文件请输入密码 已有的相同短语会自动跳过': 'Enter the password for the new file; duplicate phrases are skipped.',
     '电脑睡眠': 'Computer sleep', '存储占用': 'Storage usage', '允许电脑睡眠': 'Allow computer sleep', '持续禁止睡眠': 'Keep awake', '会话结束后自动睡眠': 'Auto-sleep after sessions end', '不干预 由系统电源设置决定': 'No intervention; follows system power settings', '保持唤醒 防黑屏锁屏': 'Stay awake to prevent screen lock', '任一会话运行中保持唤醒 全部结束后且距最后一次操作满 5 分钟 自动睡眠并熄屏': 'Stay awake while any session runs; auto-sleep after all sessions end and 5 minutes have passed since the last input', '本页睡眠均指系统睡眠 不会进入硬盘休眠': 'Sleep on this page means system sleep, not hibernate-to-disk', '监控中 会话运行中 保持唤醒': 'Monitoring; session running, staying awake', '全部会话已结束 距自动睡眠还差 {time}': 'All sessions ended; auto-sleep in {time}', '全部会话已结束 即将自动睡眠': 'All sessions ended; sleeping shortly', '无法确认会话状态或空闲 保持唤醒 将在 {time} 后回退': 'Cannot confirm session or idle state; staying awake, will fall back in {time}', '无法确认会话状态或空闲 保持唤醒': 'Cannot confirm session or idle state; staying awake', '自动睡眠未生效 保持唤醒 将在 {time} 后重试': 'Auto-sleep did not take effect; staying awake, retrying in {time}', '条件已满足 正在进入睡眠': 'Conditions met; entering sleep', '监控中': 'Monitoring', '保持唤醒未生效 请重新选择模式': 'Keep awake is not active; select the mode again', '保持唤醒进程异常退出 请重新选择模式': 'Keep-awake process exited unexpectedly; select the mode again', '无法确认会话状态或用户空闲 已恢复允许电脑睡眠 本次未主动睡眠': 'Cannot confirm session or idle state; restored Allow computer sleep without sleeping', '允许显示器睡眠': 'Allow display sleep', '禁止睡眠时 是否允许显示器单独黑屏': 'When sleep is blocked, allow the display to turn off', '保持唤醒 锁屏由系统策略决定': 'Stay awake; screen lock follows system policy',
-    '保存本地错误诊断': 'Save local error diagnostics', '仅本机': 'Local only', '由环境变量控制': 'Controlled by environment variable', '默认开启 设置读取失败': 'Enabled by default · failed to read setting', '保存中': 'Saving…', '远程错误上报已关闭 此开关仅控制是否把脱敏后的错误详情写入本机诊断日志 不包含账号 会话内容 Token 或 API Key 也不会上传任何服务器': 'Remote error reporting is disabled. This switch only controls whether redacted error details are written to the local diagnostic log. No accounts, session content, tokens, or API keys are included, and nothing is uploaded.', '仅写入本机诊断日志 不上传服务器': 'Writes local diagnostic logs only; nothing is uploaded', '已关闭 仅保留基础日志': 'Off; only basic logs are kept', '查看本地诊断说明': 'View local diagnostics details', '问题反馈': 'Report an issue', '会话监听日志': 'Session monitor log', '仅保存在当前页面内存': 'Stored only in this page memory',
+    '保存本地错误诊断': 'Save local error diagnostics', '仅本机': 'Local only', '由环境变量控制': 'Controlled by environment variable', '默认开启 设置读取失败': 'Enabled by default failed to read setting', '保存中': 'Saving', '远程错误上报已关闭 此开关仅控制是否把脱敏后的错误详情写入本机诊断日志 不包含账号 会话内容 Token 或 API Key 也不会上传任何服务器': 'Remote error reporting is disabled. This switch only controls whether redacted error details are written to the local diagnostic log. No accounts, session content, tokens, or API keys are included, and nothing is uploaded.', '仅写入本机诊断日志 不上传服务器': 'Writes local diagnostic logs only; nothing is uploaded', '已关闭 仅保留基础日志': 'Off; only basic logs are kept', '查看本地诊断说明': 'View local diagnostics details', '问题反馈': 'Report an issue', '会话监听日志': 'Session monitor log', '仅保存在当前页面内存': 'Stored only in this page memory',
     '权限免打扰': 'Permission quiet mode', '异常中断会话': 'Continue interrupted sessions', '决策弹窗': 'Decision prompts', '用弹窗提问': 'Ask with a dialog', '确认弹窗自动允许': 'Auto-allow confirmation dialogs', '自动同步所有会话': 'Auto-sync all sessions', '会话消息索引': 'Message index', '引用消息文本': 'Quote message text', '选择登录方式': 'Choose a login method', '假退出': 'Soft logout', '无感登录': 'Seamless login',
     '未设置': 'Not set', '当前使用中': 'Currently active', '停止生成': 'Stop generating', '正常重启': 'Restart normally', '清空日志': 'Clear log', '开发者工具': 'Developer tools', '隐藏功能': 'Hidden feature', '卡死': 'Stuck', '任务': 'Task', '空间': 'Workspace', '全部': 'All', '今天': 'Today', '近 7 天': 'Last 7 days', '近 30 天': 'Last 30 days', '企业配额': 'Enterprise quota', '积分到期分布': 'Credit expiry distribution',
     '连接新服务': 'Connecting to service…', '等待中': 'Waiting', '运行中': 'Running', '空闲': 'Idle', '已中断': 'Interrupted', '已停止': 'Stopped', '未确认': 'Unconfirmed', '等待确认': 'Waiting for confirmation', '等待新回复': 'Waiting for a new reply', '等待会话': 'Waiting for session', '等待允许': 'Waiting for approval', '整理中': 'Organizing', '恢复中': 'Restoring', '即将完成': 'Finishing…', '已继续': 'Continued', '检测到会话异常中断 即将自动发送 ': 'An interrupted session was detected. Sending ', '自动发送失败 请手动点击发送': 'Automatic send failed. Please click Send manually', '底层发送失败 请手动发送': 'Underlying send failed. Please send manually',
     '导入中': 'Importing…', ' 个任务': ' task(s)', '导入任务': 'Import tasks', '导出任务': 'Export tasks', '请先勾选要导出的任务': 'Select tasks to export first', '选择 JSON 或 ZIP 任务文件': 'Choose a JSON or ZIP task file', '读取任务文件': 'Reading task file…', '任务导出成功': 'Tasks exported', '导入失败': 'Import failed', '导出失败': 'Export failed', '可导入': 'Ready to import', '已存在 将跳过': 'Already exists; skipped', '不兼容 无法导入': 'Incompatible; cannot import', '导入后保持停用 可在任务列表中启用 相同 ID 的任务会跳过': 'Imported tasks stay disabled until you enable them. Existing task IDs are skipped.', '任务文件不能超过 8 MiB': 'Task files must not exceed 8 MiB', '缺少必填参数': 'Required inputs are missing', '需要更新 WorkDaddy': 'Requires a newer WorkDaddy version', '不支持当前客户端或系统': 'Unsupported client or platform', '文件不是自动化任务 JSON': 'Not an automation task JSON file', '任务格式或能力不受支持': 'Unsupported task format or capabilities',
-    '发现更多自动化任务': 'Discover more automations', '正在发现': 'Discovering…', '搜索任务名称': 'Search task names', '没有匹配的任务': 'No matching tasks', '暂未发现公开任务': 'No public tasks found', '公开任务加载失败': 'Could not load public tasks', '这些任务来自互联网公开仓库 均为第三方内容 与 {brand} 无归属关系 导入后默认停用 请先安全评估再启用': 'These tasks come from public repositories and are third-party content unaffiliated with {brand}. Imported tasks stay disabled; review them before enabling.', '部分来源暂时无法访问 当前显示上次缓存的结果': 'Some sources are unavailable. Showing cached results.', '暂无说明': 'No description', '不兼容': 'Incompatible', '无法打开仓库': 'Could not open repository', '任务已导入 启用后生效': 'Task imported. Enable it to run.', '任务已存在 未重复导入': 'Task already exists and was not imported again.', '我也要出现在这里': 'Publish my tasks', '我的收藏': 'My favorites', '暂无收藏的任务': 'No favorites yet', '收藏任务': 'Favorite task', '取消收藏': 'Remove favorite', '收藏失败': 'Favorite failed', '提交公开任务': 'Publish public tasks', '收录 GitHub 和 Gitee 公开仓库 参考': 'Public GitHub and Gitee repositories are indexed. See', '将任务 JSON 放在 tasks/ 目录 并在仓库描述中加入 WorkDaddyAutomationRepository': 'Put task JSON files in tasks/ and add WorkDaddyAutomationRepository to the repository description.', '查看示例仓库': 'View example repository', '上一页': 'Previous', '下一页': 'Next', ' 匹配 ': ' · Matches ', '安全评估': 'Safety review', '评估中': 'Reviewing…', '安全评估会话已创建': 'Safety review session created', '安全评估失败': 'Safety review failed', '会话创建失败': 'Could not create the session', '无法读取评估状态': 'Could not read review status', '未返回安全评估运行记录': 'No safety review run was returned', '无法创建会话': 'Could not create a session', '评估会话仍在创建 请稍后在 {brand} 中查看': 'The review session is still being created; check {brand} shortly.',
+    '发现更多自动化任务': 'Discover more automations', '正在发现': 'Discovering', '搜索任务名称': 'Search task names', '没有匹配的任务': 'No matching tasks', '暂未发现公开任务': 'No public tasks found', '公开任务加载失败': 'Could not load public tasks', '这些任务来自互联网公开仓库 均为第三方内容 与 {brand} 无归属关系 导入后默认停用 请先安全评估再启用': 'These tasks come from public repositories and are third-party content unaffiliated with {brand}. Imported tasks stay disabled; review them before enabling.', '部分来源暂时无法访问 当前显示上次缓存的结果': 'Some sources are unavailable. Showing cached results.', '暂无说明': 'No description', '不兼容': 'Incompatible', '无法打开仓库': 'Could not open repository', '任务已导入 启用后生效': 'Task imported. Enable it to run.', '任务已存在 未重复导入': 'Task already exists and was not imported again.', '我也要出现在这里': 'Publish my tasks', '我的收藏': 'My favorites', '暂无收藏的任务': 'No favorites yet', '收藏任务': 'Favorite task', '取消收藏': 'Remove favorite', '收藏失败': 'Favorite failed', '提交公开任务': 'Publish public tasks', '收录 GitHub 和 Gitee 公开仓库 参考': 'Public GitHub and Gitee repositories are indexed. See', '将任务 JSON 放在 tasks/ 目录 并在仓库描述中加入 WorkDaddyAutomationRepository': 'Put task JSON files in tasks/ and add WorkDaddyAutomationRepository to the repository description.', '查看示例仓库': 'View example repository', '上一页': 'Previous', '下一页': 'Next', ' 匹配 ': ' Matches ', '安全评估': 'Safety review', '评估中': 'Reviewing', '安全评估会话已创建': 'Safety review session created', '安全评估失败': 'Safety review failed', '会话创建失败': 'Could not create the session', '无法读取评估状态': 'Could not read review status', '未返回安全评估运行记录': 'No safety review run was returned', '无法创建会话': 'Could not create a session', '评估会话仍在创建 请稍后在 {brand} 中查看': 'The review session is still being created; check {brand} shortly.',
     '已复制 ': 'Copied ', ' 平均复制速率 ': ' · Average copy speed ', '按实际复制成功的数据量除以同步耗时计算 包含校验和备份时间': 'Copied data divided by sync duration, including verification and backups',
     '同步数据量和速率': 'Sync data and speed',
     '同步数据量': 'Sync data',
@@ -4194,7 +4258,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '本机独立应用面板 不注入官方客户端 不改官方安装包': 'Standalone local panel · no injection into the official app · official app untouched', '多账号备份 自动化任务 会话同步 存储占用 资源分配同步 账号与配置存储本机 不上传任何账号数据': 'Multi-account backup, automation tasks, session sync, storage usage, resource sync. Accounts and settings stay on this machine. No account data is uploaded.', '问题反馈': 'Report an issue',
     // —— 关于页匿名使用统计开关 ——
     '匿名使用统计': 'Anonymous usage statistics',
-    '统计匿名安装标识 产品 版本 系统 语言与主题 每日活跃 页签点击与功能使用次数': 'Collects anonymous install ID, product, version, OS, language and theme, daily active use, tab clicks and feature usage counts', '仅用于后续功能优化优先级与开发优先级': 'Used only to prioritize feature optimization and development',
+    '统计匿名安装标识 产品 版本 系统 每日活跃 功能使用次数': 'Collects anonymous install ID, product, version, OS, daily active use and feature usage counts', '仅用于后续功能优化优先级与开发优先级': 'Used only to prioritize feature optimization and development',
     '已开启 仅上传匿名使用统计': 'On. Anonymous usage statistics only',
     '已关闭 不收集也不上传': 'Off. Nothing is collected or uploaded',
     '统计服务未配置 暂不上传数据': 'Statistics service not configured. Nothing is uploaded',
@@ -4666,6 +4730,29 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '近 1 年': 'Past 12 months',
     '活跃周数': 'Active weeks',
     '最高单周': 'Peak week',
+    '近 180 天': 'Last 180 days',
+    '用量类型': 'Usage type',
+    '返回面板': 'Back to dashboard',
+    '积分调用': 'Credit calls',
+    '单次消耗': 'Avg per call',
+    '平均每次调用积分': 'Average credits per call',
+    '调用次数': 'Total calls',
+    '日均': 'Daily avg ',
+    '活跃率': 'Active rate ',
+    '对比昨日': 'vs yesterday',
+    '对比前 {days} 天': 'vs prior {days} days',
+    '展开其余 {n} 个': 'Show {n} more',
+    '热力图粒度': 'Heatmap granularity',
+    '热力图范围': 'Heatmap range',
+    '核心指标': 'Key figures',
+    '排行与明细': 'Rankings & details',
+    '缓存命中占比': 'Cache hit share',
+    '今日进行中': 'Today in progress',
+    '有调用的自然日': 'Days with usage',
+    '有积分消耗的自然日': 'Days with credit usage',
+    '关闭导出': 'Close export',
+    '导出周期': 'Export period',
+    '报告类型': 'Report type',
     '正在读取 Token 用量': 'Reading token usage…',
     '加载账号中': 'Loading accounts…',
     // —— 品牌动态句（宿主官方名/产品名在运行时拼接，词典只留 {brand}/{product} 占位）——
@@ -4773,7 +4860,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '删除选中及所有账号的同源副本': 'Delete selected and the same session in every account',
     '暂无可用备份': 'No backup available',
     '取消自动同步': 'Cancel auto-sync',
-    '上次迁移未完成 请到其他设置里点恢复备份完成恢复': 'The previous migration did not finish. Open Other settings and click Restore backup to complete it.',
     // —— 全局折叠与连接图（整句收录）——
     '折叠全部': 'Collapse all',
     '展开全部': 'Expand all',
@@ -4949,6 +5035,105 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '只合并账号备注 排序 主账号 常用设置与自动化任务 不会写入登录凭据 下一步可预览确认 本机没有的账号会先保存 登录或迁入后自动套用': 'Merges account notes, order, primary account, common settings and automation tasks only. No sign-in credentials are written. You can preview before applying. Accounts not on this device are saved and applied after you sign in or import them.',
     '本机没有该账号': 'Not on this device',
     '没有通用设置需要应用': 'No general settings to apply',
+    '用量': 'Usage',
+    '占比': 'Share',
+    '徽章': 'Badges',
+    '未命名会话': 'Untitled session',
+    '免费': 'Free',
+    '未知模型': 'Unknown model',
+    '近一年足迹': 'Year in Review',
+    '近一年活跃天数占比': 'Share of active days in the past year',
+    '收起徽章': 'Hide badges',
+    '展开徽章': 'Show badges',
+    '当前连续': 'Current streak',
+    '今天已有用量': 'Active today',
+    '今天未用 连击保留中': 'No usage yet today, streak kept',
+    '今天使用即可开启连击': 'Use today to start a streak',
+    '最长连续': 'Best streak',
+    '近一年最高纪录': 'Best in past year',
+    '近一年累计': 'Past year total',
+    '近一年活跃率 {pct}': '{pct} active rate',
+    '共 {calls} 次调用 覆盖 {ws} 个工作区': '{calls} calls across {ws} workspaces',
+    '共 {calls} 次调用': '{calls} calls',
+    '十枚徽章全部点亮': 'All 10 badges unlocked',
+    '每一步投入都被记录': 'Every bit of usage recorded',
+    '下一枚徽章': 'Next badge',
+    '距达成还差 {n}': '{n} to go',
+    '初次启程': 'First Spark',
+    '七日连击': '7-Day Streak',
+    '月度同行': '30-Day Club',
+    '持之以恒': 'Unstoppable',
+    '百日相伴': '100-Day Club',
+    '千次对话': '1K Calls',
+    '纵横空间': 'Explorer',
+    '小有所成': 'Milestone',
+    '厚积薄发': 'Momentum',
+    '登峰造极': 'Legend',
+    '近一年至少活跃 1 天': 'Active for at least 1 day in the past year',
+    '最长连续使用达到 7 天': 'Reach a 7-day usage streak',
+    '近一年累计活跃 30 天': 'Reach 30 active days in the past year',
+    '最长连续使用达到 30 天': 'Reach a 30-day usage streak',
+    '近一年累计活跃 100 天': 'Reach 100 active days in the past year',
+    '近一年累计调用达到 1000 次': 'Reach 1,000 calls in the past year',
+    '近一年用量覆盖 5 个工作区': 'Use 5 distinct workspaces in the past year',
+    '近一年累计消耗达到 1 万积分': 'Spend 10,000 credits in the past year',
+    '近一年累计 Token 达到 1 亿': 'Use 100M tokens in the past year',
+    '近一年累计消耗达到 5 万积分': 'Spend 50,000 credits in the past year',
+    '近一年累计 Token 达到 10 亿': 'Use 1B tokens in the past year',
+    '近一年累计消耗达到 20 万积分': 'Spend 200,000 credits in the past year',
+    '近一年累计 Token 达到 100 亿': 'Use 10B tokens in the past year',
+    '巅峰时刻': 'Peak Moments',
+    '点击巅峰日期查看当天构成': 'Select a peak day to see its breakdown',
+    '日均的 {n} 倍': '{n}× daily avg',
+    '占区间 {pct}': '{pct} of period',
+    '当天构成': 'Day breakdown',
+    '当天模型分布': 'Models that day',
+    '当天热门会话': 'Top sessions that day',
+    '该时间范围暂无用量记录': 'No usage in this time range',
+    '当天暂无模型数据': 'No model data for this day',
+    '当天暂无可归属会话': 'No attributable sessions for this day',
+    '切换更长时间范围可对比更多巅峰日': 'Switch to a longer range to compare more peak days',
+    '24 小时节律': '24-Hour Rhythm',
+    '夜猫子': 'Night Owl',
+    '早起鸟': 'Early Bird',
+    '日间专注': 'Daytime Focus',
+    '晚间高效': 'Evening Focus',
+    '全天均衡': 'Balanced All Day',
+    '蓄势待发': 'Warming Up',
+    '最高产时段 {start} 点到 {end} 点 占全天 {pct}': 'Peak window {start}:00 to {end}:00 at {pct} of total',
+    '峰值时段 {h}': 'Peak hour {h}',
+    '深夜 0 点到 6 点贡献 {pct}': 'Midnight to 6 AM contributes {pct}',
+    '近一年积分明细已永久保存在本机': 'Full-year credit details saved permanently on this PC',
+    '全年明细已覆盖 {pct} 本地数据先行展示': '{pct} detail coverage Local data shown first',
+    '已同步天数自动跳过': 'Synced days are skipped automatically',
+    '同步全年明细': 'Sync yearly details',
+    '同步中 {pct}': 'Syncing {pct}',
+    '等待当前积分查询': 'Waiting for active query',
+    '明细同步未完成 可点击按钮重试': 'Detail sync incomplete Click button to retry',
+    '该区间暂无小时用量': 'No hourly usage in this period',
+    '会话用量': 'Session Usage',
+    '工作区用量': 'Workspace Usage',
+    '{n} 个会话': '{n} sessions',
+    '{n} 个工作区': '{n} workspaces',
+    '按 Token': 'By Token',
+    '按积分': 'By Credits',
+    '搜索会话标题或工作区': 'Search session titles or workspaces',
+    '没有匹配的会话': 'No matching sessions',
+    '该区间暂无可统计的会话': 'No sessions in this period',
+    '该区间暂无工作区用量': 'No workspace usage in this period',
+    '未关联会话': 'Unlinked sessions',
+    '未关联工作区': 'No workspace',
+    '未在工作区': 'Not in a workspace',
+    '非工作区': 'Non-workspace',
+    '未绑定项目目录的会话': 'Sessions not tied to a project folder',
+    '已删除工作区': 'Deleted workspace',
+    '已删除工作区 保留近一年用量': 'Deleted workspace, usage kept for the past year',
+    '未关联积分': 'Unmatched credits',
+    '未关联会话积分 {credit} 占区间积分 {pct}': '{credit} unmatched ({pct} of period credits)',
+    '积分含精确匹配与活跃时段邻近匹配': 'Credits include exact ID and nearby-activity matches',
+    '积分仅展示已匹配到会话的部分': 'Credits show only amounts matched to sessions',
+    '覆盖工作区': 'Workspaces',
+    '正在整理会话与工作区': 'Preparing sessions and workspaces',
   };
   function wbsSystemLanguage() {
     var value = String((navigator && (navigator.language || navigator.userLanguage)) || '').toLowerCase();
@@ -5631,7 +5816,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     });
   }
 
-  // 匿名使用统计：只上报页签点击与面板打开活跃，是否上传与接收端由守护进程控制；失败静默不影响界面。
+  // 匿名使用统计：只上报面板打开活跃与功能使用次数，是否上传与接收端由守护进程控制；失败静默不影响界面。
   var wbsUsageActiveSentAt = 0;
   var wbsUsageActiveDay = '';
   function wbsUsageActive() {
@@ -5641,13 +5826,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     if (day === wbsUsageActiveDay && now - wbsUsageActiveSentAt < 3600000) return;
     wbsUsageActiveSentAt = now;
     wbsUsageActiveDay = day;
-    var theme = '';
-    try { if (typeof currentThemeId !== 'undefined' && currentThemeId) theme = String(currentThemeId); } catch (_) {}
     try {
       api('/api/usage/active', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ locale: typeof WBS_LANGUAGE !== 'undefined' ? WBS_LANGUAGE : 'zh', theme: theme }),
+        body: '{}',
       }).catch(function () {});
     } catch (_) {}
   }
@@ -16079,7 +16262,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
     applyInjectedI18n();
 
-    // 新版本首次启动的统计告知，延后到面板首屏渲染完成后再弹，避免遮挡加载过程。
+    // 首次安装的统计告知，延后到面板首屏渲染完成后再弹，避免遮挡加载过程。
     setTimeout(function () { try { showTelemetryNoticeOnce(); } catch (_) {} }, 800);
 
     // 不同客户端只开放明确支持的能力；保留统一面板结构可避免模式切换时布局抖动。
@@ -19622,10 +19805,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       setBuildTimeout(refreshAutomationStop, 700);
     }
     var fabAppearance = createFabAppearance({
-      fab: fab, root: root, storage: localStorage, key: 'wbs-fab-style-' + PROFILE_ID,
-      defaultStyle: 'black',
-      // 毛玻璃外观的开关是 glassRobot（与图标卡的 programIcon 早已拆开），不再借用 nativeComposer。
-      allowedStyles: CAPS.glassRobot === false ? ['white', 'black'] : undefined,
+      fab: fab, root: root, storage: localStorage,       key: 'wbs-fab-style-' + PROFILE_ID,
+      defaultStyle: WDD_STANDALONE ? 'white' : 'black',
+      // 独立应用默认白色 只提供白色与黑色两种机器人外观；毛玻璃外观开关走 glassRobot。
+      allowedStyles: WDD_STANDALONE ? ['white', 'black'] : (CAPS.glassRobot === false ? ['white', 'black'] : undefined),
+      applyToDocument: WDD_STANDALONE,
+      // 独立应用的外观开关值与机器人都由启动器统一保存 四个产品共用同一个机器人外观。
+      sharedStyle: WDD_STANDALONE ? function () {
+        return window.wddWindowAction('state').then(function (state) { return state && state.style; });
+      } : null,
     });
     var panel = root.querySelector('.wbs-panel');
     // 面板高度：贴底停靠，往上拖就是变高。高度按产品落盘，重开面板 / 重载页面都沿用，
@@ -21929,56 +22117,461 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return String(Math.round(number));
     }
 
+    var usageSparkSeq = 0;
+    // 看板模型图标目录：仅接受清洗后的内联 svg 或 data:image base64 图片，绝不渲染 http/file 地址。
+    var usageStatsIconCatalog = { version: -1, loaded: false, models: {}, families: {} };
+    var usageStatsIconsSeeded = false;
+    var usageStatsIconFamilyOrder = [
+      'openai', 'deepseek', 'gemini', 'claude', 'kimi', 'grok', 'xai', 'hunyuan', 'hy',
+      'auto-chat', 'auto', 'glm', 'minimax', 'qwen', 'stepfun', 'doubao', 'xiaomi-mimo', 'mimo', 'xiaomi',
+    ];
+    var usageStatsIconBrandAlias = { moonshot: 'kimi', anthropic: 'claude', mimo: 'xiaomi-mimo' };
+    var usageStatsIconTierAlias = { 'fast-model': 'fast', 'balanced-model': 'balanced', 'primary-model': 'primary', 'deep-model': 'deep' };
+
+    function usageStatsStripCssVars(svg) {
+      var out = '', idx = 0;
+      while (idx < svg.length) {
+        var vi = svg.indexOf('var(', idx);
+        if (vi < 0) { out += svg.slice(idx); break; }
+        var depth = 0, j = vi + 3, quote = '';
+        for (; j < svg.length; j++) {
+          var ch = svg[j];
+          if (quote) { if (ch === quote) quote = ''; continue; }
+          if (ch === '"' || ch === "'") { quote = ch; continue; }
+          if (ch === '(') depth++;
+          else if (ch === ')') { depth--; if (depth === 0) { j++; break; } }
+        }
+        out += svg.slice(idx, vi) + 'currentColor';
+        idx = j;
+      }
+      return out;
+    }
+
+    function usageStatsNormalizeIcon(desc) {
+      if (!desc || typeof desc !== 'object') return null;
+      if (desc.type === 'svg' && typeof desc.markup === 'string') {
+        var markup = desc.markup.replace(/^\s+/, '');
+        if (markup.length < 10 || markup.length > 262144 || markup.indexOf('<svg') !== 0) return null;
+        if (/<scr[i]pt\b|<foreignobject\b|<iframe\b|<style\b|\son[a-z]+\s*=|javascript\s*:|(?:xlink:)?href\s*=\s*["']\s*(?!#)|url\(\s*['"]?(?!#)/i.test(markup)) return null;
+        markup = usageStatsStripCssVars(markup);
+        var openEnd = markup.indexOf('>');
+        if (openEnd > 0 && !/\sfill=/.test(markup.slice(0, openEnd))) markup = '<svg fill="currentColor"' + markup.slice(4);
+        return { type: 'svg', markup: markup };
+      }
+      if (desc.type === 'img' && typeof desc.src === 'string') {
+        var src = desc.src;
+        if (src.length > 262144 || !/^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(src)) return null;
+        return { type: 'img', src: src };
+      }
+      return null;
+    }
+
+    function usageStatsSetIconCatalog(raw) {
+      if (!raw || typeof raw !== 'object' || raw.ok === false || raw.unchanged) return false;
+      if (!raw.models && !raw.families && !raw.icons && usageStatsIconCatalog.loaded) return false;
+      var iconsTable = {};
+      var rawIcons = raw.icons && typeof raw.icons === 'object' ? raw.icons : {};
+      Object.keys(rawIcons).forEach(function (key) {
+        var clean = usageStatsNormalizeIcon(rawIcons[key]);
+        if (clean) iconsTable[key] = clean;
+      });
+      var resolveRef = function (value) {
+        if (typeof value === 'string') return iconsTable[value] || null;
+        if (value && typeof value === 'object') {
+          if (value.type) return usageStatsNormalizeIcon(value);
+          if (typeof value.i === 'string' && iconsTable[value.i]) return iconsTable[value.i];
+          return usageStatsNormalizeIcon(value.icon) || usageStatsNormalizeIcon(value.i);
+        }
+        return null;
+      };
+      var families = {};
+      var rawFamilies = raw.families && typeof raw.families === 'object' ? raw.families : {};
+      Object.keys(rawFamilies).forEach(function (key) {
+        var clean = resolveRef(rawFamilies[key]);
+        if (clean) families[String(key).toLowerCase()] = clean;
+      });
+      var models = {};
+      var rawModels = raw.models && typeof raw.models === 'object' ? raw.models : {};
+      Object.keys(rawModels).forEach(function (key) {
+        var val = rawModels[key];
+        var icon = resolveRef(val);
+        var iconKey = val && typeof val === 'object' ? String(val.k || val.iconKey || '').toLowerCase() : '';
+        models[String(key).toLowerCase()] = { icon: icon, iconKey: iconKey };
+      });
+      var nextVersion = Number(raw.version);
+      if (!isFinite(nextVersion) || nextVersion <= 0) nextVersion = (usageStatsIconCatalog.version || 0) + 1;
+      usageStatsIconCatalog = { version: nextVersion, loaded: true, models: models, families: families };
+      usageStatsIconsSeeded = true;
+      return true;
+    }
+
+    function usageStatsSeedIconsFromWindow() {
+      if (usageStatsIconsSeeded || typeof window === 'undefined' || !window.__WBS_USAGE_MODEL_ICONS__) return false;
+      return usageStatsSetIconCatalog(window.__WBS_USAGE_MODEL_ICONS__);
+    }
+
+    function usageStatsIconsOfflineMode() {
+      return typeof window !== 'undefined' && !!window.__WBS_USAGE_ICONS_OFFLINE__;
+    }
+
+    function usageStatsLookupIcon(label, modelId) {
+      if (!usageStatsIconCatalog.loaded) usageStatsSeedIconsFromWindow();
+      var models = usageStatsIconCatalog.models || {};
+      var fams = usageStatsIconCatalog.families || {};
+      var rawCandidates = [String(modelId == null ? '' : modelId).trim().toLowerCase(), String(label == null ? '' : label).trim().toLowerCase()];
+      var candidates = [];
+      rawCandidates.forEach(function (s) {
+        if (!s) return;
+        if (candidates.indexOf(s) < 0) candidates.push(s);
+        var colon = s.lastIndexOf(':');
+        if (colon >= 0 && colon + 1 < s.length && candidates.indexOf(s.slice(colon + 1)) < 0) candidates.push(s.slice(colon + 1));
+      });
+      var entry = null;
+      for (var i = 0; i < candidates.length; i++) {
+        if (models[candidates[i]]) { entry = models[candidates[i]]; break; }
+      }
+      if (entry && entry.icon) return entry.icon;
+
+      var familyCandidates = [];
+      if (entry && entry.iconKey) familyCandidates.push(entry.iconKey);
+      candidates.forEach(function (c) { familyCandidates.push(c); });
+      familyCandidates.slice().forEach(function (k) {
+        if (usageStatsIconTierAlias[k]) familyCandidates.push(usageStatsIconTierAlias[k]);
+        Object.keys(usageStatsIconTierAlias).forEach(function (aliasKey) {
+          if (usageStatsIconTierAlias[aliasKey] === k) familyCandidates.push(aliasKey);
+        });
+      });
+      for (var f = 0; f < familyCandidates.length; f++) {
+        var fk = familyCandidates[f];
+        if (fk && fk !== 'default' && fams[fk]) return fams[fk];
+      }
+      for (var c = 0; c < familyCandidates.length; c++) {
+        var text = familyCandidates[c];
+        if (!text || text === 'default' || text === 'auto') continue;
+        var norm = text.indexOf('gpt') >= 0 ? 'openai' : text;
+        if (/(^|[^a-z0-9])o[134](?:-|$)/.test(text) && fams.openai) return fams.openai;
+        for (var t = 0; t < usageStatsIconFamilyOrder.length; t++) {
+          var token = usageStatsIconFamilyOrder[t];
+          if (norm.indexOf(token) < 0) continue;
+          var target = usageStatsIconBrandAlias[token] || token;
+          if (fams[target]) return fams[target];
+          if (target === 'xiaomi-mimo' && fams.xiaomi) return fams.xiaomi;
+          if ((target === 'hy' || target === 'hy3') && fams.hunyuan) return fams.hunyuan;
+        }
+      }
+      return fams['default'] || fams['auto'] || null;
+    }
+
+    function usageStatsModelIconHtml(label, modelId) {
+      var icon = usageStatsLookupIcon(label, modelId);
+      if (icon && icon.type === 'svg') return '<span class="wbs-us-model-ico is-svg" aria-hidden="true">' + icon.markup + '</span>';
+      if (icon && icon.type === 'img') return '<span class="wbs-us-model-ico is-img" aria-hidden="true"><img src="' + icon.src + '" alt="" /></span>';
+      var text = String(label == null ? '' : label);
+      var letter = '';
+      for (var i = 0; i < text.length; i++) {
+        var ch = text.charAt(i), code = ch.charCodeAt(0);
+        if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 0x4e00 && code <= 0x9fa5)) {
+          letter = ch.toUpperCase();
+          break;
+        }
+      }
+      return '<span class="wbs-us-model-ico is-letter" aria-hidden="true">' + (letter || '?') + '</span>';
+    }
+
+    function usageStatsRefreshIconSlots(rootNode) {
+      if (!rootNode || !rootNode.querySelectorAll) return 0;
+      var slots = rootNode.querySelectorAll('[data-us-icon-label]');
+      var updated = 0;
+      for (var i = 0; i < slots.length; i++) {
+        var slot = slots[i];
+        var label = slot.getAttribute('data-us-icon-label') || '';
+        var modelId = slot.getAttribute('data-us-icon-id') || '';
+        var html = usageStatsModelIconHtml(label, modelId);
+        if (slot.innerHTML !== html) { slot.innerHTML = html; updated++; }
+      }
+      return updated;
+    }
+
+    function usageStatsExportModelIcons() {
+      if (!usageStatsIconCatalog.loaded) usageStatsSeedIconsFromWindow();
+      var list = [], icons = {};
+      var refOf = function (icon) {
+        if (!icon) return '';
+        var idx = list.indexOf(icon);
+        if (idx < 0) {
+          idx = list.length;
+          list.push(icon);
+          icons['e' + (idx + 1)] = icon;
+        }
+        return 'e' + (idx + 1);
+      };
+      var modelsOut = {};
+      var keys = Object.keys(usageStatsIconCatalog.models || {}).slice(0, 1600);
+      for (var i = 0; i < keys.length; i++) {
+        var entry = usageStatsIconCatalog.models[keys[i]];
+        if (!entry) continue;
+        modelsOut[keys[i]] = { i: refOf(entry.icon), k: entry.iconKey || '' };
+      }
+      return { version: usageStatsIconCatalog.version || 1, models: modelsOut, icons: icons, families: usageStatsIconCatalog.families || {} };
+    }
+
+    function usageNiceScale(maxValue) {
+      var max = Math.max(0, Number(maxValue) || 0);
+      if (!(max > 0)) return { step: 1, yMax: 1, ticks: [0, 1] };
+      var raw = max / 4;
+      var mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
+      var norm = raw / mag;
+      var mult = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+      var step = mult * mag;
+      var intervals = Math.max(1, Math.min(6, Math.ceil(max / step - 1e-9)));
+      var yMax = Number((step * intervals).toPrecision(12));
+      var ticks = [];
+      for (var i = 0; i <= intervals; i++) ticks.push(Number((step * i).toPrecision(12)));
+      return { step: step, yMax: yMax, ticks: ticks };
+    }
+
+    function usageAxisTickText(value, step, maxValue) {
+      var v = Number(value) || 0;
+      var st = Math.abs(Number(step)) || 1;
+      if (!v) return '0';
+      var ref = Math.abs(Number(maxValue)) || Math.max(Math.abs(v), st);
+      var units = [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']];
+      var div = 1, suffix = '';
+      for (var i = 0; i < units.length; i++) {
+        if (ref >= units[i][0]) { div = units[i][0]; suffix = units[i][1]; break; }
+      }
+      var scaledStep = st / div;
+      var decimals = 0;
+      while (decimals < 4 && Math.abs(scaledStep * Math.pow(10, decimals) - Math.round(scaledStep * Math.pow(10, decimals))) > 1e-6) decimals++;
+      var text = (v / div).toFixed(decimals);
+      if (decimals > 0 && text.indexOf('.') >= 0) text = text.replace(/0+$/, '').replace(/\.$/, '');
+      return text + suffix;
+    }
+
+    function usageRgba(color, alpha) {
+      var raw = String(color || '').trim();
+      if (!raw || raw.indexOf('var(') >= 0 || raw.indexOf('color-mix') >= 0) return '';
+      var r = 0, g = 0, b = 0, a = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1, m;
+      if ((m = raw.match(/^#([0-9a-f]{3,8})$/i))) {
+        var hex = m[1];
+        if (hex.length === 3 || hex.length === 4) hex = hex.split('').map(function (c) { return c + c; }).join('');
+        if (hex.length !== 6 && hex.length !== 8) return '';
+        r = parseInt(hex.slice(0, 2), 16); g = parseInt(hex.slice(2, 4), 16); b = parseInt(hex.slice(4, 6), 16);
+        if (hex.length === 8 && !Number.isFinite(alpha)) a = parseInt(hex.slice(6, 8), 16) / 255;
+      } else if ((m = raw.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\s*\)/i))) {
+        r = Number(m[1]); g = Number(m[2]); b = Number(m[3]);
+        if (!Number.isFinite(alpha) && m[4] != null) a = Math.max(0, Math.min(1, Number(m[4])));
+      } else if ((m = raw.match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\s*\)/i))) {
+        r = Number(m[1]) * 255; g = Number(m[2]) * 255; b = Number(m[3]) * 255;
+        if (!Number.isFinite(alpha) && m[4] != null) a = Math.max(0, Math.min(1, Number(m[4])));
+      } else return '';
+      return 'rgba(' + Math.round(r) + ',' + Math.round(g) + ',' + Math.round(b) + ',' + Math.round(Math.max(0, Math.min(1, a)) * 1000) / 1000 + ')';
+    }
+
+    function usageMonotoneSegments(coords) {
+      if (!coords || coords.length < 2) return [];
+      var n = coords.length, dx = [], dy = [], m = [], t = [], out = [];
+      for (var i = 0; i < n - 1; i++) {
+        dx[i] = coords[i + 1][0] - coords[i][0];
+        dy[i] = coords[i + 1][1] - coords[i][1];
+        m[i] = dx[i] ? dy[i] / dx[i] : 0;
+      }
+      t[0] = m[0];
+      for (var j = 1; j < n - 1; j++) t[j] = m[j - 1] * m[j] <= 0 ? 0 : (m[j - 1] + m[j]) / 2;
+      t[n - 1] = m[n - 2];
+      for (var k = 0; k < n - 1; k++) {
+        if (!m[k]) { t[k] = 0; t[k + 1] = 0; continue; }
+        var a = t[k] / m[k], b = t[k + 1] / m[k], s = a * a + b * b;
+        if (s > 9) { var tau = 3 / Math.sqrt(s); t[k] = tau * a * m[k]; t[k + 1] = tau * b * m[k]; }
+      }
+      for (var p = 0; p < n - 1; p++) {
+        var h = dx[p] / 3;
+        out.push({
+          x0: coords[p][0], y0: coords[p][1],
+          c1x: coords[p][0] + h, c1y: coords[p][1] + h * t[p],
+          c2x: coords[p + 1][0] - h, c2y: coords[p + 1][1] - h * t[p + 1],
+          x1: coords[p + 1][0], y1: coords[p + 1][1],
+        });
+      }
+      return out;
+    }
+
+    function usageTraceMonotone(context, coords) {
+      if (!coords || !coords.length) return;
+      context.moveTo(coords[0][0], coords[0][1]);
+      var segs = usageMonotoneSegments(coords);
+      for (var i = 0; i < segs.length; i++) {
+        var s = segs[i];
+        context.bezierCurveTo(s.c1x, s.c1y, s.c2x, s.c2y, s.x1, s.y1);
+      }
+    }
+
+    function usageSparklineSvg(values, colorVar) {
+      var list = (Array.isArray(values) ? values : []).map(function (v) { return Math.max(0, Number(v) || 0); });
+      var color = colorVar || 'var(--us-series-1)';
+      if (!list.length) return '';
+      var W = 160, H = 34, pad = 3;
+      var max = Math.max.apply(null, list.concat([0]));
+      var coords = list.map(function (v, i) {
+        var x = list.length <= 1 ? W / 2 : i * W / (list.length - 1);
+        var y = max > 0 ? H - pad - (H - pad * 2) * (v / max) : H - pad;
+        return [x, y];
+      });
+      var id = 'usg' + (++usageSparkSeq);
+      var lineD = 'M' + coords[0][0].toFixed(1) + ' ' + coords[0][1].toFixed(1);
+      usageMonotoneSegments(coords).forEach(function (s) {
+        lineD += 'C' + s.c1x.toFixed(1) + ' ' + s.c1y.toFixed(1) + ' ' + s.c2x.toFixed(1) + ' ' + s.c2y.toFixed(1) + ' ' + s.x1.toFixed(1) + ' ' + s.y1.toFixed(1);
+      });
+      var areaD = lineD + 'L' + W + ' ' + H + 'L0 ' + H + 'Z';
+      return '<svg class="wbs-us-spark" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-hidden="true" focusable="false">' +
+        '<defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:' + color + ';stop-opacity:.22"/><stop offset="1" style="stop-color:' + color + ';stop-opacity:0"/></linearGradient></defs>' +
+        '<path d="' + areaD + '" fill="url(#' + id + ')"/>' +
+        '<path d="' + lineD + '" fill="none" style="stroke:' + color + '" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>';
+    }
+
+    function usageDeltaChipHtml(current, previous, titleText) {
+      var cur = Number(current), prev = Number(previous);
+      if (!Number.isFinite(cur) || !Number.isFinite(prev) || !(prev > 0)) return '';
+      var pct = (cur - prev) / prev * 100;
+      var text;
+      if (Math.abs(pct) < 0.05) text = '0%';
+      else if (Math.abs(pct) >= 999) text = (pct > 0 ? '▲ ' : '▼ ') + '999%+';
+      else if (Math.abs(pct) >= 100) text = (pct > 0 ? '▲ ' : '▼ ') + Math.round(Math.abs(pct)) + '%';
+      else text = (pct > 0 ? '▲ ' : '▼ ') + Math.abs(pct).toFixed(1) + '%';
+      return '<span class="wbs-us-delta' + (text === '0%' ? ' is-flat' : '') + '"' + (titleText ? ' title="' + escAttr(titleText) + '"' : '') + '>' + text + '</span>';
+    }
+
     function usageTrendChartHtml(label, hasModels) {
-      return '<div class="wbs-trend-panel"><div class="wbs-trend-controls"><div class="wbs-usage-segment wbs-trend-modes" role="group" aria-label="趋势分组">' +
-        '<button type="button" data-trend-mode="total" aria-pressed="true">总览</button><button type="button" data-trend-mode="account" aria-pressed="false">按账号</button>' +
+      return '<section class="wbs-token-stats-section wbs-trend-section wbs-trend-panel">' +
+        '<div class="wbs-us-card-head"><div class="wbs-token-stats-section-title">每日趋势</div>' +
+        '<div class="wbs-usage-segment wbs-trend-modes" role="group" aria-label="趋势分组">' +
+        '<button type="button" data-trend-mode="total" aria-pressed="true" class="active">总览</button><button type="button" data-trend-mode="account" aria-pressed="false">按账号</button>' +
         (hasModels ? '<button type="button" data-trend-mode="model" aria-pressed="false">按模型</button>' : '') +
-        '</div><div class="wbs-trend-legend" role="group" aria-label="筛选折线"></div></div>' +
-        '<div class="wbs-credit-chart wbs-token-stats-chart wbs-usage-trend"><canvas class="wbs-usage-trend-canvas" role="img" tabindex="0" aria-label="' + escAttr(label || '每日趋势') + '"></canvas><div class="wbs-status-popover wbs-usage-trend-tooltip" role="tooltip" hidden><span></span><div data-trend-values></div></div></div></div>';
+        '</div></div>' +
+        '<div class="wbs-trend-controls"><div class="wbs-trend-legend" role="group" aria-label="筛选折线"></div></div>' +
+        '<div class="wbs-credit-chart wbs-token-stats-chart wbs-usage-trend"><canvas class="wbs-usage-trend-canvas" role="img" tabindex="0" aria-label="' + escAttr(label || '每日趋势') + '"></canvas>' +
+        '<div class="wbs-status-popover wbs-usage-trend-tooltip" role="tooltip" data-wbs-i18n-skip="1" hidden><span class="wbs-us-tip-title"></span><div data-trend-values></div></div></div></section>';
     }
 
     function usageStackHtml() {
-      return '<div class="wbs-token-stats-section wbs-usage-stack-section"><div class="wbs-token-stats-section-title">模型堆叠</div>' +
-        '<div class="wbs-stack-head"><div class="wbs-usage-segment wbs-stack-grains" role="group" aria-label="堆叠粒度">' +
+      return '<section class="wbs-token-stats-section wbs-usage-stack-section">' +
+        '<div class="wbs-us-card-head"><div class="wbs-token-stats-section-title">模型堆叠</div>' +
+        '<div class="wbs-usage-segment wbs-stack-grains" role="group" aria-label="堆叠粒度">' +
         '<button type="button" data-stack-grain="day" aria-pressed="true" class="active">按日</button>' +
         '<button type="button" data-stack-grain="week" aria-pressed="false">按周</button>' +
-        '<button type="button" data-stack-grain="month" aria-pressed="false">按月</button></div>' +
-        '<div class="wbs-stack-legend"></div></div>' +
-        '<div class="wbs-token-stats-chart wbs-usage-stack"><canvas class="wbs-usage-stack-canvas" role="img" tabindex="0" aria-label="按模型堆叠的每日 Token"></canvas>' +
+        '<button type="button" data-stack-grain="month" aria-pressed="false">按月</button></div></div>' +
+        '<div class="wbs-stack-head"><div class="wbs-stack-legend"></div></div>' +
+        '<div class="wbs-token-stats-chart wbs-usage-stack"><canvas class="wbs-usage-stack-canvas" role="img" tabindex="0" aria-label="模型堆叠"></canvas>' +
         '<div class="wbs-token-stats-empty wbs-stack-empty" hidden>暂无堆叠数据</div>' +
-        '<div class="wbs-status-popover wbs-usage-trend-tooltip" role="tooltip" hidden><span></span><div data-trend-values></div></div></div></div>';
+        '<div class="wbs-status-popover wbs-usage-trend-tooltip wbs-stack-tooltip" role="tooltip" data-wbs-i18n-skip="1" hidden><span class="wbs-us-tip-title"></span><div data-trend-values></div></div></div></section>';
     }
 
     function usageHeatSectionHtml() {
-      return '<div class="wbs-token-stats-section wbs-usage-heat-section">' +
-        '<div class="wbs-stack-head"><div class="wbs-token-stats-section-title wbs-heat-title">活跃热力图</div>' +
+      return '<section class="wbs-token-stats-section wbs-usage-heat-section">' +
+        '<div class="wbs-us-card-head wbs-heat-card-head"><div class="wbs-token-stats-section-title wbs-heat-title">活跃热力图</div>' +
+        '<div class="wbs-heat-controls">' +
         '<div class="wbs-usage-segment wbs-heat-ranges" role="group" aria-label="热力图范围">' +
-        '<button type="button" data-heat-range="window" aria-pressed="false">当前区间</button>' +
+        '<button type="button" data-heat-range="90" aria-pressed="false">近 90 天</button>' +
+        '<button type="button" data-heat-range="180" aria-pressed="false">近 180 天</button>' +
         '<button type="button" class="active" data-heat-range="year" aria-pressed="true">近 1 年</button></div>' +
         '<div class="wbs-usage-segment wbs-heat-grains" role="group" aria-label="热力图粒度">' +
         '<button type="button" class="active" data-heat-grain="day" aria-pressed="true">按日</button>' +
-        '<button type="button" data-heat-grain="week" aria-pressed="false">按周</button></div></div>' +
-        '<div class="wbs-heatmap-body"></div></div>';
+        '<button type="button" data-heat-grain="week" aria-pressed="false">按周</button></div></div></div>' +
+        '<div class="wbs-heatmap-body"></div></section>';
     }
 
     function usageTrendColors() {
-      return ['var(--wbs-trend-series-1)', 'var(--wbs-trend-series-2)', 'var(--wbs-trend-series-3)',
-        'var(--wbs-trend-series-4)', 'var(--wbs-trend-series-5)', 'var(--wbs-trend-series-6)',
-        'var(--wbs-trend-series-7)', 'var(--wbs-trend-series-8)', 'var(--wbs-trend-series-9)',
-        'var(--wbs-trend-series-10)', 'var(--wbs-trend-series-11)', 'var(--wbs-trend-series-12)'];
+      return ['var(--us-series-1)', 'var(--us-series-2)', 'var(--us-series-3)', 'var(--us-series-4)',
+        'var(--us-series-5)', 'var(--us-series-6)', 'var(--us-series-7)', 'var(--us-series-8)',
+        'var(--us-series-9)', 'var(--us-series-10)', 'var(--us-series-11)', 'var(--us-series-12)'];
     }
 
     function resolveUsageColor(value, owner) {
-      if (!value) return '';
-      var probe = document.createElement('span');
-      probe.style.position = 'absolute';
-      probe.style.width = '0';
-      probe.style.height = '0';
+      if (!value || typeof document === 'undefined' || !document.createElement) return '';
+      var target = (owner && owner.appendChild) ? owner : document.body;
+      if (!target || !target.appendChild) return '';
+      var probe = target.__wbsColorProbe;
+      if (!probe || probe.parentNode !== target) {
+        probe = document.createElement('span');
+        probe.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;pointer-events:none;visibility:hidden';
+        probe.setAttribute('aria-hidden', 'true');
+        probe.setAttribute('data-wbs-i18n-skip', '1');
+        target.appendChild(probe);
+        target.__wbsColorProbe = probe;
+      }
+      probe.style.color = '';
       probe.style.color = value;
-      (owner || document.body).appendChild(probe);
+      if (!probe.style.color) return '';
       var resolved = getComputedStyle(probe).color;
-      probe.remove();
-      return resolved;
+      return resolved || '';
+    }
+
+    function usageCanvasColor(value, owner, fallback, alpha) {
+      var resolved = resolveUsageColor(value, owner);
+      var parsed = usageRgba(resolved, alpha);
+      if (parsed) return parsed;
+      parsed = usageRgba(fallback || '#8c857b', alpha);
+      return parsed || 'rgba(140,133,123,' + (Number.isFinite(alpha) ? alpha : 1) + ')';
+    }
+
+    function usageChartGeometry(context, scale, cssWidth, cssHeight) {
+      context.font = '11px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
+      var maxTickW = 0;
+      (scale.ticks || []).forEach(function (tick) { maxTickW = Math.max(maxTickW, context.measureText(usageAxisTickText(tick, scale.step, scale.yMax)).width); });
+      var chartLeft = Math.min(88, Math.max(34, Math.ceil(maxTickW) + 22));
+      var chartRight = Math.max(chartLeft + 60, cssWidth - 14);
+      var chartTop = 14, chartBottom = Math.max(chartTop + 40, cssHeight - 28);
+      return { chartLeft: chartLeft, chartRight: chartRight, chartTop: chartTop, chartBottom: chartBottom };
+    }
+
+    function drawUsageChartGrid(context, container, geom, scale, formatValue) {
+      var chartLeft = geom.chartLeft, chartRight = geom.chartRight, chartTop = geom.chartTop, chartBottom = geom.chartBottom;
+      context.font = '11px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
+      (scale.ticks || []).forEach(function (tick, index) {
+        var ratio = scale.yMax > 0 ? tick / scale.yMax : 0;
+        var gy = Math.round(chartBottom - (chartBottom - chartTop) * ratio) + 0.5;
+        if (gy < chartTop - 1 || gy > chartBottom + 1) return;
+        context.save();
+        context.beginPath();
+        context.moveTo(chartLeft, gy);
+        context.lineTo(chartRight, gy);
+        context.lineWidth = 1;
+        if (index === 0) {
+          context.strokeStyle = usageCanvasColor('var(--us-axis-line)', container, 'rgba(138,143,152,.3)');
+          context.setLineDash([]);
+        } else {
+          context.strokeStyle = usageCanvasColor('var(--us-grid)', container, 'rgba(138,143,152,.16)');
+          context.setLineDash([3, 4]);
+        }
+        context.stroke();
+        context.restore();
+        context.save();
+        context.fillStyle = usageCanvasColor('var(--us-text-3)', container, 'rgba(115,120,130,.92)');
+        context.textAlign = 'right';
+        context.textBaseline = 'middle';
+        context.fillText(usageAxisTickText(tick, scale.step, scale.yMax), chartLeft - 10, gy);
+        context.restore();
+      });
+    }
+
+    function usageAxisLabelIndices(count, slotWidth, labels, context) {
+      if (count <= 0) return [];
+      if (count === 1) return [0];
+      var maxLabelW = 28;
+      if (context && context.measureText) {
+        (labels || []).forEach(function (text) { maxLabelW = Math.max(maxLabelW, context.measureText(String(text == null ? '' : text)).width); });
+      }
+      var minGap = Math.max(1, Math.ceil((maxLabelW + 18) / Math.max(1, slotWidth)));
+      var targetCount = Math.max(2, Math.min(8, Math.floor((count - 1) / minGap) + 1));
+      var step = Math.max(1, Math.ceil((count - 1) / targetCount));
+      var idx = [];
+      for (var i = 0; i < count; i += step) idx.push(i);
+      var last = count - 1;
+      if (idx[idx.length - 1] !== last) {
+        if (last - idx[idx.length - 1] < step * 0.5 && idx.length > 1) idx.pop();
+        idx.push(last);
+      }
+      return idx;
     }
 
     function usagePieData(rows) {
@@ -21987,83 +22580,57 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }).filter(function (row) { return Number.isFinite(row.value) && row.value > 0; })
         .sort(function (a, b) { return b.value - a.value || a.label.localeCompare(b.label); });
       var total = sorted.reduce(function (sum, row) { return sum + row.value; }, 0);
-      var segments = sorted.slice(0, 7);
-      if (sorted.length > 8) {
-        var rest = sorted.slice(7);
-        segments.push({ label: '其他', value: rest.reduce(function (sum, row) { return sum + row.value; }, 0),
-          calls: rest.reduce(function (sum, row) { return sum + row.calls; }, 0), children: rest });
-      } else segments = sorted;
-      return { total: total, segments: segments };
+      var max = sorted.length ? sorted[0].value : 0;
+      return { total: total, max: max, rows: sorted, segments: sorted };
     }
 
-    function usagePieHtml(rows, title, unit, formatValue, emptyText) {
+    function usagePieHtml(rows, title, unit, formatValue, emptyText, showModelIcon) {
       var data = usagePieData(rows);
-      var heading = '<div class="wbs-token-stats-section wbs-usage-pie-section"><div class="wbs-token-stats-section-title">' + esc(title) + '</div>';
-      if (!data.total) return heading + '<div class="wbs-token-stats-empty">' + esc(emptyText) + '</div></div>';
-      var colors = usageTrendColors(), offset = -Math.PI / 2;
+      var head = '<div class="wbs-us-card-head"><div class="wbs-token-stats-section-title">' + esc(title) + '</div>' +
+        (data.total ? '<div class="wbs-us-rank-total"><strong>' + esc(formatValue(data.total)) + '</strong>' + (unit ? '<span>' + esc(unit) + '</span>' : '') + '</div>' : '') + '</div>';
+      if (!data.total) return '<section class="wbs-token-stats-section wbs-usage-pie-section">' + head + '<div class="wbs-token-stats-empty">' + esc(emptyText) + '</div></section>';
+      var colors = usageTrendColors();
+      var enLang = typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en';
       function percent(value) { var p = value / data.total * 100; return p < 0.1 ? '<0.1%' : p.toFixed(1) + '%'; }
-      function description(row) { return row.label + ' ' + formatValue(row.value) + ' ' + unit + ' ' + percent(row.value); }
-      function legendRow(row, color, index) {
-        return '<div class="wbs-pie-row" data-pie-index="' + index + '" title="' + escAttr(description(row)) + '"><i style="background:' + color + '" aria-hidden="true"></i>' +
-          '<span class="wbs-pie-name">' + esc(row.label) + '<small>' + esc(formatTokenCount(row.calls)) + ' 次</small></span>' +
-          '<b>' + esc(formatValue(row.value)) + '</b><span class="wbs-pie-percent">' + esc(percent(row.value)) + '</span></div>';
-      }
-      var arcs = data.segments.map(function (row, index) {
-        var angle = row.value / data.total * Math.PI * 2;
-        var end = offset + angle;
-        var startX = 64 + 58 * Math.cos(offset), startY = 64 + 58 * Math.sin(offset);
-        var endX = 64 + 58 * Math.cos(end), endY = 64 + 58 * Math.sin(end);
-        var shape = data.segments.length === 1 ? '<circle cx="64" cy="64" r="58"' :
-          '<path d="M64 64 L' + startX + ' ' + startY + ' A58 58 0 ' + (angle > Math.PI ? 1 : 0) + ' 1 ' + endX + ' ' + endY + ' Z"';
-        offset = end;
-        return shape + ' class="wbs-pie-slice" data-pie-index="' + index + '" tabindex="0" role="img" aria-label="' + escAttr(description(row)) + '"' +
-          ' data-pie-label="' + escAttr(row.label) + '" data-pie-value="' + escAttr(formatValue(row.value) + ' ' + unit) + '" data-pie-percent="' + escAttr(percent(row.value)) + '" data-pie-calls="' + escAttr(formatTokenCount(row.calls)) + '"' +
-          ' style="--wbs-pie-color:' + colors[index] + '"></' + (data.segments.length === 1 ? 'circle' : 'path') + '>';
+      var bodyRows = data.rows.map(function (row, index) {
+        var color = colors[index % colors.length];
+        var width = data.max > 0 ? Math.max(2, row.value / data.max * 100) : 0;
+        var callsText = enLang ? formatTokenCount(row.calls) + ' calls' : formatTokenCount(row.calls) + ' 次';
+        return '<div class="wbs-us-rank-row wbs-pie-row" data-pie-index="' + index + '"' + (index >= 7 ? ' hidden' : '') + '>' +
+          '<div class="wbs-us-rank-main"><div class="wbs-us-rank-top">' +
+          '<i class="wbs-us-rank-dot" style="background:' + color + '" aria-hidden="true"></i>' +
+          (showModelIcon ? '<span class="wbs-us-ico-slot" data-us-icon-label="' + escAttr(row.label) + '">' + usageStatsModelIconHtml(row.label, '') + '</span>' : '') +
+          '<b class="wbs-us-rank-name" title="' + escAttr(row.label) + '">' + esc(row.label) + '</b>' +
+          '<em class="wbs-us-rank-calls">' + esc(callsText) + '</em></div>' +
+          '<div class="wbs-us-rank-track"><i style="width:' + width.toFixed(2) + '%;background:' + color + '"></i></div></div>' +
+          '<b class="wbs-us-rank-val">' + esc(formatValue(row.value)) + '</b>' +
+          '<span class="wbs-pie-percent">' + esc(percent(row.value)) + '</span></div>';
       }).join('');
-      var legend = data.segments.map(function (row, index) {
-        var line = legendRow(row, colors[index], index);
-        return row.children ? '<details class="wbs-pie-other"><summary>' + line + '</summary><div class="wbs-pie-details">' + row.children.map(function (child) { return legendRow(child, colors[index], index); }).join('') + '</div></details>' : line;
-      }).join('');
-      return heading + '<div class="wbs-pie-subtitle"><strong>' + esc(formatValue(data.total)) + '</strong><span>' + esc(unit) + '</span></div>' +
-        '<div class="wbs-usage-pie"><div class="wbs-pie-plot"><svg viewBox="0 0 128 128" aria-label="' + escAttr(title) + '">' + arcs + '</svg></div>' +
-        '<div class="wbs-pie-legend">' + legend + '</div></div>' +
-        '<div class="wbs-pie-tooltip" role="tooltip" hidden><strong></strong><div data-pie-tip-value></div><div data-pie-tip-detail></div></div></div>';
+      var restCount = Math.max(0, data.rows.length - 7);
+      var moreBtn = restCount
+        ? '<button type="button" class="wbs-us-rank-more" aria-expanded="false" data-rest="' + restCount + '">' + esc(wbsTranslateString('展开其余 ' + restCount + ' 个', enLang ? 'en' : 'zh')) + '</button>'
+        : '';
+      return '<section class="wbs-token-stats-section wbs-usage-pie-section">' + head +
+        '<div class="wbs-us-rank-list" data-wbs-i18n-skip="1">' + bodyRows + '</div>' + moreBtn + '</section>';
     }
 
     function wireUsagePies(container) {
+      if (!container) return;
       container.querySelectorAll('.wbs-usage-pie-section').forEach(function (section) {
-        var tooltip = section.querySelector('.wbs-pie-tooltip');
-        if (!tooltip) return;
-        function clear() {
-          section.classList.remove('has-pie-preview');
-          section.querySelectorAll('[data-pie-index]').forEach(function (el) { el.classList.remove('is-preview'); });
-          tooltip.hidden = true;
-        }
-        function preview(target, event) {
-          var item = target && target.closest && target.closest('[data-pie-index]');
-          if (!item) { clear(); return; }
-          var index = item.getAttribute('data-pie-index');
-          var slice = section.querySelector('.wbs-pie-slice[data-pie-index="' + index + '"]');
-          if (!slice) return;
-          section.classList.add('has-pie-preview');
-          section.querySelectorAll('[data-pie-index]').forEach(function (el) { el.classList.toggle('is-preview', el.getAttribute('data-pie-index') === index); });
-          tooltip.querySelector('strong').textContent = slice.getAttribute('data-pie-label');
-          tooltip.querySelector('[data-pie-tip-value]').textContent = slice.getAttribute('data-pie-value');
-          tooltip.querySelector('[data-pie-tip-detail]').textContent = slice.getAttribute('data-pie-percent') + ' ' + slice.getAttribute('data-pie-calls') + ' 次';
-          tooltip.hidden = false;
-          var bounds = item.getBoundingClientRect();
-          var x = event && Number.isFinite(event.clientX) ? event.clientX : bounds.left + bounds.width / 2;
-          var y = event && Number.isFinite(event.clientY) ? event.clientY : bounds.bottom;
-          var tip = tooltip.getBoundingClientRect();
-          tooltip.style.left = Math.max(8, Math.min(window.innerWidth - tip.width - 8, x + 12)) + 'px';
-          tooltip.style.top = Math.max(8, y + tip.height + 20 > window.innerHeight ? y - tip.height - 12 : y + 12) + 'px';
-        }
-        section.addEventListener('pointermove', function (event) { preview(event.target, event); });
-        section.addEventListener('pointerleave', clear);
-        section.addEventListener('focusin', function (event) { preview(event.target); });
-        section.addEventListener('focusout', clear);
-        section.addEventListener('keydown', function (event) { if (event.key === 'Escape' && !tooltip.hidden) { clear(); event.stopPropagation(); } });
-        section.addEventListener('scroll', clear, true);
+        var button = section.querySelector('.wbs-us-rank-more');
+        if (!button) return;
+        button.onclick = function () {
+          var expanded = button.getAttribute('aria-expanded') === 'true';
+          var nextExpanded = !expanded;
+          section.querySelectorAll('.wbs-us-rank-row[data-pie-index]').forEach(function (row) {
+            var index = Number(row.getAttribute('data-pie-index'));
+            if (index >= 7) row.hidden = !nextExpanded;
+          });
+          button.setAttribute('aria-expanded', String(nextExpanded));
+          var rest = Number(button.getAttribute('data-rest')) || 0;
+          var lang = typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en' ? 'en' : 'zh';
+          button.textContent = nextExpanded ? wbsTranslateString('收起', lang) : wbsTranslateString('展开其余 ' + rest + ' 个', lang);
+        };
       });
     }
 
@@ -22085,10 +22652,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         group.values[row.day] = (group.values[row.day] || 0) + amount;
         group.total += amount;
       });
-      return Array.from(groups.values()).filter(function (group) { return group.total > 0; }).sort(function (a, b) { return b.total - a.total || a.label.localeCompare(b.label); }).map(function (group) {
+      var out = Array.from(groups.values()).filter(function (group) { return group.total > 0; }).sort(function (a, b) { return b.total - a.total || a.label.localeCompare(b.label); }).map(function (group) {
         group.values = days.map(function (day) { return group.values[day.title] || 0; });
         return group;
       });
+      var labelCounts = Object.create(null), usedLabels = Object.create(null);
+      out.forEach(function (group) { var key = String(group.label); labelCounts[key] = (labelCounts[key] || 0) + 1; });
+      out.forEach(function (group) {
+        var base = String(group.label), nextLabel = base;
+        if (labelCounts[base] > 1) {
+          var rawKey = String(group.key || '').replace(/[^a-zA-Z0-9]/g, '') || '0';
+          var take = Math.min(rawKey.length, 4);
+          nextLabel = base + ' #' + rawKey.slice(0, take);
+          while (usedLabels[nextLabel] && take < rawKey.length) { take++; nextLabel = base + ' #' + rawKey.slice(0, take); }
+        }
+        usedLabels[nextLabel] = 1;
+        group.label = nextLabel;
+      });
+      return out;
     }
 
     function renderUsageBreakdown(panel, days, records, modes, state, formatValue) {
@@ -22121,10 +22702,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         button.onclick = function () { state.mode = button.dataset.trendMode; renderUsageBreakdown(panel, days, records, modes, state, formatValue); };
       });
       var legend = panel.querySelector('.wbs-trend-legend');
+      var controls = panel.querySelector('.wbs-trend-controls');
+      if (controls) controls.classList.toggle('has-legend', mode !== 'total' && groups.length > 0);
       legend.innerHTML = mode === 'total' ? '' : groups.map(function (group) {
         var active = selected.has(group.key);
-        return '<button type="button" data-trend-series="' + escAttr(group.key) + '" aria-pressed="' + active + '" class="' + (active ? 'active' : '') + '" title="' + escAttr(group.label) + '"><i style="--wbs-series-color:' + (active ? colors[slots.get(group.key) % colors.length] : 'var(--wb-icon-tertiary)') + '"></i><span>' + esc(group.label) + '</span></button>';
-      }).join('') || '<span class="wbs-trend-no-series">暂无分组数据</span>';
+        var iconSlot = (mode === 'model' && group.key)
+          ? '<span class="wbs-us-ico-slot" data-us-icon-label="' + escAttr(group.label) + '" data-us-icon-id="' + escAttr(group.key) + '">' + usageStatsModelIconHtml(group.label, group.key) + '</span>'
+          : '';
+        return '<button type="button" data-trend-series="' + escAttr(group.key) + '" aria-pressed="' + active + '" class="' + (active ? 'active' : '') + '" title="' + escAttr(group.label) + '"><i style="--wbs-series-color:' + (active ? colors[slots.get(group.key) % colors.length] : 'var(--us-text-3)') + '"></i>' + iconSlot + '<span>' + esc(group.label) + '</span></button>';
+      }).join('') || '<span class="wbs-trend-no-series">暂无数据</span>';
       legend.querySelectorAll('[data-trend-series]').forEach(function (button) {
         button.onclick = function () {
           var key = button.dataset.trendSeries;
@@ -22133,12 +22719,84 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           renderUsageBreakdown(panel, days, records, modes, state, formatValue);
         };
       });
-      var series = mode === 'total' ? [{ label: '总量', values: days.map(function (day) { return day.value; }), color: getComputedStyle(panel).getPropertyValue('--wbs-trend-series-1').trim() || colors[0] }] :
-        groups.filter(function (group) { return selected.has(group.key); }).map(function (group, index) {
-          var dot = Array.from(legend.querySelectorAll('[data-trend-series]')).find(function (button) { return button.dataset.trendSeries === group.key; }).querySelector('i');
-          return { label: group.label, values: group.values, color: getComputedStyle(dot).color, dash: index % 3 };
+      var series = mode === 'total' ? [{ label: '总量', values: days.map(function (day) { return day.value; }), color: colors[0], isTotal: true }] :
+        groups.filter(function (group) { return selected.has(group.key); }).map(function (group) {
+          return { label: group.label, iconLabel: mode === 'model' ? group.key : '', values: group.values, color: colors[slots.get(group.key) % colors.length], dash: 0 };
         });
       renderUsageTrendChart(panel.querySelector('.wbs-usage-trend'), days, formatValue, series);
+    }
+
+    // 弹窗宽度随窗口拉伸变化时，canvas 不会自动重排，需要按新宽度重绘。
+    function observeUsageChartResize(container, redraw) {
+      if (!container) return;
+      container.__wbsChartRedraw = redraw;
+      if (container.__wbsChartObserver || typeof ResizeObserver !== 'function') return;
+      var lastWidth = Math.round(container.clientWidth);
+      function scheduleRedraw() {
+        if (container.__wbsChartRaf) return;
+        var raf = (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function')
+          ? window.requestAnimationFrame.bind(window) : function (cb) { return setTimeout(cb, 16); };
+        container.__wbsChartRaf = raf(function () {
+          container.__wbsChartRaf = 0;
+          if (!container.isConnected) {
+            if (container.__wbsChartObserver) { container.__wbsChartObserver.disconnect(); container.__wbsChartObserver = null; }
+            return;
+          }
+          if (typeof container.__wbsChartRedraw === 'function') container.__wbsChartRedraw();
+        });
+      }
+      container.__wbsChartObserver = new ResizeObserver(function () {
+        if (!container.isConnected) {
+          container.__wbsChartObserver.disconnect();
+          container.__wbsChartObserver = null;
+          return;
+        }
+        var width = Math.round(container.clientWidth);
+        if (!width || Math.abs(width - lastWidth) < 1) return;
+        lastWidth = width;
+        scheduleRedraw();
+      });
+      container.__wbsChartObserver.observe(container);
+    }
+
+    function usageFillTooltipRows(rowsContainer, items, totalRow) {
+      if (!rowsContainer || !rowsContainer.ownerDocument) return;
+      var doc = rowsContainer.ownerDocument;
+      rowsContainer.replaceChildren();
+      function addRow(item, extraClass) {
+        var row = doc.createElement('div');
+        row.className = extraClass || 'wbs-us-tip-row';
+        if (item.color) {
+          var dot = doc.createElement('i');
+          dot.className = 'wbs-us-tip-dot';
+          dot.style.background = item.color;
+          dot.setAttribute('aria-hidden', 'true');
+          row.appendChild(dot);
+        }
+        if (item.iconLabel) {
+          var ico = doc.createElement('span');
+          ico.className = 'wbs-us-tip-ico';
+          ico.setAttribute('aria-hidden', 'true');
+          ico.innerHTML = usageStatsModelIconHtml(item.iconLabel, item.iconLabel);
+          row.appendChild(ico);
+        }
+        var label = doc.createElement('span');
+        label.className = 'wbs-us-tip-name';
+        label.textContent = item.label;
+        var amount = doc.createElement('strong');
+        amount.textContent = item.valueText;
+        row.appendChild(label);
+        row.appendChild(amount);
+        if (item.pctText != null) {
+          var share = doc.createElement('em');
+          share.className = 'wbs-us-tip-share';
+          share.textContent = item.pctText;
+          row.appendChild(share);
+        }
+        rowsContainer.appendChild(row);
+      }
+      if (totalRow) addRow(totalRow, 'wbs-us-tip-row wbs-us-tip-total');
+      items.forEach(function (item) { addRow(item, item.extraClass || 'wbs-us-tip-row'); });
     }
 
     function renderUsageTrendChart(container, points, formatValue, series) {
@@ -22151,11 +22809,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       canvas.removeAttribute('title');
       var tooltip = container.querySelector('.wbs-usage-trend-tooltip');
       var values = (Array.isArray(points) ? points : []).map(function (point) {
-        return { label: String(point && point.label || ''), value: Math.max(0, Number(point && point.value) || 0), title: String(point && point.title || '') };
+        return {
+          label: String(point && point.label || ''),
+          value: Math.max(0, Number(point && point.value) || 0),
+          title: String(point && point.title || ''),
+          calls: Math.max(0, Number(point && point.calls) || 0),
+        };
       });
-      series = Array.isArray(series) ? series : [{ label: '总量', values: values.map(function (point) { return point.value; }), color: '' }];
-      var cssWidth = Math.max(container.clientWidth - 24, values.length * 42, 320);
-      var cssHeight = 166;
+      var enLang = typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en';
+      series = Array.isArray(series) && series.length ? series : [{ label: enLang ? 'Total' : '总量', values: values.map(function (point) { return point.value; }), color: 'var(--us-series-1)' }];
+      series = series.map(function (line) {
+        return {
+          label: String(line.label || ''),
+          iconLabel: line.iconLabel || '',
+          values: (line.values || []).map(function (v) { return Math.max(0, Number(v) || 0); }),
+          color: usageCanvasColor(line.color, container, '#d97757'),
+          isTotal: !!line.isTotal,
+        };
+      });
+      var cssWidth = Math.max(container.clientWidth || 0, 240);
+      var cssHeight = cssWidth < 420 ? 208 : 232;
       var ratio = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
       canvas.style.width = cssWidth + 'px';
       canvas.style.height = cssHeight + 'px';
@@ -22163,95 +22836,173 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       canvas.height = Math.round(cssHeight * ratio);
       var context = canvas.getContext('2d');
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
-      context.clearRect(0, 0, cssWidth, cssHeight);
-      var styles = getComputedStyle(container);
-      var primary = resolveUsageColor(styles.getPropertyValue('--wbs-trend-series-1').trim(), container) || styles.getPropertyValue('--wb-color-text-primary').trim();
-      var muted = styles.getPropertyValue('--wb-icon-tertiary').trim() || styles.getPropertyValue('--wb-color-text-secondary').trim();
-      var border = styles.getPropertyValue('--wb-border-subtle').trim() || styles.getPropertyValue('--wb-border-default').trim();
-      // Canvas APIs do not resolve CSS var()/color-mix() values themselves.
-      // Resolve every theme-token color against the chart container first so
-      // both the total line and grouped lines render in the selected theme.
-      series = series.map(function (line) {
-        var color = resolveUsageColor(line.color, container) || primary;
-        return Object.assign({}, line, { color: color });
-      });
-      // Keep endpoint labels inside the canvas. Centered labels at x=18 used to
-      // clip the first/last value when a credit amount had more than a few digits.
-      context.font = '600 11px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
-      var edgeLabelWidth = 0;
-      if (values.length && values.length <= 14 && series.length === 1) {
-        series[0].values.forEach(function (value) { edgeLabelWidth = Math.max(edgeLabelWidth, context.measureText(formatValue(value)).width); });
-      }
-      if (values.length) {
-        edgeLabelWidth = Math.max(edgeLabelWidth, context.measureText(values[0].label).width, context.measureText(values[values.length - 1].label).width);
-      }
-      var chartInset = Math.max(24, Math.ceil(edgeLabelWidth / 2) + 6);
-      var chartLeft = chartInset, chartRight = cssWidth - chartInset, chartTop = 28, chartBottom = 132;
-      var max = Math.max.apply(null, series.flatMap(function (line) { return line.values; }).concat([1]));
-      var x = function (index) { return values.length <= 1 ? (chartLeft + chartRight) / 2 : chartLeft + (chartRight - chartLeft) * index / (values.length - 1); };
-      var y = function (value) { return chartBottom - (chartBottom - chartTop) * value / max; };
 
-      context.strokeStyle = border;
-      context.lineWidth = 1;
-      [0, .5, 1].forEach(function (part) {
-        var gy = chartTop + (chartBottom - chartTop) * part;
-        context.beginPath(); context.moveTo(chartLeft, gy); context.lineTo(chartRight, gy); context.stroke();
-      });
-      if (values.length && series.length === 1) {
-        var area = context.createLinearGradient(0, chartTop, 0, chartBottom);
-        area.addColorStop(0, series[0].color || primary);
-        area.addColorStop(1, 'transparent');
-        context.beginPath();
-        series[0].values.forEach(function (value, index) { var px = x(index), py = y(value); if (!index) context.moveTo(px, py); else context.lineTo(px, py); });
-        context.lineTo(x(values.length - 1), chartBottom); context.lineTo(x(0), chartBottom); context.closePath();
-        context.save(); context.globalAlpha = .28; context.fillStyle = area; context.fill(); context.restore();
-      }
-      series.forEach(function (line) {
-        context.beginPath();
-        line.values.forEach(function (value, index) { var px = x(index), py = y(value); if (!index) context.moveTo(px, py); else context.lineTo(px, py); });
-        context.strokeStyle = line.color || primary;
-        context.lineWidth = 2; context.lineJoin = 'round'; context.lineCap = 'round';
-        context.setLineDash(line.dash === 1 ? [6, 3] : line.dash === 2 ? [2, 3] : []); context.stroke(); context.setLineDash([]);
-        line.values.forEach(function (value, index) {
-          context.beginPath(); context.arc(x(index), y(value), 2.5, 0, Math.PI * 2); context.fillStyle = context.strokeStyle; context.fill();
+      var allValues = [];
+      series.forEach(function (line) { line.values.forEach(function (v) { allValues.push(v); }); });
+      var scale = usageNiceScale(Math.max.apply(null, allValues.concat([0])));
+      var geom = usageChartGeometry(context, scale, cssWidth, cssHeight);
+      var chartLeft = geom.chartLeft, chartRight = geom.chartRight, chartTop = geom.chartTop, chartBottom = geom.chartBottom;
+      var x = function (index) { return values.length <= 1 ? (chartLeft + chartRight) / 2 : chartLeft + (chartRight - chartLeft) * index / (values.length - 1); };
+      var y = function (value) { return chartBottom - (chartBottom - chartTop) * Math.max(0, value) / (scale.yMax || 1); };
+      var now = new Date();
+      var todayKey = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
+      var hasPartialToday = values.length > 1 && values[values.length - 1].title === todayKey;
+      var labelIndices = usageAxisLabelIndices(values.length, (chartRight - chartLeft) / Math.max(1, values.length - 1 || 1), values.map(function (p) { return p.label; }), context);
+      var axisColor = usageCanvasColor('var(--us-text-3)', container, 'rgba(115,120,130,.92)');
+      var cardBg = usageCanvasColor('var(--us-card)', container, '#ffffff');
+      var crossColor = usageCanvasColor('var(--us-crosshair)', container, 'rgba(120,125,135,.4)');
+
+      function paint(activeIndex) {
+        context.clearRect(0, 0, cssWidth, cssHeight);
+        drawUsageChartGrid(context, container, geom, scale, formatValue);
+        context.save();
+        context.fillStyle = axisColor;
+        context.font = '11px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
+        context.textAlign = 'center';
+        context.textBaseline = 'top';
+        labelIndices.forEach(function (index) {
+          if (!values[index]) return;
+          var text = values[index].label;
+          var half = context.measureText(text).width / 2;
+          var tx = Math.max(half + 4, Math.min(cssWidth - half - 6, x(index)));
+          context.fillText(text, tx, chartBottom + 10);
         });
-      });
-      context.fillStyle = muted;
-      context.font = '11px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
-      context.textAlign = 'center';
-      context.textBaseline = 'top';
-      var labelStep = Math.max(1, Math.ceil(values.length / 12));
-      values.forEach(function (point, index) {
-        if (index % labelStep && index !== values.length - 1) return;
-        context.fillText(point.label, x(index), chartBottom + 10);
-      });
-      if (values.length && values.length <= 14 && series.length === 1) {
-        context.textBaseline = 'bottom';
-        context.font = '600 11px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
-        series[0].values.forEach(function (value, index) { context.fillText(formatValue(value), x(index), Math.max(12, y(value) - 6)); });
-      }
-      var selectedIndex = values.length - 1;
-      function hideTooltip() { if (tooltip) tooltip.hidden = true; }
-      function showTooltip(index) {
-        if (!tooltip || !values.length) return;
-        selectedIndex = Math.max(0, Math.min(values.length - 1, index));
-        var point = values[selectedIndex];
-        tooltip.querySelector('span').textContent = point.title || point.label;
-        var tooltipValues = tooltip.querySelector('[data-trend-values]');
-        tooltipValues.replaceChildren();
+        context.restore();
+
+        if (!values.length) return;
         series.forEach(function (line) {
-          var row = document.createElement('div');
-          var label = document.createElement('span'); label.textContent = line.label;
-          var amount = document.createElement('strong'); amount.textContent = formatValue(line.values[selectedIndex]);
-          row.append(label, amount); tooltipValues.appendChild(row);
+          var coords = values.map(function (_, index) { return [x(index), y(line.values[index] || 0)]; });
+          if (values.length === 1) return;
+          if (series.length === 1 && line.values.length === values.length) {
+            context.save();
+            context.beginPath();
+            usageTraceMonotone(context, coords);
+            context.lineTo(coords[coords.length - 1][0], chartBottom);
+            context.lineTo(coords[0][0], chartBottom);
+            context.closePath();
+            var area = context.createLinearGradient(0, chartTop, 0, chartBottom);
+            area.addColorStop(0, usageRgba(line.color, 0.2));
+            area.addColorStop(1, usageRgba(line.color, 0.015));
+            context.fillStyle = area;
+            context.fill();
+            context.restore();
+          }
+          context.save();
+          context.strokeStyle = line.color;
+          context.lineWidth = 2;
+          context.lineJoin = 'round';
+          context.lineCap = 'round';
+          context.beginPath();
+          if (hasPartialToday) {
+            var solidCoords = coords.slice(0, coords.length - 1);
+            usageTraceMonotone(context, solidCoords);
+          } else {
+            usageTraceMonotone(context, coords);
+          }
+          context.stroke();
+          if (hasPartialToday) {
+            context.beginPath();
+            context.setLineDash([4, 4]);
+            var lastSeg = usageMonotoneSegments(coords).pop();
+            context.moveTo(lastSeg.x0, lastSeg.y0);
+            context.bezierCurveTo(lastSeg.c1x, lastSeg.c1y, lastSeg.c2x, lastSeg.c2y, lastSeg.x1, lastSeg.y1);
+            context.stroke();
+            context.setLineDash([]);
+          }
+          context.restore();
         });
+
+        if (activeIndex >= 0 && activeIndex < values.length) {
+          var hx = x(activeIndex);
+          context.save();
+          context.strokeStyle = crossColor;
+          context.lineWidth = 1;
+          context.setLineDash([3, 3]);
+          context.beginPath();
+          context.moveTo(Math.round(hx) + 0.5, chartTop);
+          context.lineTo(Math.round(hx) + 0.5, chartBottom);
+          context.stroke();
+          context.setLineDash([]);
+          series.forEach(function (line) {
+            var py = y(line.values[activeIndex] || 0);
+            context.beginPath();
+            context.arc(hx, py, 5, 0, Math.PI * 2);
+            context.fillStyle = cardBg;
+            context.fill();
+            context.beginPath();
+            context.arc(hx, py, 3.2, 0, Math.PI * 2);
+            context.fillStyle = line.color;
+            context.fill();
+          });
+          context.restore();
+        }
+      }
+      paint(-1);
+
+      var selectedIndex = values.length - 1;
+      function hideTooltip() {
+        if (tooltip) tooltip.hidden = true;
+        paint(-1);
+      }
+      function showTooltip(index) {
+        if (!tooltip || !values.length) { paint(-1); return; }
+        selectedIndex = Math.max(0, Math.min(values.length - 1, index));
+        paint(selectedIndex);
+        var point = values[selectedIndex];
+        var titleNode = tooltip.querySelector('.wbs-us-tip-title');
+        if (titleNode) {
+          titleNode.replaceChildren();
+          titleNode.appendChild(document.createTextNode(point.title || point.label));
+          if (point.title === todayKey || point.label === todayKey) {
+            var badge = document.createElement('b');
+            badge.className = 'wbs-us-tip-badge';
+            badge.textContent = enLang ? 'Today' : '今天';
+            titleNode.appendChild(badge);
+          }
+        }
+        var tooltipValues = tooltip.querySelector('[data-trend-values]');
+        if (series.length === 1) {
+          var items = [{ label: enLang ? (series[0].isTotal ? 'Total' : series[0].label) : series[0].label, iconLabel: series[0].iconLabel || '', valueText: formatValue(series[0].values[selectedIndex] || 0), color: series[0].color, extraClass: 'wbs-us-tip-row wbs-us-tip-hero' }];
+          if (point.calls > 0) {
+            items.push({ label: enLang ? 'Calls' : '调用次数', valueText: formatTokenCount(point.calls), extraClass: 'wbs-us-tip-row wbs-us-tip-muted' });
+          }
+          usageFillTooltipRows(tooltipValues, items, null);
+        } else {
+          var sorted = series.map(function (line) { return { label: line.label, iconLabel: line.iconLabel || '', value: line.values[selectedIndex] || 0, color: line.color }; })
+            .sort(function (a, b) { return b.value - a.value; });
+          var total = sorted.reduce(function (sum, item) { return sum + item.value; }, 0);
+          var nonZero = sorted.filter(function (item) { return item.value > 0; });
+          var rankedList = nonZero.length ? nonZero : sorted;
+          var shown = rankedList.slice(0, 8);
+          var itemsOut = shown.map(function (item) {
+            return {
+              label: item.label,
+              iconLabel: item.iconLabel || '',
+              valueText: formatValue(item.value),
+              color: item.color,
+              pctText: total > 0 ? (item.value / total * 100).toFixed(1) + '%' : '0%',
+            };
+          });
+          if (rankedList.length > shown.length) {
+            var restList = rankedList.slice(shown.length);
+            var restSum = restList.reduce(function (sum, item) { return sum + item.value; }, 0);
+            itemsOut.push({ label: (enLang ? 'Other ' : '其余 ') + restList.length, valueText: formatValue(restSum), color: usageCanvasColor('var(--us-other)', container, '#a6a29b'), pctText: total > 0 ? (restSum / total * 100).toFixed(1) + '%' : '0%', extraClass: 'wbs-us-tip-row wbs-us-tip-muted' });
+          }
+          usageFillTooltipRows(tooltipValues, itemsOut, { label: enLang ? 'Total' : '合计', valueText: formatValue(total), pctText: total > 0 ? '100%' : '' });
+        }
         tooltip.hidden = false;
         var rect = canvas.getBoundingClientRect();
-        var desiredLeft = rect.left + x(selectedIndex) - tooltip.offsetWidth / 2;
-        tooltip.style.left = Math.round(Math.max(8, Math.min(desiredLeft, window.innerWidth - tooltip.offsetWidth - 8))) + 'px';
-        tooltip.style.top = Math.round(Math.max(8, rect.top + chartTop - tooltip.offsetHeight - 12)) + 'px';
+        var tipW = tooltip.offsetWidth || 200, tipH = tooltip.offsetHeight || 80;
+        var px = rect.left + x(selectedIndex);
+        var left = px + 14;
+        if (left + tipW > window.innerWidth - 8) left = px - tipW - 14;
+        left = Math.max(8, left);
+        var top = Math.max(8, Math.min(rect.top + chartTop + 2, window.innerHeight - tipH - 8));
+        tooltip.style.left = Math.round(left) + 'px';
+        tooltip.style.top = Math.round(top) + 'px';
       }
       canvas.addEventListener('pointermove', function (event) {
+        if (!values.length) return;
         var rect = canvas.getBoundingClientRect();
         var distance = Math.max(1, chartRight - chartLeft);
         var relativeX = Math.max(chartLeft, Math.min(chartRight, event.clientX - rect.left));
@@ -22266,11 +23017,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           showTooltip(selectedIndex + (event.key === 'ArrowRight' ? 1 : -1));
         } else if (event.key === 'Escape') hideTooltip();
       }, { signal: trendListeners.signal });
-      container.addEventListener('scroll', hideTooltip, { signal: trendListeners.signal });
       var scrollPane = container.closest('.wbs-usage-scroll');
       if (scrollPane) scrollPane.addEventListener('scroll', hideTooltip, { signal: trendListeners.signal });
       window.addEventListener('resize', hideTooltip, { signal: trendListeners.signal });
-      container.scrollLeft = container.scrollWidth;
+      observeUsageChartResize(container, function () { renderUsageTrendChart(container, values, formatValue, series); });
     }
 
     // 把聚合结果铺成连续的每日数组：趋势、热力图与每日统计共用同一份口径。
@@ -22405,9 +23155,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!cell || !tooltip) { hide(); return; }
         if (cell !== lastCell) {
           lastCell = cell;
+          var en = typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en';
+          var valueText = cell.getAttribute('data-heat-value') || '';
+          var detailText = cell.getAttribute('data-heat-detail') || '';
+          var fullMatch = detailText.match(/^调用 (\S+) 输入 (\S+) 输出 (\S+) 缓存读取 (\S+) 缓存写入 (\S+)$/);
+          if (fullMatch) {
+            detailText = en
+              ? 'Calls ' + fullMatch[1] + '   Input ' + fullMatch[2] + '   Output ' + fullMatch[3] + '\nCache read ' + fullMatch[4] + '   Cache write ' + fullMatch[5]
+              : '调用 ' + fullMatch[1] + '   输入 ' + fullMatch[2] + '   输出 ' + fullMatch[3] + '\n缓存读取 ' + fullMatch[4] + '   缓存写入 ' + fullMatch[5];
+          } else if (en) {
+            detailText = detailText.replace(/^调用 /, 'Calls ').replace(/ 活跃 (\d+) 天$/, '   Active $1d').replace(/ 次$/, '');
+          }
+          if (en) valueText = valueText.replace(/ 积分$/, ' Credits');
           tooltip.querySelector('strong').textContent = cell.getAttribute('data-heat-label');
-          tooltip.querySelector('[data-heat-tip-value]').textContent = cell.getAttribute('data-heat-value');
-          tooltip.querySelector('[data-heat-tip-detail]').textContent = cell.getAttribute('data-heat-detail');
+          tooltip.querySelector('[data-heat-tip-value]').textContent = valueText;
+          tooltip.querySelector('[data-heat-tip-detail]').textContent = detailText;
           tooltip.hidden = false;
         }
         if (!Number.isFinite(x) || !Number.isFinite(y)) {
@@ -22436,47 +23198,112 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (scrollPane) scrollPane.addEventListener('scroll', hide);
     }
 
-    function renderUsageHeatmap(container, days, formatValue) {
-      if (!container) return;
-      var data = usageHeatmapData(days);
-      if (!data.total) { container.innerHTML = '<div class="wbs-token-stats-empty">暂无热力图数据</div>'; return; }
-      var cells = data.columns.map(function (column) {
-        return '<div class="wbs-heatmap-week">' + [0, 1, 2, 3, 4, 5, 6].map(function (row) {
-          var item = column && column[row];
-          if (!item) return '<span class="wbs-heatmap-cell is-blank" aria-hidden="true"></span>';
-          var detail = heatCellDetailText(item);
-          return '<span class="wbs-heatmap-cell" role="img" data-heat-level="' + usageHeatLevel(item.value, data.max) + '"' +
-            ' data-heat-label="' + escAttr(item.key) + '" data-heat-value="' + escAttr(formatValue(item.value) + ' Token') + '"' +
-            ' data-heat-detail="' + escAttr(detail) + '" aria-label="' + escAttr(item.key + ' ' + formatValue(item.value) + ' Token ' + detail) + '"></span>';
-        }).join('') + '</div>';
-      }).join('');
-      container.innerHTML = '<div class="wbs-heatmap-layout"><div class="wbs-heatmap-weeks">' + cells + '</div>' +
-        '<div class="wbs-heatmap-summary"><div><span>活跃天数</span><strong>' + data.activeDays + ' / ' + data.total + '</strong></div>' +
-        '<div><span>最高单日</span><strong>' + esc(data.peak ? data.peak.key + ' ' + formatValue(data.peak.value) : '—') + '</strong></div></div></div>' +
-        '<div class="wbs-pie-tooltip wbs-heatmap-tooltip" role="tooltip" hidden><strong></strong><div data-heat-tip-value></div><div data-heat-tip-detail></div></div>';
-      bindHeatmapTooltip(container);
-      var weeks = container.querySelector('.wbs-heatmap-weeks');
-      if (weeks) weeks.scrollLeft = weeks.scrollWidth;
+    function usageHeatFitCell(container, columnCount) {
+      var hostW = (container && container.clientWidth) || 0;
+      if (!hostW) hostW = Math.min(1180, Math.max(300, (window.innerWidth || 1200) - 96));
+      var avail = Math.max(80, hostW - 34);
+      var cols = Math.max(1, columnCount);
+      var fit = (avail - (cols - 1) * 3) / cols;
+      var cap = columnCount > 20 ? 22 : 26;
+      return Math.round(Math.max(8, Math.min(cap, fit)) * 100) / 100;
     }
 
-    // 近一周 / 近一月 用 7 列的方格矩阵，近一年仍按周列铺开；
-    // 三档共用同一份 365 天数据，只做切片，不重复请求。
-    function renderUsageWeeklyHeatmap(container, days, formatValue) {
+    function usageHeatLegendHtml() {
+      var enLang = typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en';
+      var squares = [0, 1, 2, 3, 4].map(function (level) { return '<i data-heat-level="' + level + '"></i>'; }).join('');
+      return '<div class="wbs-heatmap-legend"><span>' + (enLang ? 'Less' : '少') + '</span>' + squares + '<span>' + (enLang ? 'More' : '多') + '</span></div>';
+    }
+
+    function renderUsageHeatmap(container, days, formatValue, options) {
       if (!container) return;
-      var data = usageHeatmapWeeksData(days);
-      if (!data.total) { container.innerHTML = '<div class="wbs-token-stats-empty">暂无热力图数据</div>'; return; }
-      var cells = data.weeks.map(function (item) {
-        var detail = heatCellDetailText(item);
-        return '<span class="wbs-heatmap-cell wbs-heatmap-weekcell" role="img" data-heat-level="' + usageHeatLevel(item.value, data.max) + '"' +
-          ' data-heat-label="' + escAttr(item.label) + '" data-heat-value="' + escAttr(formatValue(item.value) + ' Token') + '"' +
-          ' data-heat-detail="' + escAttr(detail + ' 活跃 ' + item.activeDays + ' 天') + '" aria-label="' +
-          escAttr(item.label + ' ' + formatValue(item.value) + ' Token ' + detail) + '"></span>';
-      }).join('');
-      container.innerHTML = '<div class="wbs-heatmap-layout wbs-heatmap-layout-week"><div class="wbs-heatmap-weekcells">' + cells + '</div>' +
-        '<div class="wbs-heatmap-summary"><div><span>活跃周数</span><strong>' + data.activeWeeks + ' / ' + data.total + '</strong></div>' +
-        '<div><span>最高单周</span><strong>' + esc(data.peak ? data.peak.label + ' ' + formatValue(data.peak.value) : '—') + '</strong></div></div></div>' +
-        '<div class="wbs-pie-tooltip wbs-heatmap-tooltip" role="tooltip" hidden><strong></strong><div data-heat-tip-value></div><div data-heat-tip-detail></div></div>';
+      options = options || {};
+      var unitLabel = options.unit || 'Token';
+      var detailOf = typeof options.detail === 'function' ? options.detail : heatCellDetailText;
+      var enLang = typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en';
+      var data = usageHeatmapData(days);
+      if (!data.total) { container.innerHTML = '<div class="wbs-token-stats-empty">' + (enLang ? 'No activity data' : '暂无热力图数据') + '</div>'; return; }
+      var enMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      var monthSpans = [], prevMonth = -1;
+      for (var ci = 0; ci < data.columns.length; ci++) {
+        var column = data.columns[ci] || [];
+        var repItem = column[3] || column[0] || null;
+        for (var ri = 0; !repItem && ri < 7; ri++) { if (column[ri]) repItem = column[ri]; }
+        if (!repItem) continue;
+        var monthIndex = Number(repItem.key.slice(5, 7)) - 1;
+        if (ci === 0 || monthIndex !== prevMonth) {
+          monthSpans.push('<span style="grid-row:1;grid-column-start:' + (ci + 1) + ';grid-column-end:span 4">' + (enLang ? enMonths[monthIndex] : (monthIndex + 1) + '月') + '</span>');
+        }
+        prevMonth = monthIndex;
+      }
+      var flatCells = [];
+      data.columns.forEach(function (column) {
+        for (var row = 0; row < 7; row++) {
+          var item = column && column[row];
+          if (!item) { flatCells.push('<span class="wbs-heatmap-cell is-blank" aria-hidden="true"></span>'); continue; }
+          var detail = detailOf(item);
+          flatCells.push('<span class="wbs-heatmap-cell" role="img" data-heat-level="' + usageHeatLevel(item.value, data.max) + '"' +
+            ' data-heat-label="' + escAttr(item.key) + '" data-heat-value="' + escAttr(formatValue(item.value) + ' ' + unitLabel) + '"' +
+            ' data-heat-detail="' + escAttr(detail) + '" aria-label="' + escAttr(item.key + ' ' + formatValue(item.value) + ' ' + unitLabel + ' ' + detail) + '"></span>');
+        }
+      });
+      var cellSize = usageHeatFitCell(container, data.columns.length);
+      container.innerHTML = '<div class="wbs-heatmap-layout" style="--us-heat-cell:' + cellSize + 'px">' +
+        '<div class="wbs-heatmap-scroll" data-wbs-i18n-skip="1"><div class="wbs-heatmap-grid">' +
+        '<div class="wbs-heatmap-months">' + monthSpans.join('') + '</div>' +
+        '<div class="wbs-heatmap-days">' +
+        '<span style="grid-row:1">' + (enLang ? 'Mon' : '一') + '</span>' +
+        '<span style="grid-row:3">' + (enLang ? 'Wed' : '三') + '</span>' +
+        '<span style="grid-row:5">' + (enLang ? 'Fri' : '五') + '</span>' +
+        '</div><div class="wbs-heatmap-weeks" style="grid-template-rows:repeat(7,var(--us-heat-cell));grid-auto-columns:var(--us-heat-cell)">' + flatCells.join('') + '</div></div></div>' +
+        '<div class="wbs-heatmap-footer" data-wbs-i18n-skip="1"><div class="wbs-heatmap-summary"><div><span>' + (enLang ? 'Active days' : '活跃天数') + '</span><strong>' + data.activeDays + ' / ' + data.total + '</strong></div>' +
+        '<div><span>' + (enLang ? 'Peak day' : '最高单日') + '</span><strong>' + esc(data.peak ? data.peak.key.slice(5) + ' ' + formatValue(data.peak.value) : '—') + '</strong></div></div>' +
+        usageHeatLegendHtml() + '</div></div>' +
+        '<div class="wbs-pie-tooltip wbs-heatmap-tooltip" role="tooltip" data-wbs-i18n-skip="1" hidden><strong></strong><div data-heat-tip-value></div><div data-heat-tip-detail></div></div>';
       bindHeatmapTooltip(container);
+      var layout = container.querySelector('.wbs-heatmap-layout');
+      function fitCells() {
+        if (!layout || !layout.style) return;
+        if (typeof container.contains === 'function' && !container.contains(layout)) return;
+        var nextCss = usageHeatFitCell(container, data.columns.length) + 'px';
+        if (layout.style.getPropertyValue('--us-heat-cell') !== nextCss) layout.style.setProperty('--us-heat-cell', nextCss);
+      }
+      fitCells();
+      if (typeof observeUsageChartResize === 'function' && layout) observeUsageChartResize(container, fitCells);
+    }
+
+    // 按周视图一格代表一周，单行铺满并与日视图保持同一网格节奏。
+    function renderUsageWeeklyHeatmap(container, days, formatValue, options) {
+      if (!container) return;
+      options = options || {};
+      var unitLabel = options.unit || 'Token';
+      var detailOf = typeof options.detail === 'function' ? options.detail : heatCellDetailText;
+      var enLang = typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en';
+      var data = usageHeatmapWeeksData(days);
+      if (!data.total) { container.innerHTML = '<div class="wbs-token-stats-empty">' + (enLang ? 'No activity data' : '暂无热力图数据') + '</div>'; return; }
+      var cells = data.weeks.map(function (item) {
+        var detail = detailOf(item);
+        return '<span class="wbs-heatmap-cell wbs-heatmap-weekcell" role="img" data-heat-level="' + usageHeatLevel(item.value, data.max) + '"' +
+          ' data-heat-label="' + escAttr(item.key) + '" data-heat-value="' + escAttr(formatValue(item.value) + ' ' + unitLabel) + '"' +
+          ' data-heat-detail="' + escAttr(detail + ' 活跃 ' + item.activeDays + ' 天') + '" aria-label="' +
+          escAttr(item.key + ' ' + formatValue(item.value) + ' ' + unitLabel + ' ' + detail) + '"></span>';
+      }).join('');
+      var cellSize = usageHeatFitCell(container, data.weeks.length);
+      container.innerHTML = '<div class="wbs-heatmap-layout wbs-heatmap-layout-week" style="--us-heat-cell:' + cellSize + 'px">' +
+        '<div class="wbs-heatmap-scroll" data-wbs-i18n-skip="1"><div class="wbs-heatmap-weekcells" style="grid-template-columns:repeat(' + data.weeks.length + ',var(--us-heat-cell))">' + cells + '</div></div>' +
+        '<div class="wbs-heatmap-footer" data-wbs-i18n-skip="1"><div class="wbs-heatmap-summary"><div><span>' + (enLang ? 'Active weeks' : '活跃周数') + '</span><strong>' + data.activeWeeks + ' / ' + data.total + '</strong></div>' +
+        '<div><span>' + (enLang ? 'Peak week' : '最高单周') + '</span><strong>' + esc(data.peak ? (enLang ? data.peak.key.slice(5) + ' ' : data.peak.label + ' ') + formatValue(data.peak.value) : '—') + '</strong></div></div>' +
+        usageHeatLegendHtml() + '</div></div>' +
+        '<div class="wbs-pie-tooltip wbs-heatmap-tooltip" role="tooltip" data-wbs-i18n-skip="1" hidden><strong></strong><div data-heat-tip-value></div><div data-heat-tip-detail></div></div>';
+      bindHeatmapTooltip(container);
+      var layout = container.querySelector('.wbs-heatmap-layout');
+      function fitWeekCells() {
+        if (!layout || !layout.style) return;
+        if (typeof container.contains === 'function' && !container.contains(layout)) return;
+        var nextCss = usageHeatFitCell(container, data.weeks.length) + 'px';
+        if (layout.style.getPropertyValue('--us-heat-cell') !== nextCss) layout.style.setProperty('--us-heat-cell', nextCss);
+      }
+      fitWeekCells();
+      if (typeof observeUsageChartResize === 'function' && layout) observeUsageChartResize(container, fitWeekCells);
     }
 
     function renderUsageStack(panel, days, records, state, formatValue) {
@@ -22493,10 +23320,31 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           renderUsageStack(panel, days, records, state, formatValue);
         };
       });
+      var paletteVars = data.series.map(function (line, index) { return line.merged ? 'var(--us-other)' : colors[index % colors.length]; });
       var legend = panel.querySelector('.wbs-stack-legend');
       legend.innerHTML = data.series.map(function (line, index) {
-        return '<span class="wbs-stack-chip" title="' + escAttr(line.label) + '"><i style="--wbs-series-color:' + colors[index % colors.length] + '"></i><span>' + esc(line.label) + '</span></span>';
+        var chipIcon = (!line.merged && line.key)
+          ? '<span class="wbs-us-ico-slot" data-us-icon-label="' + escAttr(line.label) + '" data-us-icon-id="' + escAttr(line.key) + '">' + usageStatsModelIconHtml(line.label, line.key) + '</span>'
+          : '';
+        return '<span class="wbs-stack-chip" data-stack-index="' + index + '"><i style="--wbs-series-color:' + paletteVars[index] + ';color:' + paletteVars[index] + '"></i>' + chipIcon + '<span>' + esc(line.label) + '</span></span>';
       }).join('');
+      if (!legend.__wbsStackHoverBound) {
+        legend.__wbsStackHoverBound = true;
+        legend.addEventListener('pointerover', function (event) {
+          var chip = event.target && event.target.closest && event.target.closest('.wbs-stack-chip');
+          var index = chip ? Number(chip.getAttribute('data-stack-index')) : -1;
+          legend.querySelectorAll('.wbs-stack-chip').forEach(function (item) {
+            item.classList.toggle('is-dimmed', !!chip && item !== chip);
+          });
+          var stackChart = panel.querySelector('.wbs-usage-stack');
+          if (stackChart && typeof stackChart.__usSetSeriesHighlight === 'function') stackChart.__usSetSeriesHighlight(index);
+        });
+        legend.addEventListener('pointerleave', function () {
+          legend.querySelectorAll('.wbs-stack-chip').forEach(function (item) { item.classList.remove('is-dimmed'); });
+          var stackChart = panel.querySelector('.wbs-usage-stack');
+          if (stackChart && typeof stackChart.__usSetSeriesHighlight === 'function') stackChart.__usSetSeriesHighlight(-1);
+        });
+      }
       var chart = panel.querySelector('.wbs-usage-stack');
       var canvas = chart.querySelector('.wbs-usage-stack-canvas');
       var empty = chart.querySelector('.wbs-stack-empty');
@@ -22504,11 +23352,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       empty.hidden = hasData;
       canvas.hidden = !hasData;
       if (!hasData) {
+        chart.__usSetSeriesHighlight = null;
         var tooltip = chart.querySelector('.wbs-usage-trend-tooltip');
         if (tooltip) tooltip.hidden = true;
         return;
       }
-      renderUsageStackChart(chart, data, colors, formatValue);
+      renderUsageStackChart(chart, data, paletteVars, formatValue);
     }
 
     function renderUsageStackChart(container, data, colors, formatValue) {
@@ -22520,8 +23369,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       canvas.removeAttribute('title');
       var tooltip = container.querySelector('.wbs-usage-trend-tooltip');
       var buckets = data.buckets || [], series = data.series || [];
-      var cssWidth = Math.max(container.clientWidth - 24, buckets.length * 18, 320);
-      var cssHeight = 166;
+      var enLang = typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en';
+      var cssWidth = Math.max(container.clientWidth || 0, 240);
+      var cssHeight = cssWidth < 420 ? 208 : 232;
       var ratio = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
       canvas.style.width = cssWidth + 'px';
       canvas.style.height = cssHeight + 'px';
@@ -22529,130 +23379,323 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       canvas.height = Math.round(cssHeight * ratio);
       var context = canvas.getContext('2d');
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
-      var styles = getComputedStyle(container);
-      var primary = styles.getPropertyValue('--wbs-primary').trim();
-      var muted = styles.getPropertyValue('--wb-icon-tertiary').trim() || styles.getPropertyValue('--wb-color-text-secondary').trim() || '#8a8f98';
-      var border = styles.getPropertyValue('--wb-border-subtle').trim() || styles.getPropertyValue('--wb-border-default').trim() || 'rgba(0,0,0,.08)';
-      // 画布不解析 var()/color-mix()，先把每个序列色解析成实际颜色再画。
       var palette = series.map(function (line, index) {
-        return resolveUsageColor(colors[index % colors.length], container) || resolveUsageColor(primary, container) || muted;
+        return usageCanvasColor(line.merged ? 'var(--us-other)' : colors[index % colors.length], container, '#8f867c');
       });
-      var max = Math.max.apply(null, buckets.map(function (bucket) { return bucket.total; }).concat([1]));
-      var chartLeft = 26, chartRight = Math.max(chartLeft + 80, cssWidth - 12), chartTop = 24, chartBottom = 132;
+      var axisColor = usageCanvasColor('var(--us-text-3)', container, 'rgba(115,120,130,.92)');
+      var trackColor = usageCanvasColor('var(--us-track)', container, 'rgba(128,128,128,.18)');
+      var bandColor = usageCanvasColor('var(--us-text-1)', container, 'rgba(80,80,90,.2)', 0.06);
+      var max = Math.max.apply(null, buckets.map(function (bucket) { return bucket.total; }).concat([0]));
+      var scale = usageNiceScale(max);
+      var geom = usageChartGeometry(context, scale, cssWidth, cssHeight);
+      var chartLeft = geom.chartLeft, chartRight = geom.chartRight, chartTop = geom.chartTop, chartBottom = geom.chartBottom;
       var slot = (chartRight - chartLeft) / Math.max(1, buckets.length);
-      var barWidth = Math.max(2, Math.min(26, slot * .62));
+      var count = buckets.length;
+      var barWidth = count <= 7 ? Math.min(52, slot * 0.56) : count <= 14 ? Math.min(36, slot * 0.62) : count <= 31 ? Math.min(24, slot * 0.7) : Math.max(2, slot * 0.76);
+      var labelIndices = usageAxisLabelIndices(count, slot, buckets.map(function (b) { return b.label; }), context);
       function centerX(index) { return chartLeft + slot * index + slot / 2; }
-      function paint(highlight) {
+      function drawBar(x, top, w, h, roundTop) {
+        context.beginPath();
+        if (roundTop && h >= 3 && typeof context.roundRect === 'function') {
+          var r = Math.min(3, h / 2, w / 2);
+          context.roundRect(x, top, w, h, [r, r, 0, 0]);
+          context.fill();
+        } else {
+          context.fillRect(x, top, w, h);
+        }
+      }
+      function paint(highlight, focusSeries) {
         context.clearRect(0, 0, cssWidth, cssHeight);
-        context.strokeStyle = border;
-        context.lineWidth = 1;
-        [0, .5, 1].forEach(function (part) {
-          var gy = chartTop + (chartBottom - chartTop) * part;
-          context.beginPath(); context.moveTo(chartLeft, gy); context.lineTo(chartRight, gy); context.stroke();
-        });
+        drawUsageChartGrid(context, container, geom, scale, formatValue);
         if (highlight >= 0 && highlight < buckets.length) {
-          context.save();
-          context.globalAlpha = .08;
-          context.fillStyle = muted;
-          context.fillRect(chartLeft + slot * highlight, chartTop - 4, slot, chartBottom - chartTop + 4);
-          context.restore();
+          context.fillStyle = bandColor;
+          context.fillRect(centerX(highlight) - slot / 2, chartTop, slot, chartBottom - chartTop);
         }
         buckets.forEach(function (bucket, index) {
           var x = centerX(index) - barWidth / 2;
           if (!bucket.total) {
             context.save();
-            context.globalAlpha = .35;
-            context.fillStyle = border;
-            context.fillRect(x, chartBottom - 2, barWidth, 2);
+            context.fillStyle = trackColor;
+            context.fillRect(x, chartBottom - 1.5, barWidth, 1.5);
             context.restore();
             return;
           }
-          var cursor = chartBottom;
+          var segments = [];
           series.forEach(function (line, seriesIndex) {
             var value = bucket.values[line.key] || 0;
-            if (!value) return;
-            var height = (chartBottom - chartTop) * value / max;
-            var top = cursor - height;
-            context.fillStyle = palette[seriesIndex];
-            context.fillRect(x, Math.max(chartTop, top), barWidth, Math.max(.5, height));
-            cursor = top;
+            if (value > 0) segments.push({ value: value, seriesIndex: seriesIndex });
+          });
+          var yCursor = chartBottom;
+          segments.forEach(function (seg, segIndex) {
+            var rawHeight = (chartBottom - chartTop) * seg.value / (scale.yMax || 1);
+            var top = yCursor - rawHeight;
+            var gap = segIndex === 0 ? 0 : Math.min(1.5, rawHeight * 0.2);
+            var segBottom = yCursor - gap;
+            var h = Math.max(0.8, segBottom - top);
+            context.save();
+            if (focusSeries >= 0 && focusSeries !== seg.seriesIndex) context.globalAlpha = 0.22;
+            context.fillStyle = palette[seg.seriesIndex];
+            drawBar(x, top, barWidth, h, segIndex === segments.length - 1);
+            context.restore();
+            yCursor = top;
           });
         });
-        context.fillStyle = muted;
-        context.font = '11px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+        context.save();
+        context.fillStyle = axisColor;
+        context.font = '11px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
         context.textAlign = 'center';
         context.textBaseline = 'top';
-        var labelStep = Math.max(1, Math.ceil(buckets.length / 12), Math.ceil(36 / Math.max(1, slot)));
-        buckets.forEach(function (bucket, index) {
-          if (index % labelStep && index !== buckets.length - 1) return;
-          context.fillText(bucket.label, centerX(index), chartBottom + 10);
+        labelIndices.forEach(function (index) {
+          if (!buckets[index]) return;
+          var text = buckets[index].label;
+          var half = context.measureText(text).width / 2;
+          var tx = Math.max(half + 4, Math.min(cssWidth - half - 6, centerX(index)));
+          context.fillText(text, tx, chartBottom + 10);
         });
-        context.textAlign = 'left';
-        context.font = '600 11px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
-        context.fillText(formatValue(max), 0, 6);
+        context.restore();
       }
-      paint(-1);
-      var selectedIndex = buckets.length - 1, hovered = -1;
+      var selectedIndex = buckets.length - 1, hovered = -1, focusSeries = -1;
+      paint(-1, -1);
+      container.__usSetSeriesHighlight = function (index) {
+        focusSeries = Number.isFinite(index) ? index : -1;
+        paint(hovered, focusSeries);
+      };
       function hideTooltip() { if (tooltip) tooltip.hidden = true; }
       function showTooltip(index) {
         if (!tooltip || !buckets.length) return;
         selectedIndex = Math.max(0, Math.min(buckets.length - 1, index));
         var bucket = buckets[selectedIndex];
-        tooltip.querySelector('span').textContent = bucket.title;
-        var rows = tooltip.querySelector('[data-trend-values]');
-        rows.replaceChildren();
-        series.forEach(function (line) {
-          var value = bucket.values[line.key] || 0;
-          if (!value) return;
-          var row = document.createElement('div');
-          var label = document.createElement('span'); label.textContent = line.label;
-          var amount = document.createElement('strong'); amount.textContent = formatValue(value);
-          row.append(label, amount);
-          rows.appendChild(row);
-        });
-        if (bucket.total > 0) {
-          var totalRow = document.createElement('div');
-          var totalLabel = document.createElement('span'); totalLabel.textContent = '合计';
-          var totalAmount = document.createElement('strong'); totalAmount.textContent = formatValue(bucket.total);
-          totalRow.append(totalLabel, totalAmount);
-          rows.appendChild(totalRow);
+        var titleNode = tooltip.querySelector('.wbs-us-tip-title');
+        if (titleNode) titleNode.textContent = bucket.title || bucket.key || bucket.label;
+        var items = [];
+        for (var s = series.length - 1; s >= 0; s--) {
+          var value = bucket.values[series[s].key] || 0;
+          if (!value) continue;
+          items.push({
+            label: series[s].label,
+            iconLabel: (!series[s].merged && series[s].key) ? series[s].key : '',
+            valueText: formatValue(value),
+            color: palette[s],
+            pctText: bucket.total > 0 ? (value / bucket.total * 100).toFixed(1) + '%' : '',
+          });
         }
+        usageFillTooltipRows(tooltip.querySelector('[data-trend-values]'), items, { label: enLang ? 'Total' : '合计', valueText: formatValue(bucket.total), pctText: bucket.total > 0 ? '100%' : '' });
         tooltip.hidden = false;
         var rect = canvas.getBoundingClientRect();
-        var desiredLeft = rect.left + centerX(selectedIndex) - tooltip.offsetWidth / 2;
-        tooltip.style.left = Math.round(Math.max(8, Math.min(desiredLeft, window.innerWidth - tooltip.offsetWidth - 8))) + 'px';
-        tooltip.style.top = Math.round(Math.max(8, rect.top + chartTop - tooltip.offsetHeight - 12)) + 'px';
+        var tipW = tooltip.offsetWidth || 200, tipH = tooltip.offsetHeight || 80;
+        var px = rect.left + centerX(selectedIndex);
+        var left = px + 14;
+        if (left + tipW > window.innerWidth - 8) left = px - tipW - 14;
+        left = Math.max(8, left);
+        var top = Math.max(8, Math.min(rect.top + chartTop + 2, window.innerHeight - tipH - 8));
+        tooltip.style.left = Math.round(left) + 'px';
+        tooltip.style.top = Math.round(top) + 'px';
       }
       canvas.addEventListener('pointermove', function (event) {
         var rect = canvas.getBoundingClientRect();
-        var index = Math.floor((event.clientX - rect.left - chartLeft) / slot);
+        var index = Math.floor((event.clientX - rect.left - chartLeft) / Math.max(1, slot));
         index = Math.max(0, Math.min(buckets.length - 1, index));
-        if (index !== hovered) { hovered = index; paint(hovered); }
+        if (index !== hovered) { hovered = index; paint(hovered, focusSeries); }
         showTooltip(index);
       }, { signal: listeners.signal });
-      canvas.addEventListener('pointerleave', function () { hovered = -1; paint(-1); hideTooltip(); }, { signal: listeners.signal });
-      canvas.addEventListener('focus', function () { paint(selectedIndex); showTooltip(selectedIndex); }, { signal: listeners.signal });
-      canvas.addEventListener('blur', function () { hovered = -1; paint(-1); hideTooltip(); }, { signal: listeners.signal });
+      canvas.addEventListener('pointerleave', function () { hovered = -1; paint(-1, focusSeries); hideTooltip(); }, { signal: listeners.signal });
+      canvas.addEventListener('focus', function () { hovered = selectedIndex; paint(hovered, focusSeries); showTooltip(hovered); }, { signal: listeners.signal });
+      canvas.addEventListener('blur', function () { hovered = -1; paint(-1, focusSeries); hideTooltip(); }, { signal: listeners.signal });
       canvas.addEventListener('keydown', function (event) {
         if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
           event.preventDefault();
           hovered = Math.max(0, Math.min(buckets.length - 1, selectedIndex + (event.key === 'ArrowRight' ? 1 : -1)));
-          paint(hovered);
+          paint(hovered, focusSeries);
           showTooltip(hovered);
         } else if (event.key === 'Escape') hideTooltip();
       }, { signal: listeners.signal });
-      container.addEventListener('scroll', hideTooltip, { signal: listeners.signal });
       var scrollPane = container.closest('.wbs-usage-scroll');
       if (scrollPane) scrollPane.addEventListener('scroll', hideTooltip, { signal: listeners.signal });
       window.addEventListener('resize', hideTooltip, { signal: listeners.signal });
-      container.scrollLeft = container.scrollWidth;
+      observeUsageChartResize(container, function () { renderUsageStackChart(container, data, colors, formatValue); });
     }
 
+    // === 用量满足感洞察纯函数开始（无 DOM 依赖 供离线单测切片执行） ===
+    function usInsightPad2(value) { return String(value).length < 2 ? '0' + value : String(value); }
+    function usInsightDateKey(d) {
+      return d.getFullYear() + '-' + usInsightPad2(d.getMonth() + 1) + '-' + usInsightPad2(d.getDate());
+    }
+    function usInsightValidDay(key) {
+      var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(key || ''));
+      if (!m) return false;
+      var d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
+      return usInsightDateKey(d) === String(key);
+    }
+    function usInsightShiftDay(key, delta) {
+      if (!usInsightValidDay(key)) return '';
+      var parts = key.split('-');
+      var d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 0, 0, 0, 0);
+      d.setDate(d.getDate() + Number(delta || 0));
+      return usInsightDateKey(d);
+    }
+    function usInsightDiffDays(a, b) {
+      if (!usInsightValidDay(a) || !usInsightValidDay(b)) return NaN;
+      var pa = a.split('-'), pb = b.split('-');
+      return Math.round((Date.UTC(Number(pb[0]), Number(pb[1]) - 1, Number(pb[2])) - Date.UTC(Number(pa[0]), Number(pa[1]) - 1, Number(pa[2]))) / 86400000);
+    }
+    function usInsightDayRange(dayCount) {
+      var total = Math.max(1, Number(dayCount) || 7);
+      var end = new Date(); end.setHours(0, 0, 0, 0);
+      var start = new Date(end); start.setDate(start.getDate() - (total - 1));
+      return { fromKey: usInsightDateKey(start), toKey: usInsightDateKey(end), dayCount: total };
+    }
+    function usInsightWeekdayKey(key) {
+      var parts = String(key || '').split('-');
+      var d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+      return ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()];
+    }
+    function usInsightFormatDayLabel(key, enLang) {
+      var m = Number(String(key).slice(5, 7)), d = Number(String(key).slice(8, 10));
+      if (enLang) return ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][m - 1] + ' ' + d;
+      return m + ' 月 ' + d + ' 日';
+    }
+    function usInsightShortWs(cwd) {
+      var raw = String(cwd || '');
+      var parts = raw.replace(/\\/g, '/').split('/').filter(Boolean);
+      return parts.length >= 2 ? parts.slice(-2).join('/') : raw;
+    }
+    // 与后端 usage-insights.js computeDailyDelight 同算法：连击今天宽限、最长连击不回退、峰值与日均倍数
+    function usInsightDailyDelight(items, fromKey, toKey, todayKey) {
+      var byDay = Object.create(null), keys = [];
+      (items || []).forEach(function (item) {
+        if (!item || !usInsightValidDay(item.date)) return;
+        if (fromKey && item.date < fromKey) return;
+        if (toKey && item.date > toKey) return;
+        if (!byDay[item.date]) { byDay[item.date] = { date: item.date, value: 0, count: 0 }; keys.push(item.date); }
+        byDay[item.date].value += Number(item.value) || 0;
+        byDay[item.date].count += Number(item.count) || 0;
+      });
+      keys.sort();
+      var activeMap = Object.create(null), activeDays = 0, totalValue = 0, totalCount = 0;
+      keys.forEach(function (k) {
+        var row = byDay[k];
+        activeMap[k] = row.value > 0 || row.count > 0;
+        if (activeMap[k]) activeDays++;
+        totalValue += row.value;
+        totalCount += row.count;
+      });
+      totalValue = Math.round(totalValue * 10000) / 10000;
+      var today = todayKey || usInsightDateKey(new Date());
+      var currentStreak = 0, cursor = activeMap[today] ? today : usInsightShiftDay(today, -1);
+      while (cursor && activeMap[cursor]) { currentStreak++; cursor = usInsightShiftDay(cursor, -1); }
+      var longestStreak = 0, run = 0, prev = '';
+      keys.forEach(function (k) {
+        if (activeMap[k]) {
+          run = prev && usInsightDiffDays(prev, k) === 1 ? run + 1 : 1;
+          prev = k;
+          if (run > longestStreak) longestStreak = run;
+        } else { run = 0; prev = ''; }
+      });
+      if (currentStreak > longestStreak) longestStreak = currentStreak;
+      var spanDays = fromKey && toKey ? Math.max(1, usInsightDiffDays(fromKey, toKey) + 1) : (keys.length || 1);
+      var avgCal = totalValue / spanDays, avgActive = activeDays > 0 ? totalValue / activeDays : 0;
+      var positive = keys.map(function (k) { return byDay[k]; }).filter(function (r) { return r.value > 0; })
+        .sort(function (a, b) { return b.value - a.value || b.date.localeCompare(a.date); })
+        .slice(0, 5).map(function (r) {
+          return {
+            date: r.date, value: Math.round(r.value * 10000) / 10000, count: r.count,
+            share: totalValue > 0 ? r.value / totalValue : 0,
+            multiple: avgCal > 0 ? Math.round((r.value / avgCal) * 10) / 10 : 0,
+          };
+        });
+      var peak = positive.length ? positive[0] : null;
+      return {
+        activeDays: activeDays, totalValue: totalValue, totalCount: totalCount,
+        avgPerCalendarDay: avgCal, avgPerActiveDay: avgActive,
+        currentStreak: currentStreak, longestStreak: longestStreak, peak: peak, topDays: positive,
+      };
+    }
+    function usInsightHourlyRhythm(rows, fromKey, toKey, valueField) {
+      var field = valueField || 'total';
+      var hours = [];
+      for (var h = 0; h < 24; h++) hours.push({ hour: h, value: 0, calls: 0, share: 0 });
+      (rows || []).forEach(function (row) {
+        if (!row) return;
+        if (fromKey && row.day && row.day < fromKey) return;
+        if (toKey && row.day && row.day > toKey) return;
+        var hr = Number(row.hour);
+        if (!Number.isInteger(hr) || hr < 0 || hr > 23) return;
+        hours[hr].value += Number(row[field]) || 0;
+        hours[hr].calls += Number(row.calls) || 0;
+      });
+      var totalValue = 0, totalCalls = 0, peakHour = -1, peakValue = 0;
+      hours.forEach(function (item) {
+        item.value = Math.round(item.value * 10000) / 10000;
+        totalValue += item.value;
+        totalCalls += item.calls;
+        if (item.value > peakValue) { peakValue = item.value; peakHour = item.hour; }
+      });
+      hours.forEach(function (item) { item.share = totalValue > 0 ? item.value / totalValue : 0; });
+      function sumRange(a, b) { var s = 0; for (var i = a; i < b; i++) s += hours[i].value; return s; }
+      var night = sumRange(0, 6), morning = sumRange(6, 12), evening = sumRange(18, 24);
+      var early = sumRange(5, 9), work = sumRange(9, 18);
+      function share(v) { return totalValue > 0 ? v / totalValue : 0; }
+      var bestWindow = null, bestSum = -1;
+      if (totalValue > 0) {
+        for (var s = 0; s < 24; s++) {
+          var wsum = hours[s].value + hours[(s + 1) % 24].value + hours[(s + 2) % 24].value;
+          if (wsum > bestSum) {
+            bestSum = wsum;
+            bestWindow = { startHour: s, endHour: (s + 3) % 24, value: Math.round(wsum * 100) / 100, share: wsum / totalValue };
+          }
+        }
+      }
+      var persona = 'idle';
+      if (totalValue > 0) {
+        if (share(night) >= 0.25) persona = 'night-owl';
+        else if (share(early) >= 0.25) persona = 'early-bird';
+        else if (share(work) >= 0.6) persona = 'workday-focus';
+        else if (share(evening) >= 0.4) persona = 'evening-focus';
+        else persona = 'all-day';
+      }
+      return {
+        hours: hours, totalValue: totalValue, totalCalls: totalCalls, peakHour: peakHour,
+        peakShare: share(peakValue), nightShare: share(night), morningShare: share(morning), bestWindow: bestWindow, persona: persona,
+      };
+    }
+    var US_INSIGHT_BADGE_DEFS = [
+      { id: 'first-spark', icon: 'spark', metric: 'activeDays', target: 1, title: '初次启程', desc: '近一年至少活跃 1 天' },
+      { id: 'streak-7', icon: 'flame', metric: 'longestStreak', target: 7, title: '七日连击', desc: '最长连续使用达到 7 天' },
+      { id: 'days-30', icon: 'calendar', metric: 'activeDays', target: 30, title: '月度同行', desc: '近一年累计活跃 30 天' },
+      { id: 'streak-30', icon: 'crown', metric: 'longestStreak', target: 30, title: '持之以恒', desc: '最长连续使用达到 30 天' },
+      { id: 'days-100', icon: 'gem', metric: 'activeDays', target: 100, title: '百日相伴', desc: '近一年累计活跃 100 天' },
+      { id: 'calls-1000', icon: 'compass', metric: 'totalCalls', target: 1000, title: '千次对话', desc: '近一年累计调用达到 1000 次' },
+      { id: 'workspaces-5', icon: 'layers', metric: 'workspaceCount', target: 5, title: '纵横空间', desc: '近一年用量覆盖 5 个工作区' },
+      { id: 'volume-1', icon: 'medal', metric: 'totalValue', targets: { credit: 10000, token: 100000000 }, title: '小有所成', descByKind: { credit: '近一年累计消耗达到 1 万积分', token: '近一年累计 Token 达到 1 亿' } },
+      { id: 'volume-2', icon: 'rocket', metric: 'totalValue', targets: { credit: 50000, token: 1000000000 }, title: '厚积薄发', descByKind: { credit: '近一年累计消耗达到 5 万积分', token: '近一年累计 Token 达到 10 亿' } },
+      { id: 'volume-3', icon: 'trophy', metric: 'totalValue', targets: { credit: 200000, token: 10000000000 }, title: '登峰造极', descByKind: { credit: '近一年累计消耗达到 20 万积分', token: '近一年累计 Token 达到 100 亿' } },
+    ];
+    function usInsightMilestones(stats, kind) {
+      var mode = kind === 'credit' ? 'credit' : 'token';
+      var items = US_INSIGHT_BADGE_DEFS.map(function (def) {
+        var current = Math.max(0, Number(stats[def.metric]) || 0);
+        var target = def.targets ? def.targets[mode] : def.target;
+        var ratio = Math.max(0, Math.min(1, Math.round(current / target * 1000) / 1000));
+        return {
+          id: def.id, icon: def.icon, metric: def.metric, title: def.title,
+          desc: def.descByKind ? def.descByKind[mode] : def.desc,
+          current: Math.round(current * 100) / 100, target: target, ratio: ratio, unlocked: current >= target,
+        };
+      });
+      var unlockedCount = items.filter(function (item) { return item.unlocked; }).length;
+      var locked = items.filter(function (item) { return !item.unlocked; }).sort(function (a, b) {
+        return b.ratio - a.ratio || items.indexOf(a) - items.indexOf(b);
+      });
+      return { items: items, unlockedCount: unlockedCount, totalCount: items.length, next: locked.length ? locked[0] : null };
+    }
+    // === 用量满足感洞察纯函数结束 ===
+
     function usageTimeSegmentHtml(kind) {
-      return '<div class="wbs-usage-period"><span>时间</span><div class="wbs-usage-segment" role="group" aria-label="统计时间">' +
-        [1, 7, 30, 90].map(function (days) {
-          return '<button type="button" data-' + kind + '-days="' + days + '" aria-pressed="' + (days === 7) + '"' + (days === 7 ? ' class="active"' : '') + '>' +
-            ({ 1: '今天', 7: '近 7 天', 30: '近 30 天', 90: '近 90 天' })[days] + '</button>';
+      var periods = [['1', '今天'], ['7', '近 7 天'], ['30', '近 30 天'], ['90', '近 90 天'], ['month', '本月'], ['year', '今年'], ['365', '近 1 年']];
+      return '<div class="wbs-usage-period"><div class="wbs-usage-segment" role="group" aria-label="统计时间">' +
+        periods.map(function (item) {
+          var active = item[0] === '7';
+          return '<button type="button" data-' + kind + '-period="' + item[0] + '" aria-pressed="' + active + '"' + (active ? ' class="active"' : '') + '>' + item[1] + '</button>';
         }).join('') + '</div></div>';
     }
 
@@ -22661,47 +23704,161 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (typeof closeDailyProgressPopover === 'function') closeDailyProgressPopover();
       var existing = document.getElementById('wbs-token-stats-modal');
       if (existing) { if (existing.__wbsClose) existing.__wbsClose(); else existing.remove(); }
+      // 打开用量统计计 1 次功能使用；弹窗内部切换积分/Token 页签与筛选不重复计数。
+      wbsUsageTrack('feature', 'token_stats');
       var mask = document.createElement('div');
       mask.id = 'wbs-token-stats-modal';
       mask.className = 'wbs-modal-mask wbs-usage-modal-mask';
       mask.innerHTML = '<div class="wbs-modal wbs-token-stats-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-token-stats-title">' +
-        '<div class="wbs-usage-header"><div class="wbs-token-stats-head"><div class="wbs-modal-title" id="wbs-token-stats-title">用量统计</div>' +
-        '<button class="wbs-icon-btn wbs-usage-refresh" type="button" data-usage-refresh title="刷新统计" aria-label="刷新统计">' + USAGE_REFRESH_ICON + '</button></div>' +
-        '<div class="wbs-usage-tabs"><button type="button" class="active" data-usage-tab="credit">积分</button><button type="button" data-usage-tab="token">Token</button></div></div><div class="wbs-usage-scroll wbs-usage-dashboard">' +
-        '<div data-usage-pane="token" hidden>' + usageTimeSegmentHtml('token') +
-        '<div class="wbs-token-source-note">Token 用量仅统计本机记录 在不同电脑上查看的数据可能不一致</div>' +
-        '<div class="wbs-token-stats-content"><div class="wbs-token-stats-body"></div><div class="wbs-token-stats-overlay" role="status" aria-label="正在读取统计"><div class="wbs-token-stats-spinner"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle></svg><span hidden>首次加载时间较长 请等候</span></div></div></div></div>' +
-        '<div data-usage-pane="credit">' + usageTimeSegmentHtml('credit') +
+        '<div class="wbs-usage-header"><div class="wbs-usage-header-inner"><div class="wbs-token-stats-head">' +
+        '<div class="wbs-usage-head-left">' +
+        '<button class="wbs-usage-back" type="button" data-token-close title="关闭" aria-label="关闭">' +
+        '<svg class="us-icon-back" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.2 5.2 8l4.8 4.8"/></svg>' +
+        '<svg class="us-icon-close" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>' +
+        '<div class="wbs-modal-title" id="wbs-token-stats-title">用量统计</div></div>' +
+        '<div class="wbs-usage-head-actions"><button class="wbs-usage-export-btn" type="button" data-usage-export title="导出交互用量看板" aria-label="导出交互用量看板"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5"/><path d="M4.8 7.4 8 10.6l3.2-3.2"/><path d="M2.8 13.2h10.4"/></svg><span>导出</span></button>' +
+        '<button class="wbs-icon-btn wbs-usage-refresh" type="button" data-usage-refresh title="刷新统计" aria-label="刷新统计">' + USAGE_REFRESH_ICON + '</button></div></div>' +
+        '<div class="wbs-usage-toolbar"><div class="wbs-usage-tabs" role="tablist" aria-label="用量类型">' +
+        '<button type="button" role="tab" class="active" data-usage-tab="credit" aria-selected="true">积分</button>' +
+        '<button type="button" role="tab" data-usage-tab="token" aria-selected="false">Token</button></div>' +
+        '<div class="wbs-usage-periods"><div class="wbs-usage-period-group" data-usage-period-group="credit">' + usageTimeSegmentHtml('credit') + '</div>' +
+        '<div class="wbs-usage-period-group" data-usage-period-group="token" hidden>' + usageTimeSegmentHtml('token') + '</div></div></div></div></div>' +
+        '<div class="wbs-usage-scroll wbs-usage-dashboard">' +
+        '<div data-usage-pane="token" hidden>' +
+        '<div class="wbs-token-stats-content"><div class="wbs-token-stats-body"></div><div class="wbs-token-stats-overlay" role="status" aria-label="正在读取统计"><div class="wbs-token-stats-spinner"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle></svg><span hidden>首次加载时间较长 请等候</span></div></div></div>' +
+        '<div class="wbs-token-source-note">Token 用量仅统计本机记录 在不同电脑上查看的数据可能不一致</div></div>' +
+        '<div data-usage-pane="credit">' +
         '<div data-credit-result role="status" class="wbs-credit-stats-note" hidden></div>' +
-        '<div class="wbs-credit-query-content"><div class="wbs-credit-stats-body wbs-token-stats-body"></div><div class="wbs-credit-sync-overlay" hidden><div class="wbs-credit-sync-progress" role="status" aria-live="polite"><strong>正在查询积分用量</strong><span data-credit-progress-copy>正在连接</span><progress data-credit-progress max="100" value="0" aria-label="积分查询进度"></progress><span data-credit-progress-detail></span></div></div></div></div></div>' +
-        '<div class="wbs-modal-actions"><button class="wbs-modal-btn" type="button" data-token-close>关闭</button></div></div>';
+        '<div class="wbs-credit-query-content"><div class="wbs-credit-stats-body wbs-token-stats-body"></div><div class="wbs-credit-sync-overlay" hidden><div class="wbs-credit-sync-progress" role="status" aria-live="polite"><strong>正在查询积分用量</strong><span data-credit-progress-copy>正在连接</span><progress data-credit-progress max="100" value="0" aria-label="积分查询进度"></progress><span data-credit-progress-detail></span></div></div></div></div></div></div>';
       root.appendChild(mask);
+      var standaloneUsageView = !!(document.body && document.body.getAttribute('data-wdd-standalone') === '1');
+      var backButton = mask.querySelector('[data-token-close]');
+      if (standaloneUsageView && backButton) {
+        backButton.setAttribute('title', '返回面板');
+        backButton.setAttribute('aria-label', '返回面板');
+      }
+      function syncUsageColorScheme() {
+        if (typeof usageThemeDark === 'function') mask.classList.toggle('wbs-us-dark', !!usageThemeDark());
+      }
+      syncUsageColorScheme();
       var body = mask.querySelector('.wbs-token-stats-body');
       var refreshButton = mask.querySelector('[data-usage-refresh]');
       var creditPollTimer = null;
+      var modelIconPollTimer = null;
+      var modelIconRetryTimer = null;
+      var modelIconBusy = false;
+      var modelIconLastUsedSig = '';
+      var usageEnvTimer = null;
+      var usageEnvObservers = [];
       var focusBefore = document.activeElement;
       function closeStats() {
         if (!mask.isConnected) return;
         if (creditPollTimer) clearTimeout(creditPollTimer);
+        if (modelIconPollTimer) { clearInterval(modelIconPollTimer); modelIconPollTimer = null; }
+        if (modelIconRetryTimer) { clearTimeout(modelIconRetryTimer); modelIconRetryTimer = null; }
+        if (creditHeatTimer) clearTimeout(creditHeatTimer);
+        creditReadSerial++;
         if (firstLoadTimer) clearTimeout(firstLoadTimer);
+        if (usageEnvTimer) clearTimeout(usageEnvTimer);
+        usageEnvObservers.forEach(function (observer) { try { observer.disconnect(); } catch (_) {} });
+        usageEnvObservers = [];
         tokenReadSerial++;
+        if (usDetailSync.timer) { clearTimeout(usDetailSync.timer); usDetailSync.timer = null; }
+        usDetailSync.running = false;
+        usDetailSync.waiting = false;
+        usageInsightsSerial++;
+        usageInsightsPromise = null;
+        hideUsTooltip();
         mask.remove();
         if (focusBefore && focusBefore.isConnected) focusBefore.focus();
       }
       mask.__wbsClose = closeStats;
-      mask.addEventListener('scroll', function () {
-        mask.querySelectorAll('.wbs-pie-tooltip').forEach(function (tooltip) { tooltip.hidden = true; });
-        mask.querySelectorAll('.has-pie-preview').forEach(function (section) { section.classList.remove('has-pie-preview'); });
-        mask.querySelectorAll('.is-preview[data-pie-index]').forEach(function (item) { item.classList.remove('is-preview'); });
-      }, true);
       registerDisposer(closeStats);
-      mask.querySelector('[data-token-close]').addEventListener('click', closeStats);
+      mask.querySelectorAll('[data-token-close]').forEach(function (btn) { btn.addEventListener('click', closeStats); });
+      function collectUsedModelsForIcons() {
+        var seen = Object.create(null), out = [];
+        var add = function (raw) {
+          var text = String(raw == null ? '' : raw).trim();
+          if (!text || text.length > 200 || text === '其他' || text === '未识别模型' || text === '未知') return;
+          var key = text.toLowerCase();
+          if (seen[key] || out.length >= 1200) return;
+          seen[key] = true;
+          out.push(text);
+        };
+        var slots = mask.querySelectorAll('[data-us-icon-label]');
+        for (var i = 0; i < slots.length; i++) {
+          add(slots[i].getAttribute('data-us-icon-label'));
+          add(slots[i].getAttribute('data-us-icon-id'));
+        }
+        if (typeof tokenYearStats !== 'undefined' && tokenYearStats) {
+          ((tokenYearStats.models || [])).forEach(function (row) { if (row) add(row.model); });
+          ((tokenYearStats.dailyBreakdown || [])).forEach(function (row) { if (row) add(row.model); });
+        }
+        try {
+          var creditRows = typeof usCreditMergedRows === 'function' ? usCreditMergedRows() : [];
+          for (var c = 0; c < creditRows.length; c++) {
+            var models = creditRows[c] && creditRows[c].models;
+            if (models) Object.keys(models).forEach(add);
+          }
+        } catch (_) {}
+        return out.sort(function (a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()); });
+      }
+
+      // 模型图标刷新：平时只带 ?v= 拉增量（未变化返回极小响应），使用模型集合变化或手动刷新才 POST 钉住下架模型。
+      // 离线导出由离线适配器与种子目录本地响应，不启动轮询定时器。
+      function refreshModelIcons(force) {
+        if (usageStatsIconsOfflineMode()) {
+          usageStatsSeedIconsFromWindow();
+          usageStatsRefreshIconSlots(mask);
+          return Promise.resolve(false);
+        }
+        if (!mask.isConnected || modelIconBusy || typeof api !== 'function') return Promise.resolve(false);
+        modelIconBusy = true;
+        var query = force ? '?force=1' : (usageStatsIconCatalog.loaded ? '?v=' + encodeURIComponent(String(usageStatsIconCatalog.version)) : '');
+        var settle = function (value) { modelIconBusy = false; return value; };
+        return api('/api/model-icons' + query).then(function (res) {
+          if (!mask.isConnected) return settle(false);
+          var changed = false;
+          if (res && res.ok !== false) {
+            if (res.models || res.families || res.icons) {
+              changed = usageStatsSetIconCatalog(res);
+              if (changed) usageStatsRefreshIconSlots(mask);
+            }
+            if (res.extracting && !modelIconRetryTimer) {
+              modelIconRetryTimer = setTimeout(function () {
+                modelIconRetryTimer = null;
+                if (mask.isConnected) refreshModelIcons(false);
+              }, 1500);
+            }
+          }
+          var usedList = collectUsedModelsForIcons();
+          var sig = usedList.join('\n');
+          if (!usedList.length || (!force && sig === modelIconLastUsedSig)) return settle(changed);
+          return api('/api/model-icons', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ usedModels: usedList }),
+          }).then(function (postRes) {
+            modelIconLastUsedSig = sig;
+            if (postRes && postRes.changed && mask.isConnected) {
+              return api('/api/model-icons').then(function (nextCat) {
+                if (nextCat && nextCat.models && mask.isConnected && usageStatsSetIconCatalog(nextCat)) usageStatsRefreshIconSlots(mask);
+                return settle(true);
+              }).catch(function () { return settle(changed); });
+            }
+            return settle(changed);
+          }).catch(function () { return settle(changed); });
+        }).catch(function () { return settle(false); });
+      }
+
       // 刷新重跑当前页签的查询：Token 重新统计本机记录，积分重新查询官方用量。
       refreshButton.addEventListener('click', function () {
+        refreshModelIcons(true);
+        loadUsageInsights(true);
         if (mask.querySelector('[data-usage-tab].active').getAttribute('data-usage-tab') === 'credit') loadCredits();
         else load(true);
       });
-      mask.addEventListener('click', function (event) { event.stopPropagation(); if (event.target === mask) closeStats(); });
+      mask.addEventListener('click', function (event) { event.stopPropagation(); if (event.target === mask && !standaloneUsageView) closeStats(); });
       ['pointerdown', 'pointerup', 'keyup', 'keypress'].forEach(function (name) { mask.addEventListener(name, function (event) { event.stopPropagation(); }); });
       mask.addEventListener('keydown', function (event) {
         event.stopPropagation();
@@ -22713,8 +23870,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
         }
       });
-      mask.querySelector('[data-token-close]').focus();
-      function usageDays(kind) { return Number(mask.querySelector('[data-' + kind + '-days][aria-pressed="true"]').dataset[kind + 'Days']); }
+      if (backButton) backButton.focus();
+      function usageDays(kind) {
+        var active = mask.querySelector('[data-' + kind + '-period][aria-pressed="true"]');
+        var period = active ? active.getAttribute('data-' + kind + '-period') : '7';
+        if (period === 'month') return new Date().getDate();
+        if (period === 'year') {
+          var today = new Date();
+          var start = new Date(today.getFullYear(), 0, 1);
+          return Math.floor((new Date(today.getFullYear(), today.getMonth(), today.getDate()) - start) / 86400000) + 1;
+        }
+        return Math.max(1, Number(period) || 7);
+      }
       var overlay = mask.querySelector('.wbs-token-stats-overlay');
       var hasStats = false;
       var tokenBusy = false;
@@ -22752,30 +23919,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       function renderUsageHeat(windowDays) {
         var host = usageHeatHost();
         if (!host) return;
-        if (tokenHeatState.range === 'year' && !tokenHeatDays) {
-          host.innerHTML = '<div class="wbs-token-stats-empty">正在读取近一年数据</div>';
-          loadUsageHeatYear(windowDays);
-          return;
-        }
-        var source = tokenHeatState.range === 'year' ? tokenHeatDays : windowDays;
+        var range = tokenHeatState.range;
+        var base = tokenHeatDays || tokenDaysFromStats(tokenYearStats || {}, 365);
+        var source = range === 'year' ? base : range === '90' ? base.slice(-90) : range === '180' ? base.slice(-180) : (windowDays || base);
         if (tokenHeatState.grain === 'week') renderUsageWeeklyHeatmap(host, source, formatTokenCount);
         else renderUsageHeatmap(host, source, formatTokenCount);
-      }
-      function loadUsageHeatYear(windowDays) {
-        if (tokenHeatBusy) return;
-        tokenHeatBusy = true;
-        var serial = ++tokenHeatSerial;
-        api('/api/token-stats?days=365').then(function (result) {
-          if (!mask.isConnected || serial !== tokenHeatSerial) return;
-          tokenHeatDays = tokenDaysFromStats(result && result.stats, 365);
-          renderUsageHeat(windowDays);
-        }).catch(function (error) {
-          if (!mask.isConnected || serial !== tokenHeatSerial) return;
-          var host = usageHeatHost();
-          if (host) host.innerHTML = '<div class="wbs-token-stats-empty">读取失败 ' + esc(error.message || error) + '</div>';
-        }).finally(function () {
-          if (serial === tokenHeatSerial) tokenHeatBusy = false;
-        });
       }
       function wireUsageHeat(windowDays) {
         if (!body) return;
@@ -22802,31 +23950,109 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       var creditBusy = false;
       var creditJobId = '';
+      var creditStackState = { grain: 'day' };
+      var creditHeatState = { grain: 'day', range: 'year' };
+      var creditHeatTimer = null;
+      var creditHasView = false;
+      var creditQuietJob = false;
+      var creditRequestedDays = 0;
+      var creditPendingReload = false;
+      function creditHeatDetail(item) { return '调用 ' + formatTokenCount(item.calls) + ' 次'; }
+      function creditHeatSpanDays() { return creditHeatState.range === 'year' ? 365 : creditHeatState.range === '180' ? 180 : 90; }
+      function creditDateKey(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+      function creditHeatWindowDays(spanDays) {
+        var ids = creditAccounts.map(function (a) { return a.uid; });
+        var byDate = Object.create(null);
+        ((creditData && creditData.daily) || []).forEach(function (item) {
+          if (ids.indexOf(item.uid) < 0) return;
+          var entry = byDate[item.date] || (byDate[item.date] = { used: 0, calls: 0 });
+          entry.used += Number(item.used) || 0; entry.calls += Number(item.count) || 0;
+        });
+        var list = [], end = new Date(); end.setHours(0, 0, 0, 0);
+        var cursor = new Date(end); cursor.setDate(cursor.getDate() - (spanDays - 1));
+        for (; cursor.getTime() <= end.getTime(); cursor.setDate(cursor.getDate() + 1)) {
+          var key = creditDateKey(cursor);
+          list.push({ title: key, label: key.slice(5), value: byDate[key] ? byDate[key].used : 0, calls: byDate[key] ? byDate[key].calls : 0 });
+        }
+        return list;
+      }
+      function renderCreditHeatOnly() {
+        if (!creditBody || !mask.isConnected) return;
+        var host = creditBody.querySelector('.wbs-credit-heatmap-body');
+        if (!host) return;
+        creditBody.querySelectorAll('[data-credit-heat-range]').forEach(function (button) {
+          var active = button.getAttribute('data-credit-heat-range') === creditHeatState.range;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-pressed', String(active));
+        });
+        creditBody.querySelectorAll('[data-credit-heat-grain]').forEach(function (button) {
+          var active = button.getAttribute('data-credit-heat-grain') === creditHeatState.grain;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-pressed', String(active));
+        });
+        var days = creditHeatWindowDays(creditHeatSpanDays());
+        var options = { unit: '积分', detail: creditHeatDetail };
+        if (creditHeatState.grain === 'week') renderUsageWeeklyHeatmap(host, days, fmtCredits, options);
+        else renderUsageHeatmap(host, days, fmtCredits, options);
+      }
+      function wireCreditHeat() {
+        if (!creditBody) return;
+        creditBody.querySelectorAll('[data-credit-heat-range]').forEach(function (button) {
+          button.onclick = function () {
+            var next = button.getAttribute('data-credit-heat-range');
+            if (creditHeatState.range === next) return;
+            creditHeatState.range = next;
+            renderCreditHeatOnly();
+            if (creditHeatSpanDays() > creditRequestedDays) {
+              if (creditBusy) creditPendingReload = true;
+              else loadCredits({ quiet: true });
+            }
+          };
+        });
+        creditBody.querySelectorAll('[data-credit-heat-grain]').forEach(function (button) {
+          button.onclick = function () {
+            var next = button.getAttribute('data-credit-heat-grain');
+            if (creditHeatState.grain === next) return;
+            creditHeatState.grain = next;
+            renderCreditHeatOnly();
+          };
+        });
+        renderCreditHeatOnly();
+      }
       function renderCredits() {
         if (!creditData) return;
         var selected = creditAccounts;
         var ids = selected.map(function (a) { return a.uid; });
-        var byDay = Object.create(null), byAccount = Object.create(null), accountCalls = Object.create(null), total = 0, calls = 0;
+        var dayCount = usageDays('credit');
+        var endDate = new Date(); endDate.setHours(0, 0, 0, 0);
+        var startDate = new Date(endDate); startDate.setDate(startDate.getDate() - (dayCount - 1));
+        var kpiFromKey = creditDateKey(startDate), kpiToKey = creditDateKey(endDate);
+        var byDay = Object.create(null), byAccount = Object.create(null), accountCalls = Object.create(null), total = 0, calls = 0, kpiRows = 0;
+        var activeDaySet = Object.create(null);
         (creditData.daily || []).forEach(function (item) {
-          if (ids.indexOf(item.uid) < 0) return;
+          if (ids.indexOf(item.uid) < 0 || item.date < kpiFromKey || item.date > kpiToKey) return;
+          kpiRows++;
           var value = Number(item.used) || 0;
-          var day = byDay[item.date] || (byDay[item.date] = { used: 0, complete: 0 });
-          day.used += value; if (item.complete) day.complete++;
+          var count = Number(item.count) || 0;
+          var day = byDay[item.date] || (byDay[item.date] = { used: 0, calls: 0, complete: 0 });
+          day.used += value; day.calls += count; if (item.complete) day.complete++;
+          if (value > 0 || count > 0) activeDaySet[item.date] = 1;
           byAccount[item.uid] = (byAccount[item.uid] || 0) + value;
-          accountCalls[item.uid] = (accountCalls[item.uid] || 0) + (Number(item.count) || 0);
-          total += value; calls += Number(item.count) || 0;
+          accountCalls[item.uid] = (accountCalls[item.uid] || 0) + count;
+          total += value; calls += count;
         });
-        var days = [], parts = creditData.from.split('-');
-        var date = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-        for (var i = 0; i < usageDays('credit'); i++) {
-          var key = date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
-          days.push({ title: key, label: key.slice(5), value: byDay[key] ? byDay[key].used : 0 });
+        var days = [], date = new Date(startDate);
+        for (var i = 0; i < dayCount; i++) {
+          var key = creditDateKey(date);
+          days.push({ title: key, label: key.slice(5), value: byDay[key] ? byDay[key].used : 0, calls: byDay[key] ? byDay[key].calls : 0 });
           date.setDate(date.getDate() + 1);
         }
         var byModel = Object.create(null);
         var modelRecords = [];
+        var creditRecords = [];
         (creditData.daily || []).forEach(function (item) {
-          if (ids.indexOf(item.uid) < 0) return;
+          if (ids.indexOf(item.uid) < 0 || item.date < kpiFromKey || item.date > kpiToKey) return;
+          creditRecords.push({ day: item.date, account: item.uid, value: Number(item.used) || 0 });
           var models = item.models && typeof item.models === 'object' ? item.models : {};
           Object.keys(models).forEach(function (model) {
             var detail = models[model] || {};
@@ -22839,45 +24065,87 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             modelRecords.push({ day: item.date, model: model, value: used });
           });
         });
-        creditBody.innerHTML = '<div class="wbs-token-stats-grid wbs-credit-stats-grid"><div><span>积分消耗</span><strong>' + (creditData.daily.length ? esc(fmtCredits(total)) : '—') + '</strong></div><div><span>调用</span><strong>' + (creditData.daily.length ? esc(formatTokenCount(calls)) : '—') + '</strong></div></div>' +
-          '<div class="wbs-token-stats-section"><div class="wbs-token-stats-section-title">每日趋势</div>' + usageTrendChartHtml('每日积分趋势', true) + ((creditData.failures || []).length ? '<div class="wbs-credit-stats-note">部分账号查询失败 横线表示查询失败 暂无数据</div>' : '') + '</div>' +
+        var activeDays = Object.keys(activeDaySet).length;
+        var hasData = kpiRows > 0;
+        var avgUsed = dayCount > 0 ? total / dayCount : 0;
+        var prevStart = new Date(startDate); prevStart.setDate(prevStart.getDate() - dayCount);
+        var prevEnd = new Date(startDate); prevEnd.setDate(prevEnd.getDate() - 1);
+        var prevFromKey = creditDateKey(prevStart), prevToKey = creditDateKey(prevEnd);
+        var prevUsed = 0, prevCalls = 0, prevFound = 0, prevSeen = Object.create(null);
+        (creditData.daily || []).forEach(function (item) {
+          if (ids.indexOf(item.uid) < 0 || item.date < prevFromKey || item.date > prevToKey) return;
+          var rk = item.uid + ':' + item.date;
+          if (!prevSeen[rk]) { prevSeen[rk] = 1; prevFound++; }
+          prevUsed += Number(item.used) || 0; prevCalls += Number(item.count) || 0;
+        });
+        var prev = null;
+        if (ids.length && creditData.from && creditData.from <= prevFromKey && prevFound >= dayCount * ids.length) {
+          prev = { used: prevUsed, calls: prevCalls, complete: true };
+        } else if (creditData.previous && creditData.previous.complete) {
+          prev = creditData.previous;
+        }
+        var deltaTitle = dayCount === 1 ? '对比昨日' : '对比前 ' + dayCount + ' 天';
+        var activePct = Math.round(activeDays / Math.max(1, dayCount) * 100);
+        creditBody.innerHTML = '<div class="wbs-token-stats-grid">' +
+          usageKpiHtml('积分消耗', hasData ? fmtCredits(total) : '—', { hero: true, sparkValues: days.map(function (d) { return d.value; }), sparkColor: 'var(--us-series-1)', deltaHtml: hasData && prev ? usageDeltaChipHtml(total, prev.used, deltaTitle) : '', foot: hasData ? '日均 ' + fmtCredits(avgUsed) : '' }) +
+          usageKpiHtml('积分调用', hasData ? formatTokenCount(calls) : '—', { sparkValues: days.map(function (d) { return d.calls; }), sparkColor: 'var(--us-series-2)', deltaHtml: hasData && prev ? usageDeltaChipHtml(calls, prev.calls, deltaTitle) : '', foot: hasData ? '日均 ' + formatTokenCount(calls / Math.max(1, dayCount)) : '' }) +
+          usageKpiHtml('单次消耗', hasData && calls > 0 ? fmtCredits(total / calls) : '—', { unit: '积分', sparkValues: days.map(function (d) { return d.calls > 0 ? d.value / d.calls : 0; }), sparkColor: 'var(--us-series-6)', deltaHtml: hasData && prev && prev.calls > 0 && calls > 0 ? usageDeltaChipHtml(total / calls, prev.used / prev.calls, deltaTitle) : '', foot: hasData ? '平均每次调用积分' : '' }) +
+          usageKpiHtml('活跃天数', hasData ? String(activeDays) : '—', { unit: hasData ? '/ ' + dayCount : '', foot: hasData ? '活跃率 ' + activePct + '%' : '有积分消耗的自然日', progress: hasData ? activeDays / Math.max(1, dayCount) : 0 }) +
+          '</div>' +
+          '<div data-us-slot="hero"></div>' +
+          usageTrendChartHtml('每日积分趋势', true) +
+          ((creditData.failures || []).length ? '<div class="wbs-credit-stats-note">部分账号查询失败 横线表示查询失败 暂无数据</div>' : '') +
+          usageStackHtml() +
+          '<div data-us-slot="usage"></div>' +
+          '<section class="wbs-token-stats-section wbs-credit-heat-section"><div class="wbs-us-card-head wbs-heat-card-head"><div class="wbs-token-stats-section-title wbs-heat-title">活跃热力图</div>' +
+          '<div class="wbs-heat-controls">' +
+          '<div class="wbs-usage-segment wbs-heat-ranges" role="group" aria-label="热力图范围">' +
+          '<button type="button" data-credit-heat-range="90" aria-pressed="' + (creditHeatState.range === '90') + '"' + (creditHeatState.range === '90' ? ' class="active"' : '') + '>近 90 天</button>' +
+          '<button type="button" data-credit-heat-range="180" aria-pressed="' + (creditHeatState.range === '180') + '"' + (creditHeatState.range === '180' ? ' class="active"' : '') + '>近 180 天</button>' +
+          '<button type="button" data-credit-heat-range="year" aria-pressed="' + (creditHeatState.range === 'year') + '"' + (creditHeatState.range === 'year' ? ' class="active"' : '') + '>近 1 年</button></div>' +
+          '<div class="wbs-usage-segment wbs-heat-grains" role="group" aria-label="热力图粒度">' +
+          '<button type="button" data-credit-heat-grain="day" class="' + (creditHeatState.grain === 'day' ? 'active' : '') + '" aria-pressed="' + (creditHeatState.grain === 'day') + '">按日</button>' +
+          '<button type="button" data-credit-heat-grain="week" class="' + (creditHeatState.grain === 'week' ? 'active' : '') + '" aria-pressed="' + (creditHeatState.grain === 'week') + '">按周</button></div></div></div>' +
+          '<div class="wbs-heatmap-body wbs-credit-heatmap-body"></div></section>' +
           '<div class="wbs-usage-columns">' +
-          usagePieHtml(selected.map(function (a) { return { label: resolveAccountLabel(a, a.uid), value: byAccount[a.uid] || 0, calls: accountCalls[a.uid] || 0 }; }), '账号用量', '积分', fmtCredits, '暂无账号数据') +
-          usagePieHtml(Object.keys(byModel).map(function (model) { return { label: model, value: byModel[model].used, calls: byModel[model].count }; }), '模型用量', '积分', fmtCredits, '暂无模型数据') + '</div>';
+          usagePieHtml(Object.keys(byModel).map(function (model) { return { label: model, value: byModel[model].used, calls: byModel[model].count }; }), '模型用量', '积分', fmtCredits, '暂无模型数据', true) +
+          usagePieHtml(selected.map(function (a) { return { label: resolveAccountLabel(a, a.uid), value: byAccount[a.uid] || 0, calls: accountCalls[a.uid] || 0 }; }), '账号用量', '积分', fmtCredits, '暂无账号数据') + '</div>';
         wireUsagePies(creditBody);
         var creditNames = Object.create(null);
         creditAccounts.forEach(function (account) { creditNames[account.uid] = resolveAccountLabel(account, account.uid); });
-        renderUsageBreakdown(creditBody.querySelector('.wbs-trend-panel'), days, (creditData.daily || []).map(function (row) {
-          return { day: row.date, account: row.uid, value: Number(row.used) || 0 };
-        }).concat(modelRecords), { account: creditNames, model: Object.keys(byModel).reduce(function (out, model) { out[model] = model; return out; }, {}) }, creditTrendState, fmtCredits);
-
+        renderUsageBreakdown(creditBody.querySelector('.wbs-trend-panel'), days, creditRecords.concat(modelRecords), { account: creditNames, model: Object.keys(byModel).reduce(function (out, model) { out[model] = model; return out; }, {}) }, creditTrendState, fmtCredits);
+        renderUsageStack(creditBody.querySelector('.wbs-usage-stack-section'), days, modelRecords, creditStackState, fmtCredits);
+        wireCreditHeat();
+        renderUsageInsightSlots('credit');
+        creditHasView = true;
       }
       function setCreditBusy(busy, showOverlay) {
         creditBusy = busy;
         if (!busy) creditBody.style.visibility = '';
         creditSyncOverlay.hidden = !busy || !showOverlay;
-        mask.querySelectorAll('[data-credit-days]').forEach(function (button) { button.disabled = busy; });
+        mask.querySelectorAll('[data-credit-period]').forEach(function (button) { button.disabled = busy; });
         refreshButton.disabled = busy;
         mask.querySelector('.wbs-credit-query-content').setAttribute('aria-busy', String(busy));
       }
       function creditQueryFailed(message) {
         setCreditBusy(false);
-        creditData = null;
         creditResult.hidden = false;
         creditResult.textContent = message;
+        if (creditHasView && creditData) { creditBody.style.visibility = ''; return; }
+        creditData = null;
         creditBody.innerHTML = '<div class="wbs-token-stats-empty">查询失败 请重新选择时间重试</div>';
       }
       function showCreditJob(job) {
         mask.querySelector('[data-credit-progress]').value = job.percent || 0;
         mask.querySelector('[data-credit-progress-copy]').textContent = '已查询 ' + job.completed + '/' + job.total + ' 个账号 ' + (job.percent || 0) + '%';
         mask.querySelector('[data-credit-progress-detail]').textContent = job.current ? job.current + (job.pages ? ' 第 ' + job.page + '/' + job.pages + ' 页 已读取 ' + job.records + ' 条记录' : ' 正在连接') : '';
-        setCreditBusy(job.running, !job.hasCachedData && !job.cacheHit);
+        setCreditBusy(job.running, !job.hasCachedData && !job.cacheHit && !creditQuietJob);
         creditData = job;
         creditBody.style.visibility = '';
-        if (!job.hasCachedData && job.running) creditBody.innerHTML = '';
+        if (!job.hasCachedData && job.running && !creditQuietJob) creditBody.innerHTML = '';
         if (job.running) {
           creditResult.hidden = true;
-          if (job.hasCachedData) renderCredits();
+          if (job.hasCachedData && !creditQuietJob) renderCredits();
         } else {
           var failures = job.failures || [];
           creditResult.hidden = !failures.length;
@@ -22895,23 +24163,46 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (job.id !== creditJobId) { creditQueryFailed('查询已中断 请重新选择时间重试'); return; }
           showCreditJob(job);
           if (job.running) creditPollTimer = setTimeout(function () { pollCreditJob(serial); }, 400);
+          else if (creditPendingReload) {
+            creditPendingReload = false;
+            if (creditHeatSpanDays() > creditRequestedDays) loadCredits({ quiet: true });
+          }
         }).catch(function () {
           if (!mask.isConnected || serial !== creditReadSerial) return;
           creditQueryFailed('无法读取查询进度 请重新选择时间重试');
         });
       }
-      function loadCredits() {
+      function loadCredits(opts, attempt) {
         if (creditBusy) return;
+        if (usDetailSync && (usDetailSync.running || usDetailSync.waiting)) {
+          if ((attempt || 0) < 90 && !creditHeatTimer) {
+            creditHeatTimer = setTimeout(function () {
+              creditHeatTimer = null;
+              if (!mask.isConnected) return;
+              loadCredits(opts, (attempt || 0) + 1);
+            }, 2000);
+          }
+          return;
+        }
+        opts = opts || {};
+        var quiet = !!opts.quiet || (creditHasView && !!creditData);
+        creditQuietJob = quiet;
         if (creditPollTimer) clearTimeout(creditPollTimer);
         var serial = ++creditReadSerial;
-        creditLoaded = true; creditResult.textContent = ''; creditResult.hidden = true;
-        creditBody.style.visibility = 'hidden';
+        creditLoaded = true;
+        if (!quiet) { creditResult.textContent = ''; creditResult.hidden = true; }
         setCreditBusy(true, false);
-        mask.querySelector('[data-credit-progress]').removeAttribute('value');
-        mask.querySelector('[data-credit-progress-copy]').textContent = '正在连接';
-        mask.querySelector('[data-credit-progress-detail]').textContent = '';
-        mask.querySelector('.wbs-usage-scroll').scrollTop = 0;
-        var request = { days: usageDays('credit') };
+        if (!quiet) {
+          creditBody.style.visibility = 'hidden';
+          mask.querySelector('[data-credit-progress]').removeAttribute('value');
+          mask.querySelector('[data-credit-progress-copy]').textContent = '正在连接';
+          mask.querySelector('[data-credit-progress-detail]').textContent = '';
+          mask.querySelector('.wbs-usage-scroll').scrollTop = 0;
+        }
+        var dayCount = usageDays('credit');
+        var requestDays = Math.min(365, Math.max(dayCount, creditHeatSpanDays(), dayCount * 2));
+        creditRequestedDays = requestDays;
+        var request = { days: requestDays };
         api('/api/credit-stats', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request) }).then(function (result) {
           if (!mask.isConnected || serial !== creditReadSerial) return;
           creditAccounts = result.accounts || [];
@@ -22920,45 +24211,1102 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (result.job.running) pollCreditJob(serial);
         }).catch(function (error) {
           if (!mask.isConnected || serial !== creditReadSerial) return;
-          creditQueryFailed(error.message || '查询失败 请重新选择时间重试');
+          var msg = error && error.message || '';
+          if (msg.indexOf('正在进行') >= 0 && (attempt || 0) < 10) {
+            setCreditBusy(false);
+            creditHeatTimer = setTimeout(function () {
+              creditHeatTimer = null;
+              if (!mask.isConnected || serial !== creditReadSerial) return;
+              loadCredits(opts, (attempt || 0) + 1);
+            }, 2000);
+            return;
+          }
+          creditQueryFailed(msg || '查询失败 请重新选择时间重试');
         });
       }
       mask.querySelectorAll('[data-usage-tab]').forEach(function (button) {
         button.addEventListener('click', function () {
           var tab = button.getAttribute('data-usage-tab');
           var changed = !button.classList.contains('active');
-          mask.querySelectorAll('[data-usage-tab]').forEach(function (b) { b.classList.toggle('active', b === button); });
+          mask.querySelectorAll('[data-usage-tab]').forEach(function (b) {
+            var active = b === button;
+            b.classList.toggle('active', active);
+            b.setAttribute('aria-selected', String(active));
+          });
           mask.querySelectorAll('[data-usage-pane]').forEach(function (pane) { pane.hidden = pane.getAttribute('data-usage-pane') !== tab; });
+          mask.querySelectorAll('[data-usage-period-group]').forEach(function (group) { group.hidden = group.getAttribute('data-usage-period-group') !== tab; });
           mask.querySelector('.wbs-usage-scroll').scrollTop = 0;
-          if (tab === 'credit' && (changed || !creditLoaded)) loadCredits();
+          if (tab === 'credit' && !creditLoaded) loadCredits();
           if (tab === 'token' && !hasStats && !tokenBusy) load();
         });
       });
       ['token', 'credit'].forEach(function (kind) {
-        mask.querySelectorAll('[data-' + kind + '-days]').forEach(function (button) {
+        mask.querySelectorAll('[data-' + kind + '-period]').forEach(function (button) {
           button.addEventListener('click', function () {
             if (button.getAttribute('aria-pressed') === 'true') return;
-            mask.querySelectorAll('[data-' + kind + '-days]').forEach(function (option) {
+            mask.querySelectorAll('[data-' + kind + '-period]').forEach(function (option) {
               var active = option === button;
               option.classList.toggle('active', active);
               option.setAttribute('aria-pressed', String(active));
             });
-            if (kind === 'credit') loadCredits(); else load();
+            if (kind === 'credit') loadCredits(); else if (tokenYearReady) renderTokenStats(); else load();
           });
         });
       });
+      var tokenYearStats = null;
+      var tokenAccountsMeta = [];
+      var tokenYearReady = false;
+      function tokenDayKey(date) {
+        return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
+      }
+      function tokenRangeKeys(days) {
+        var total = Math.max(1, Number(days) || 7);
+        var end = new Date(); end.setHours(0, 0, 0, 0);
+        var start = new Date(end); start.setDate(start.getDate() - (total - 1));
+        return { from: tokenDayKey(start), to: tokenDayKey(end) };
+      }
+      // 一次拉取 366 天缓存数据后在前端切片：切换时间档与热力图共用同一份数据，不再重复请求后端。
+      function tokenSliceStats(yearStats, fromKey, toKey) {
+        var totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 };
+        var byDay = new Map(), byModel = new Map(), byAccount = new Map();
+        var unattributed = { total: 0, calls: 0 };
+        var breakdown = [];
+        ((yearStats && yearStats.dailyBreakdown) || []).forEach(function (row) {
+          if (!row || row.day < fromKey || row.day > toKey) return;
+          var input = Math.max(0, Number(row.input) || 0);
+          var output = Math.max(0, Number(row.output) || 0);
+          var cacheRead = Math.max(0, Number(row.cacheRead) || 0);
+          var cacheWrite = Math.max(0, Number(row.cacheWrite) || 0);
+          var calls = Math.max(0, Number(row.calls) || 0);
+          var total = row.total == null ? input + output + cacheWrite : Math.max(0, Number(row.total) || 0);
+          totals.input += input; totals.output += output; totals.cacheRead += cacheRead;
+          totals.cacheWrite += cacheWrite; totals.total += total; totals.calls += calls;
+          var day = byDay.get(row.day) || { day: row.day, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 };
+          day.input += input; day.output += output; day.cacheRead += cacheRead; day.cacheWrite += cacheWrite; day.total += total; day.calls += calls;
+          byDay.set(row.day, day);
+          if (row.model) {
+            var model = byModel.get(row.model) || { model: row.model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 };
+            model.input += input; model.output += output; model.cacheRead += cacheRead; model.cacheWrite += cacheWrite; model.total += total; model.calls += calls;
+            byModel.set(row.model, model);
+          }
+          if (row.account) {
+            var account = byAccount.get(row.account) || { account: row.account, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 };
+            account.input += input; account.output += output; account.cacheRead += cacheRead; account.cacheWrite += cacheWrite; account.total += total; account.calls += calls;
+            byAccount.set(row.account, account);
+          } else {
+            unattributed.total += total; unattributed.calls += calls;
+          }
+          breakdown.push({ day: row.day, account: String(row.account || ''), model: String(row.model || ''), input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite, total: total, calls: calls });
+        });
+        return {
+          totals: totals,
+          daily: Array.from(byDay.values()).sort(function (a, b) { return a.day.localeCompare(b.day); }),
+          dailyBreakdown: breakdown,
+          models: Array.from(byModel.values()).sort(function (a, b) { return b.total - a.total; }),
+          accounts: Array.from(byAccount.values()).sort(function (a, b) { return b.total - a.total; }),
+          unattributed: unattributed,
+        };
+      }
+      function tokenCurrentStats() {
+        var days = usageDays('token');
+        var range = tokenRangeKeys(days);
+        var stats = tokenSliceStats(tokenYearStats || {}, range.from, range.to);
+        var prevTo = new Date(); prevTo.setHours(0, 0, 0, 0); prevTo.setDate(prevTo.getDate() - days);
+        var prevFrom = new Date(prevTo); prevFrom.setDate(prevFrom.getDate() - (days - 1));
+        var earliest = new Date(); earliest.setHours(0, 0, 0, 0); earliest.setDate(earliest.getDate() - 365);
+        var previous = null;
+        if (prevFrom.getTime() >= earliest.getTime()) {
+          previous = tokenSliceStats(tokenYearStats || {}, tokenDayKey(prevFrom), tokenDayKey(prevTo)).totals;
+        }
+        return { stats: stats, days: days, previous: previous };
+      }
+      function usageKpiHtml(label, value, opts) {
+        opts = opts || {};
+        var unit = opts.unit || '';
+        var valueHtml = '<strong class="wbs-us-kpi-value">' + esc(value) + (unit ? '<small>' + esc(unit) + '</small>' : '') + '</strong>';
+        var spark = opts.sparkValues && opts.sparkValues.length
+          ? '<div class="wbs-us-kpi-spark">' + usageSparklineSvg(opts.sparkValues, opts.sparkColor || 'var(--us-series-1)') + '</div>'
+          : '';
+        var footParts = [];
+        if (opts.deltaHtml) footParts.push(opts.deltaHtml);
+        if (opts.foot) footParts.push('<span class="wbs-us-kpi-foot-text">' + esc(opts.foot) + '</span>');
+        var footHtml = footParts.length ? '<div class="wbs-us-kpi-foot">' + footParts.join('') + '</div>' : '';
+        var progressHtml = Number.isFinite(opts.progress)
+          ? '<div class="wbs-us-kpi-progress" aria-hidden="true"><i style="width:' + Math.max(0, Math.min(100, opts.progress * 100)).toFixed(1) + '%"></i></div>'
+          : '';
+        return '<div class="wbs-us-kpi' + (opts.hero ? ' is-hero' : '') + '">' +
+          '<div class="wbs-us-kpi-label">' + esc(label) + '</div>' +
+          '<div class="wbs-us-kpi-body">' + valueHtml + spark + '</div>' +
+          footHtml + progressHtml + '</div>';
+      }
+      function usageTokenDelta(current, previous, days) {
+        if (!previous || previous <= 0) return '';
+        return usageDeltaChipHtml(current, previous, days === 1 ? '对比昨日' : '对比前 ' + days + ' 天');
+      }
+      function usageStatStripItem(label, value, foot, deltaHtml) {
+        return '<div class="wbs-us-strip-item"><div class="wbs-us-strip-top"><span class="wbs-us-strip-label">' + esc(label) + '</span></div>' +
+          '<strong class="wbs-us-strip-value">' + esc(value) + '</strong>' +
+          '<div class="wbs-us-strip-foot">' + (deltaHtml || '') + foot + '</div></div>';
+      }
+
+      // ===== 满足感洞察与会话/工作区模块（两个页签共用 本地切片 不额外轮询上游） =====
+      var usageInsights = null;
+      var usageInsightsPromise = null;
+      var usageInsightsSerial = 0;
+      var usageInsightsFailed = false;
+      var usHeroState = { showBadges: true };
+      var usPeakState = { token: { selected: '' }, credit: { selected: '' } };
+      var usRankState = {
+        token: { sort: '', wsSort: '', sessionExpanded: false, wsExpanded: false, query: '' },
+        credit: { sort: '', wsSort: '', sessionExpanded: false, wsExpanded: false, query: '' },
+      };
+      var usDetailSync = { running: false, percent: 0, jobId: '', error: '', timer: null, waiting: false, attempt: 0 };
+      var usTipEl = null, usTipAnchor = null;
+      function usEnLang() { return typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en'; }
+      function usTr(text) { return wbsTranslateString(text, usEnLang() ? 'en' : 'zh'); }
+      function usFillTr(key, params) {
+        var text = usTr(key);
+        Object.keys(params || {}).forEach(function (name) {
+          text = text.split('{' + name + '}').join(String(params[name]));
+        });
+        return text;
+      }
+      function usActiveKind() {
+        var active = mask.querySelector('[data-usage-tab].active');
+        return active && active.getAttribute('data-usage-tab') === 'token' ? 'token' : 'credit';
+      }
+      function usPane(kind) { return mask.querySelector('[data-usage-pane="' + kind + '"]'); }
+      function usPeriodRange(kind) {
+        var dayCount = usageDays(kind);
+        var range = tokenRangeKeys(dayCount);
+        return { fromKey: range.from, toKey: range.to, dayCount: dayCount };
+      }
+      function usPeriodLabelText(kind) {
+        var active = mask.querySelector('[data-' + kind + '-period][aria-pressed="true"]');
+        var p = active ? active.getAttribute('data-' + kind + '-period') : '7';
+        var map = { '1': '今天', '7': '近 7 天', '30': '近 30 天', '90': '近 90 天', 'month': '本月', 'year': '今年', '365': '近 1 年' };
+        return usTr(map[p] || '近 7 天');
+      }
+      function usCompactCredits(value) {
+        var n = Number(value) || 0;
+        return (Math.round(n * 100) / 100).toLocaleString('en-US', { maximumFractionDigits: 2 });
+      }
+      function usMetricText(kind, value) { return kind === 'credit' ? usCompactCredits(value) : formatTokenCount(value); }
+      function usMetricBySort(sort, value) { return sort === 'credit' ? usCompactCredits(value) : formatTokenCount(value); }
+      function usTokenDailyItems(fromKey, toKey) {
+        return tokenDaysFromStats(tokenYearStats || {}, 365).map(function (d) { return { date: d.title, value: d.value, count: d.calls }; })
+          .filter(function (it) { return it.date >= fromKey && it.date <= toKey; });
+      }
+      function usPctText(ratio) { return ((Number(ratio) || 0) * 100).toFixed(1) + '%'; }
+      function usPadHour(h) { return (h < 10 ? '0' : '') + h; }
+      function usIconSvg(name, size) {
+        var s = size || 16;
+        var paths = {
+          spark: '<path d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"/><path d="M19 3v4M21 5h-4"/>',
+          flame: '<path d="M12 3c1 4 5 5.5 5 10a5 5 0 0 1-10 0c0-2.5 1.5-4 2.5-5.5.3 1.5 1.2 2.3 2 2.5-.5-2.5 0-4.8.5-7z"/>',
+          calendar: '<rect x="4" y="5.5" width="16" height="15" rx="2.5"/><path d="M8 3.5v4M16 3.5v4M4 10.5h16"/>',
+          crown: '<path d="M4 8l4.5 4L12 5.5 15.5 12 20 8l-1.5 10h-13z"/>',
+          gem: '<path d="M7 4h10l4 5-9 11L3 9z"/><path d="M3 9h18M12 20L8.5 9 12 4l3.5 5z"/>',
+          compass: '<circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/>',
+          layers: '<path d="M12 4l9 4.5-9 4.5-9-4.5z"/><path d="M3 13l9 4.5 9-4.5"/>',
+          medal: '<circle cx="12" cy="14" r="6"/><path d="M8.5 8.5L6 3h4l2 4 2-4h4l-2.5 5.5"/>',
+          rocket: '<path d="M12 3c4 2 5.5 7 4 12l-4 3-4-3C6.5 10 8 5 12 3z"/><circle cx="12" cy="10" r="1.8"/><path d="M8 15l-3 2 1 3M16 15l3 2-1 3"/>',
+          trophy: '<path d="M7 4h10v5a5 5 0 0 1-10 0z"/><path d="M7 6H4.5v1.5A3.5 3.5 0 0 0 8 11M17 6h2.5v1.5A3.5 3.5 0 0 1 16 11M12 14v4M8.5 20h7M10 18h4"/>',
+          space: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>',
+          folder: '<path d="M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+          moon: '<path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z"/>',
+          sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5V5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2L19 19M19 5l-1.8 1.8M6.8 17.2L5 19"/>',
+          clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.2 2"/>',
+          search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
+          shield: '<path d="M12 3l7 3v5.5c0 4.8-3 8-7 9.5-4-1.5-7-4.7-7-9.5V6z"/><path d="M8.8 12l2.2 2.2 4.2-4.4"/>',
+          close: '<path d="M6 6l12 12M18 6L6 18"/>',
+        };
+        return '<svg viewBox="0 0 24 24" width="' + s + '" height="' + s + '" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (paths[name] || paths.spark) + '</svg>';
+      }
+
+      function loadUsageInsights(force) {
+        if (!force && usageInsights) return Promise.resolve(usageInsights);
+        if (!force && usageInsightsPromise) return usageInsightsPromise;
+        var serial = ++usageInsightsSerial;
+        var request = api('/api/usage-insights');
+        usageInsightsPromise = request.then(function (result) {
+          if (serial !== usageInsightsSerial) return null;
+          usageInsightsPromise = null;
+          if (!mask.isConnected) return null;
+          if (result && result.ok !== false) { usageInsights = result; usageInsightsFailed = false; }
+          renderUsHour(usActiveKind());
+          renderUsPeak(usActiveKind());
+          renderUsSessions(usActiveKind());
+          renderUsWorkspaces(usActiveKind());
+          renderUsHero(usActiveKind());
+          return usageInsights;
+        }).catch(function () {
+          if (serial === usageInsightsSerial) { usageInsightsPromise = null; usageInsightsFailed = true; }
+          return null;
+        });
+        return usageInsightsPromise;
+      }
+
+      function usSessionDirectory() { return (usageInsights && usageInsights.sessionDirectory) || Object.create(null); }
+      var US_NO_WORKSPACE_KEY = '__no_workspace__';
+      function usWorkspaceMeta(key) {
+        var all = (usageInsights && usageInsights.workspaceMeta) || null;
+        return (all && key && all[key]) || null;
+      }
+      function usWorkspaceKeyForDay(info, dayKey) {
+        if (info && Array.isArray(info.wsSpans)) {
+          for (var i = 0; i < info.wsSpans.length; i++) {
+            var sp = info.wsSpans[i];
+            if (Array.isArray(sp) && sp.length >= 3 && dayKey >= sp[0] && dayKey <= sp[1]) return String(sp[2] || US_NO_WORKSPACE_KEY);
+          }
+        }
+        return (info && info.workspaceKey) || US_NO_WORKSPACE_KEY;
+      }
+      function usWsNameForKey(key, info) {
+        if (!key || key === US_NO_WORKSPACE_KEY) return usTr('未在工作区');
+        var meta = usWorkspaceMeta(key);
+        if (meta && meta.name) return String(meta.name);
+        if (info && key === info.workspaceKey && info.workspaceName) return String(info.workspaceName);
+        if (meta && meta.spaceDeleted) return usTr('已删除工作区');
+        return '';
+      }
+      function usTokenSessionsRange(fromKey, toKey) {
+        var map = new Map();
+        ((tokenYearStats && tokenYearStats.sessionBreakdown) || []).forEach(function (row) {
+          if (!row || row.day < fromKey || row.day > toKey) return;
+          var id = String(row.sessionId || '');
+          if (!id) return;
+          var item = map.get(id);
+          if (!item) { item = { sessionId: id, tokenTotal: 0, tokenCalls: 0, lastDay: '' }; map.set(id, item); }
+          var total = row.total == null ? (Number(row.input) || 0) + (Number(row.output) || 0) + (Number(row.cacheWrite) || 0) : Number(row.total) || 0;
+          item.tokenTotal += total;
+          item.tokenCalls += Number(row.calls) || 0;
+          if (row.day > item.lastDay) item.lastDay = row.day;
+        });
+        return map;
+      }
+      function usCreditSessionsRange(fromKey, toKey) {
+        var map = new Map();
+        ((usageInsights && usageInsights.creditSessionBreakdown) || []).forEach(function (row) {
+          if (!row || row.day < fromKey || row.day > toKey) return;
+          var id = String(row.sessionId || '');
+          if (!id) return;
+          var item = map.get(id);
+          if (!item) { item = { sessionId: id, creditTotal: 0, creditCalls: 0, lastDay: '' }; map.set(id, item); }
+          item.creditTotal += Number(row.credit) || 0;
+          item.creditCalls += Number(row.calls) || 0;
+          if (row.day > item.lastDay) item.lastDay = row.day;
+        });
+        return map;
+      }
+      function usCombinedSessions(sort, fromKey, toKey) {
+        var tMap = usTokenSessionsRange(fromKey, toKey), cMap = usCreditSessionsRange(fromKey, toKey);
+        var ids = new Set();
+        tMap.forEach(function (_, id) { ids.add(id); });
+        cMap.forEach(function (_, id) { ids.add(id); });
+        var dir = usSessionDirectory(), out = [];
+        ids.forEach(function (id) {
+          var t = tMap.get(id), c = cMap.get(id), info = dir[id] || {};
+          var tDay = t ? t.lastDay : '', cDay = c ? c.lastDay : '';
+          var lastDay = tDay > cDay ? tDay : cDay;
+          var wsKey = usWorkspaceKeyForDay(info, lastDay);
+          var d = {
+            sessionId: id, title: String(info.title || ''), wsName: usWsNameForKey(wsKey, info), wsKey: wsKey,
+            tokenTotal: t ? t.tokenTotal : 0, tokenCalls: t ? t.tokenCalls : 0,
+            creditTotal: c ? c.creditTotal : 0, creditCalls: c ? c.creditCalls : 0,
+            lastDay: lastDay,
+          };
+          d.primary = sort === 'credit' ? d.creditTotal : d.tokenTotal;
+          d.sortCalls = sort === 'credit' ? d.creditCalls : d.tokenCalls;
+          if (d.tokenTotal > 0 || d.creditTotal > 0) out.push(d);
+        });
+        out.sort(function (a, b) { return b.primary - a.primary || b.creditTotal - a.creditTotal || b.tokenTotal - a.tokenTotal; });
+        return out;
+      }
+      // 逐日归属汇总：会话中途移入/移出空间或空间被删时按 wsSpans 拆分到对应工作区与「未在工作区」，不漏掉目录缺失会话
+      function usWorkspacesRange(fromKey, toKey, sort) {
+        var dir = usSessionDirectory(), map = new Map();
+        var bump = function (id, day, tt, ct) {
+          id = String(id || '');
+          if (!id || day < fromKey || day > toKey) return;
+          tt = Number(tt) || 0; ct = Number(ct) || 0;
+          if (tt <= 0 && ct <= 0) return;
+          var info = dir[id] || {};
+          var key = usWorkspaceKeyForDay(info, day);
+          var row = map.get(key);
+          if (!row) {
+            var meta = usWorkspaceMeta(key) || {};
+            var noWs = key === US_NO_WORKSPACE_KEY || !!meta.noWorkspace;
+            var sameAsMain = key === info.workspaceKey;
+            row = {
+              key: key,
+              name: noWs ? usTr('未在工作区') : usWsNameForKey(key, info),
+              path: noWs ? '' : (meta.path || (sameAsMain ? info.workspacePath : '') || ''),
+              isSpace: noWs ? false : (meta.isSpace != null ? !!meta.isSpace : !!(sameAsMain && info.isSpace)),
+              spaceDeleted: !noWs && !!(meta.spaceDeleted || (sameAsMain && info.spaceDeleted)),
+              noWorkspace: noWs,
+              tokenTotal: 0, creditTotal: 0, sessionCount: 0, _sids: new Set(),
+            };
+            map.set(key, row);
+          }
+          row.tokenTotal += tt; row.creditTotal += ct;
+          row._sids.add(id);
+        };
+        ((tokenYearStats && tokenYearStats.sessionBreakdown) || []).forEach(function (r) {
+          if (!r) return;
+          var total = r.total == null ? (Number(r.input) || 0) + (Number(r.output) || 0) + (Number(r.cacheWrite) || 0) : Number(r.total) || 0;
+          bump(r.sessionId, String(r.day || ''), total, 0);
+        });
+        ((usageInsights && usageInsights.creditSessionBreakdown) || []).forEach(function (r) {
+          if (!r) return;
+          bump(r.sessionId, String(r.day || ''), 0, Number(r.credit) || 0);
+        });
+        var out = [];
+        map.forEach(function (row) {
+          row.sessionCount = row._sids.size;
+          delete row._sids;
+          row.primary = sort === 'credit' ? row.creditTotal : row.tokenTotal;
+          if (row.tokenTotal > 0 || row.creditTotal > 0) out.push(row);
+        });
+        out.sort(function (a, b) {
+          return (a.noWorkspace === b.noWorkspace ? 0 : (a.noWorkspace ? 1 : -1)) ||
+            b.primary - a.primary || b.sessionCount - a.sessionCount || String(a.name).localeCompare(String(b.name));
+        });
+        return out;
+      }
+      function usYearSessionAndWorkspaceCount(fromKey, toKey) {
+        var tMap = usTokenSessionsRange(fromKey, toKey), cMap = usCreditSessionsRange(fromKey, toKey);
+        var ids = new Set(), ws = Object.create(null), wsCount = 0;
+        tMap.forEach(function (_, id) { ids.add(id); });
+        cMap.forEach(function (_, id) { ids.add(id); });
+        var dir = usSessionDirectory();
+        var addWs = function (key) {
+          if (!key || key === US_NO_WORKSPACE_KEY || ws[key]) return;
+          var m = usWorkspaceMeta(key);
+          if (m && m.noWorkspace) return;
+          ws[key] = 1; wsCount++;
+        };
+        ids.forEach(function (id) {
+          var info = dir[id] || {};
+          if (Array.isArray(info.wsSpans) && info.wsSpans.length) {
+            info.wsSpans.forEach(function (sp) {
+              if (!Array.isArray(sp) || sp[1] < fromKey || sp[0] > toKey) return;
+              addWs(sp[2]);
+            });
+          } else {
+            addWs(info.workspaceKey || '');
+          }
+        });
+        return { sessionCount: ids.size, workspaceCount: wsCount };
+      }
+      function usCreditMergedRows() {
+        var ids = creditAccounts.map(function (a) { return a.uid; });
+        var byKey = new Map();
+        function put(row) {
+          if (!row || (ids.length && ids.indexOf(row.uid) < 0)) return;
+          byKey.set(String(row.uid) + ':' + String(row.date), {
+            uid: String(row.uid), date: String(row.date), used: Number(row.used) || 0, count: Number(row.count) || 0,
+            models: row.models && typeof row.models === 'object' ? row.models : {},
+          });
+        }
+        ((usageInsights && usageInsights.creditDaily) || []).forEach(put);
+        ((creditData && creditData.daily) || []).forEach(put);
+        return Array.from(byKey.values());
+      }
+      function usCreditDailyItems(fromKey, toKey) {
+        var byDay = Object.create(null);
+        usCreditMergedRows().forEach(function (row) {
+          if (row.date < fromKey || row.date > toKey) return;
+          var d = byDay[row.date] || (byDay[row.date] = { date: row.date, value: 0, count: 0 });
+          d.value += row.used; d.count += row.count;
+        });
+        return Object.keys(byDay).map(function (k) { return byDay[k]; });
+      }
+      function usUnattrCreditInRange(fromKey, toKey) {
+        var credit = 0, calls = 0;
+        ((usageInsights && usageInsights.creditUnattributedDaily) || []).forEach(function (row) {
+          if (!row || row.day < fromKey || row.day > toKey) return;
+          credit += Number(row.credit) || 0; calls += Number(row.calls) || 0;
+        });
+        return { credit: credit, calls: calls };
+      }
+
+      // ---- 单浮层提示（挂在 mask 下 脱离卡片 overflow 裁剪 重绘时主动隐藏防残留） ----
+      function hideUsTooltip() {
+        usTipAnchor = null;
+        if (usTipEl) usTipEl.hidden = true;
+      }
+      function positionUsTooltip(clientX, clientY) {
+        if (!usTipEl || usTipEl.hidden) return;
+        var rect = usTipEl.getBoundingClientRect();
+        var left = Math.min(window.innerWidth - rect.width - 10, Math.max(10, clientX - rect.width / 2));
+        var top = clientY - rect.height - 14;
+        if (top < 10) top = Math.min(window.innerHeight - rect.height - 10, clientY + 18);
+        usTipEl.style.left = Math.round(left) + 'px';
+        usTipEl.style.top = Math.round(top) + 'px';
+      }
+      function showUsTooltipFromAnchor(anchor, clientX, clientY) {
+        if (!anchor || !mask.isConnected) return;
+        if (!usTipEl) {
+          usTipEl = document.createElement('div');
+          usTipEl.className = 'wbs-usage-trend-tooltip wbs-us-insight-tip';
+          usTipEl.setAttribute('data-wbs-i18n-skip', '1');
+          usTipEl.hidden = true;
+          mask.appendChild(usTipEl);
+        }
+        usTipAnchor = anchor;
+        var meta = String(anchor.getAttribute('data-us-tip-meta') || '').split('|').filter(Boolean).map(function (line) {
+          return '<div class="wbs-us-itip-meta">' + esc(line) + '</div>';
+        }).join('');
+        usTipEl.innerHTML = '<div class="wbs-us-tip-title">' + esc(anchor.getAttribute('data-us-tip-title') || '') + '</div>' +
+          '<div class="wbs-us-itip-val">' + esc(anchor.getAttribute('data-us-tip-value') || '') + '</div>' + meta;
+        usTipEl.hidden = false;
+        positionUsTooltip(clientX, clientY);
+      }
+      function positionUsTooltipAtAnchor(anchor) {
+        if (!anchor || !anchor.getBoundingClientRect) return;
+        var r = anchor.getBoundingClientRect();
+        positionUsTooltip(r.left + r.width / 2, r.top + 4);
+      }
+
+      // ---- 1) 近一年足迹 + 里程碑徽章 ----
+      function usHeroHtml(kind) {
+        var yearRange = usInsightDayRange(365);
+        var items = kind === 'credit'
+          ? usCreditDailyItems(yearRange.fromKey, yearRange.toKey)
+          : usTokenDailyItems(yearRange.fromKey, yearRange.toKey);
+        var delight = usInsightDailyDelight(items, yearRange.fromKey, yearRange.toKey);
+        var spanInfo = usYearSessionAndWorkspaceCount(yearRange.fromKey, yearRange.toKey);
+        var milestones = usInsightMilestones({
+          activeDays: delight.activeDays, longestStreak: delight.longestStreak,
+          totalValue: delight.totalValue, totalCalls: delight.totalCount, workspaceCount: spanInfo.workspaceCount,
+        }, kind);
+        var ringR = 30, circ = 2 * Math.PI * ringR;
+        var ringRatio = Math.max(0, Math.min(1, delight.activeDays / 365));
+        var todayKey = usInsightDateKey(new Date());
+        var todayActive = items.some(function (it) { return it.date === todayKey && (it.value > 0 || it.count > 0); });
+        var graceText = delight.currentStreak <= 0
+          ? usTr('今天使用即可开启连击')
+          : (todayActive ? usTr('今天已有用量') : usTr('今天未用 连击保留中'));
+        var next = milestones.next;
+        var nextHtml = next
+          ? '<div class="wbs-us-badge-ico">' + usIconSvg(next.icon, 18) + '</div>' +
+            '<div class="wbs-us-next-main"><div class="wbs-us-next-title">' + esc(usTr('下一枚徽章')) + ' / ' + esc(usTr(next.title)) + '</div>' +
+            '<div class="wbs-us-next-track"><i style="width:' + (next.ratio * 100).toFixed(1) + '%"></i></div></div>' +
+            '<div class="wbs-us-next-meta">' + esc(usMetricText(kind, next.current) + ' / ' + usMetricText(kind, next.target)) +
+            '<small>' + esc(usFillTr('距达成还差 {n}', { n: usMetricText(kind, Math.max(0, next.target - next.current)) })) + '</small></div>'
+          : '<div class="wbs-us-badge-ico is-on">' + usIconSvg('trophy', 18) + '</div>' +
+            '<div class="wbs-us-next-main"><div class="wbs-us-next-title">' + esc(usTr('十枚徽章全部点亮')) + '</div>' +
+            '<div class="wbs-us-next-track"><i style="width:100%"></i></div></div>' +
+            '<div class="wbs-us-next-meta"><small>' + esc(usTr('每一步投入都被记录')) + '</small></div>';
+        var badgesHtml = '';
+        if (usHeroState.showBadges) {
+          badgesHtml = '<div class="wbs-us-badges-grid">' + milestones.items.map(function (b) {
+            var tipMeta = usTr(b.desc);
+            return '<div class="wbs-us-badge' + (b.unlocked ? ' is-on' : '') + '" data-us-tip-title="' + escAttr(usTr(b.title)) + '" data-us-tip-value="' +
+              escAttr(usMetricText(kind, b.current) + ' / ' + usMetricText(kind, b.target)) + '" data-us-tip-meta="' + escAttr(tipMeta) + '">' +
+              '<span class="wbs-us-badge-ico' + (b.unlocked ? ' is-on' : '') + '">' + usIconSvg(b.icon, 16) + '</span>' +
+              '<div class="wbs-us-badge-body"><div class="wbs-us-badge-name">' + esc(usTr(b.title)) + '</div>' +
+              '<div class="wbs-us-badge-bar"><i style="width:' + (b.ratio * 100).toFixed(1) + '%"></i></div></div></div>';
+          }).join('') + '</div>';
+        }
+        return '<div class="wbs-us-hero" data-wbs-i18n-skip="1">' +
+          '<div class="wbs-us-card-head"><div class="wbs-token-stats-section-title">' + esc(usTr('近一年足迹')) + '</div>' +
+          '<span class="wbs-us-period-tag">' + esc(usTr('近 1 年')) + '</span></div>' +
+          '<div class="wbs-us-hero-top">' +
+          '<div class="wbs-us-hero-ring-wrap"><div class="wbs-us-hero-ring-box" role="img" aria-label="' + escAttr(usTr('近一年活跃天数占比')) + '">' +
+          '<svg viewBox="0 0 72 72" aria-hidden="true"><circle cx="36" cy="36" r="' + ringR + '" fill="none" stroke="var(--us-track)" stroke-width="6"></circle>' +
+          '<circle cx="36" cy="36" r="' + ringR + '" fill="none" stroke="var(--us-accent)" stroke-width="6" stroke-linecap="round" stroke-dasharray="' + circ.toFixed(2) + '" stroke-dashoffset="' + (circ * (1 - ringRatio)).toFixed(2) + '"></circle></svg>' +
+          '<span class="wbs-us-hero-ring-num">' + delight.activeDays + '</span></div>' +
+          '<span class="wbs-us-hero-ring-label">' + esc(usTr('活跃天数')) + ' / 365</span></div>' +
+          '<div class="wbs-us-hero-stats">' +
+          '<div class="wbs-us-hero-stat"><div class="wbs-us-hero-label">' + esc(usTr('当前连续')) + '</div>' +
+          '<div class="wbs-us-hero-val">' + delight.currentStreak + '<small>' + esc(usTr('天')) + '</small></div>' +
+          '<div class="wbs-us-hero-foot">' + esc(graceText) + '</div></div>' +
+          '<div class="wbs-us-hero-stat"><div class="wbs-us-hero-label">' + esc(usTr('最长连续')) + '</div>' +
+          '<div class="wbs-us-hero-val">' + delight.longestStreak + '<small>' + esc(usTr('天')) + '</small></div>' +
+          '<div class="wbs-us-hero-foot">' + esc(usTr('近一年最高纪录')) + '</div></div>' +
+          '<div class="wbs-us-hero-stat"><div class="wbs-us-hero-label">' + esc(usTr('近一年累计')) + '</div>' +
+          '<div class="wbs-us-hero-val">' + esc(kind === 'credit' ? usCompactCredits(delight.totalValue) : formatTokenCount(delight.totalValue)) +
+          '<small>' + esc(kind === 'credit' ? usTr('积分') : 'Token') + '</small></div>' +
+          '<div class="wbs-us-hero-foot">' + esc(usFillTr('共 {calls} 次调用', { calls: formatTokenCount(delight.totalCount) })) + '</div></div>' +
+          '<div class="wbs-us-hero-stat"><div class="wbs-us-hero-label">' + esc(usTr('覆盖工作区')) + '</div>' +
+          '<div class="wbs-us-hero-val">' + spanInfo.workspaceCount + '</div>' +
+          '<div class="wbs-us-hero-foot">' + esc(usFillTr('{n} 个会话', { n: formatTokenCount(spanInfo.sessionCount) })) + '</div></div>' +
+          '</div></div>' +
+          '<div class="wbs-us-hero-bottom">' +
+          '<div class="wbs-us-next-row">' + nextHtml + '</div>' +
+          '<div class="wbs-us-badges-head"><div class="wbs-us-badges-title">' + esc(usTr('徽章')) +
+          '<span class="wbs-us-count-pill" style="margin-left:0" data-wbs-i18n-skip="1">' + milestones.unlockedCount + ' / ' + milestones.totalCount + '</span></div>' +
+          '<button type="button" class="wbs-us-text-btn" data-us-act="us-toggle-badges" aria-expanded="' + (usHeroState.showBadges ? 'true' : 'false') + '">' +
+          esc(usTr(usHeroState.showBadges ? '收起徽章' : '展开徽章')) + '</button></div>' +
+          badgesHtml + '</div></div>';
+      }
+
+      // ---- 2) 巅峰时刻 TOP1 + TOP2-4 + 单日下钻抽屉 ----
+      function usPeakDayDetailHtml(kind, dateKey) {
+        var modelMap = new Map();
+        if (kind === 'token') {
+          ((tokenYearStats && tokenYearStats.dailyBreakdown) || []).forEach(function (row) {
+            if (!row || row.day !== dateKey) return;
+            var name = String(row.model || '');
+            var total = row.total == null ? (Number(row.input) || 0) + (Number(row.output) || 0) + (Number(row.cacheWrite) || 0) : Number(row.total) || 0;
+            modelMap.set(name, (modelMap.get(name) || 0) + total);
+          });
+        } else {
+          usCreditMergedRows().forEach(function (row) {
+            if (row.date !== dateKey) return;
+            Object.keys(row.models || {}).forEach(function (name) {
+              var used = Number(row.models[name] && row.models[name].used) || 0;
+              if (used || Number(row.models[name] && row.models[name].count)) modelMap.set(name, (modelMap.get(name) || 0) + used);
+            });
+          });
+        }
+        var models = Array.from(modelMap.entries()).map(function (pair) { return { name: pair[0], value: pair[1] }; })
+          .sort(function (a, b) { return b.value - a.value; }).slice(0, 5);
+        var sessMap = new Map();
+        if (kind === 'token') {
+          ((tokenYearStats && tokenYearStats.sessionBreakdown) || []).forEach(function (row) {
+            if (!row || row.day !== dateKey) return;
+            var id = String(row.sessionId || '');
+            if (!id) return;
+            var sTotal = row.total == null ? (Number(row.input) || 0) + (Number(row.output) || 0) + (Number(row.cacheWrite) || 0) : Number(row.total) || 0;
+            sessMap.set(id, (sessMap.get(id) || 0) + sTotal);
+          });
+        } else {
+          ((usageInsights && usageInsights.creditSessionBreakdown) || []).forEach(function (row) {
+            if (!row || row.day !== dateKey) return;
+            var id = String(row.sessionId || '');
+            if (!id) return;
+            sessMap.set(id, (sessMap.get(id) || 0) + (Number(row.credit) || 0));
+          });
+        }
+        var dir = usSessionDirectory();
+        var topSess = Array.from(sessMap.entries()).map(function (pair) {
+          var info = dir[pair[0]] || {};
+          return { id: pair[0], title: String(info.title || ''), value: pair[1] };
+        }).sort(function (a, b) { return b.value - a.value; }).slice(0, 4);
+        var modelRows = models.length
+          ? models.map(function (m) {
+            var iconSlot = m.name ? '<span class="wbs-us-ico-slot" data-us-icon-label="' + escAttr(m.name) + '">' + usageStatsModelIconHtml(m.name, '') + '</span>' : '';
+            return '<div class="wbs-us-mini-row"><span class="wbs-us-mini-label">' + iconSlot + '<span class="wbs-us-mini-name"' + (m.name ? ' data-wbs-i18n-skip="1"' : '') + '>' + esc(m.name || usTr('未知模型')) + '</span></span><b>' +
+              esc(kind === 'credit' && m.value === 0 ? usTr('免费') : usMetricText(kind, m.value)) + '</b></div>';
+          }).join('')
+          : '<div class="wbs-us-drawer-empty">' + esc(usTr('当天暂无模型数据')) + '</div>';
+        var sessRows = topSess.length
+          ? topSess.map(function (s) {
+            var titleHtml = s.title
+              ? '<span class="wbs-us-mini-name" data-wbs-i18n-skip="1">' + esc(s.title) + '</span>'
+              : '<span class="wbs-us-mini-name">' + esc(usTr('未命名会话')) + '</span>';
+            return '<div class="wbs-us-mini-row">' + titleHtml + '<b>' + esc(usMetricText(kind, s.value)) + '</b></div>';
+          }).join('')
+          : '<div class="wbs-us-drawer-empty">' + esc(usTr('当天暂无可归属会话')) + '</div>';
+        return '<div class="wbs-us-peak-drawer" data-wbs-i18n-skip="1"><div class="wbs-us-drawer-head"><span>' + esc(usInsightFormatDayLabel(dateKey, usEnLang())) + ' / ' + esc(usTr('当天构成')) + '</span>' +
+          '<button type="button" class="wbs-us-text-btn" data-us-act="us-peak-close">' + esc(usTr('收起')) + '</button></div>' +
+          '<div class="wbs-us-drawer-grid"><div class="wbs-us-drawer-col"><div class="wbs-us-drawer-label">' + esc(usTr('当天模型分布')) + '</div>' + modelRows + '</div>' +
+          '<div class="wbs-us-drawer-col"><div class="wbs-us-drawer-label">' + esc(usTr('当天热门会话')) + '</div>' + sessRows + '</div></div></div>';
+      }
+      function usPeakCardHtml(kind) {
+        var range = usPeriodRange(kind);
+        var items = kind === 'credit'
+          ? usCreditDailyItems(range.fromKey, range.toKey)
+          : usTokenDailyItems(range.fromKey, range.toKey);
+        var delight = usInsightDailyDelight(items, range.fromKey, range.toKey);
+        var selected = usPeakState[kind].selected;
+        if (selected && (selected < range.fromKey || selected > range.toKey)) { selected = ''; usPeakState[kind].selected = ''; }
+        var body = '';
+        if (!delight.topDays.length) {
+          body = '<div class="wbs-token-stats-empty">' + esc(usTr('该时间范围暂无用量记录')) + '</div>';
+        } else {
+          var top = delight.topDays[0];
+          body += '<button type="button" class="wbs-us-peak-top' + (selected === top.date ? ' is-open' : '') + '" data-us-act="us-peak-day" data-date="' + escAttr(top.date) + '" aria-expanded="' + (selected === top.date ? 'true' : 'false') + '">' +
+            '<span class="wbs-us-trophy-box">' + usIconSvg('trophy', 24) + '</span>' +
+            '<span class="wbs-us-peak-main"><span class="wbs-us-peak-date">' + esc(usInsightFormatDayLabel(top.date, usEnLang())) +
+            '<span class="wbs-us-week-tag">' + esc(usTr(usInsightWeekdayKey(top.date))) + '</span><span class="wbs-us-top-pill">TOP 1</span></span>' +
+            '<span class="wbs-us-peak-meta"><span class="wbs-us-mult-chip">' + esc(usFillTr('日均的 {n} 倍', { n: top.multiple })) + '</span>' +
+            '<span>' + esc(usFillTr('共 {calls} 次调用', { calls: formatTokenCount(top.count) })) + '</span></span></span>' +
+            '<span class="wbs-us-peak-val"><strong>' + esc(usMetricText(kind, top.value)) + '</strong><small>' + esc(kind === 'credit' ? usTr('积分') : 'Token') + '</small>' +
+            '<small>' + esc(usFillTr('占区间 {pct}', { pct: usPctText(top.share) })) + '</small></span></button>';
+          if (delight.topDays.length > 1) {
+            body += '<div class="wbs-us-peak-rest">' + delight.topDays.slice(1, 4).map(function (d, idx) {
+              var rank = idx + 2;
+              var width = top.value > 0 ? Math.max(3, d.value / top.value * 100) : 0;
+              return '<button type="button" class="wbs-us-peak-alt' + (selected === d.date ? ' is-open' : '') + '" data-us-act="us-peak-day" data-date="' + escAttr(d.date) + '" aria-expanded="' + (selected === d.date ? 'true' : 'false') + '">' +
+                '<span class="wbs-us-no' + (rank === 2 ? ' is-r2' : rank === 3 ? ' is-r3' : '') + '">' + rank + '</span>' +
+                '<span class="wbs-us-peak-alt-main"><span class="wbs-us-peak-alt-date">' + esc(usInsightFormatDayLabel(d.date, usEnLang())) +
+                '<span class="wbs-us-week-tag">' + esc(usTr(usInsightWeekdayKey(d.date))) + '</span></span>' +
+                '<span class="wbs-us-item-track"><i style="width:' + width.toFixed(1) + '%"></i></span></span>' +
+                '<span class="wbs-us-peak-alt-val"><b>' + esc(usMetricText(kind, d.value)) + '</b><span>' + esc(usFillTr('日均的 {n} 倍', { n: d.multiple })) + '</span></span></button>';
+            }).join('') + '</div>';
+          } else {
+            body += '<div class="wbs-us-peak-tip">' + esc(usTr('切换更长时间范围可对比更多巅峰日')) + '</div>';
+          }
+          if (selected) body += usPeakDayDetailHtml(kind, selected);
+          else body += '<div class="wbs-us-peak-tip">' + esc(usTr('点击巅峰日期查看当天构成')) + '</div>';
+        }
+        return '<section class="wbs-token-stats-section wbs-us-peak-card" data-wbs-i18n-skip="1">' +
+          '<div class="wbs-us-card-head"><div class="wbs-token-stats-section-title">' + esc(usTr('巅峰时刻')) + '</div>' +
+          '<span class="wbs-us-period-tag">' + esc(usPeriodLabelText(kind)) + '</span></div>' + body + '</section>';
+      }
+
+      // ---- 3) 24 小时节律（纯 DOM 柱形 不用 canvas/ResizeObserver） ----
+      function usHourCardHtml(kind) {
+        var range = usPeriodRange(kind);
+        var source = kind === 'credit' ? ((usageInsights && usageInsights.creditHourlyBreakdown) || []) : ((tokenYearStats && tokenYearStats.hourlyBreakdown) || []);
+        var rhythm = usInsightHourlyRhythm(source, range.fromKey, range.toKey, 'total');
+        var personaText = { 'night-owl': '夜猫子', 'early-bird': '早起鸟', 'workday-focus': '日间专注', 'evening-focus': '晚间高效', 'all-day': '全天均衡', 'idle': '蓄势待发' }[rhythm.persona] || '蓄势待发';
+        var personaIcon = rhythm.persona === 'night-owl' || rhythm.persona === 'evening-focus' ? 'moon' : rhythm.persona === 'early-bird' ? 'sun' : rhythm.persona === 'workday-focus' ? 'clock' : 'spark';
+        var maxVal = 0;
+        rhythm.hours.forEach(function (h) { if (h.value > maxVal) maxVal = h.value; });
+        var bars = rhythm.hours.map(function (h) {
+          var heightPct = maxVal > 0 && h.value > 0 ? Math.max(7, h.value / maxVal * 100) : 0;
+          var style = heightPct > 0 ? 'height:' + heightPct.toFixed(1) + '%' : 'height:2px;background:var(--us-track)';
+          var tipTitle = usPadHour(h.hour) + ':00 - ' + usPadHour((h.hour + 1) % 24) + ':00';
+          var tipValue = usMetricText(kind, h.value);
+          var tipMeta = usTr('调用') + ' ' + formatTokenCount(h.calls) + '|' + usTr('占比') + ' ' + usPctText(h.share);
+          return '<div class="wbs-us-hour-col' + (h.hour === rhythm.peakHour && maxVal > 0 ? ' is-peak' : '') + '" data-us-hour="' + h.hour + '" data-us-tip-title="' +
+            escAttr(tipTitle) + '" data-us-tip-value="' + escAttr(tipValue) + '" data-us-tip-meta="' + escAttr(tipMeta) + '"><i style="' + style + '"></i></div>';
+        }).join('');
+        var axisCols = [[1, '0', 'left'], [7, '6', 'center'], [13, '12', 'center'], [19, '18', 'center'], [24, '23', 'right']];
+        var axis = axisCols.map(function (item) {
+          return '<span style="grid-column:' + item[0] + ';text-align:' + item[2] + '">' + item[1] + '</span>';
+        }).join('');
+        var facts = '';
+        if (rhythm.bestWindow) {
+          facts += '<span>' + esc(usFillTr('最高产时段 {start} 点到 {end} 点 占全天 {pct}', {
+            start: rhythm.bestWindow.startHour, end: rhythm.bestWindow.endHour, pct: usPctText(rhythm.bestWindow.share),
+          })) + '</span>';
+        }
+        if (rhythm.nightShare >= 0.12) {
+          facts += '<span>' + esc(usFillTr('深夜 0 点到 6 点贡献 {pct}', { pct: usPctText(rhythm.nightShare) })) + '</span>';
+        }
+        var foot = '';
+        if (kind === 'credit') {
+          var detail = usageInsights && usageInsights.creditDetail;
+          if (detail && detail.ratio >= 0.995 && !usDetailSync.running) {
+            foot = '<div class="wbs-us-sync-ok">' + usIconSvg('shield', 15) + '<span>' + esc(usTr('近一年积分明细已永久保存在本机')) + '</span></div>';
+          } else {
+            var coverageText = detail ? usFillTr('全年明细已覆盖 {pct} 本地数据先行展示', { pct: Math.round((detail.ratio || 0) * 100) + '%' }) : usTr('同步全年明细');
+            foot = '<div class="wbs-us-sync-strip"><div class="wbs-us-sync-box"><div class="wbs-us-sync-row"><span>' + esc(coverageText) + '</span>' +
+              usDetailSyncBtnHtml() + '</div>' +
+              (usDetailSync.running ? '<div class="wbs-us-sync-track"><i style="width:' + Math.max(2, usDetailSync.percent) + '%"></i></div>' : '') +
+              '<div class="wbs-us-sync-row wbs-us-sync-status"><span>' + esc(usDetailSync.error || usTr('已同步天数自动跳过')) + '</span></div></div></div>';
+          }
+        }
+        return '<section class="wbs-token-stats-section wbs-us-hour-card" data-wbs-i18n-skip="1">' +
+          '<div class="wbs-us-card-head"><div class="wbs-token-stats-section-title">' + esc(usTr('24 小时节律')) + '</div>' +
+          '<span class="wbs-us-persona">' + usIconSvg(personaIcon, 13) + '<span>' + esc(usTr(personaText)) + '</span></span></div>' +
+          '<div class="wbs-us-hour-bars" role="img" aria-label="' + escAttr(usTr('24 小时节律')) + '">' + bars + '</div>' +
+          '<div class="wbs-us-hour-axis" aria-hidden="true">' + axis + '</div>' +
+          (facts ? '<div class="wbs-us-hour-facts">' + facts + '</div>' : '') + foot + '</section>';
+      }
+
+      // ---- 4) 会话与工作区排行 ----
+      function usSortSegHtml(target, sort) {
+        return '<div class="wbs-usage-segment" role="group" aria-label="' + escAttr(usTr('按 Token')) + '" data-us-sort-for="' + target + '">' +
+          '<button type="button" data-us-act="us-sort" data-target="' + target + '" data-sort="token" class="' + (sort === 'token' ? 'active' : '') + '" aria-pressed="' + (sort === 'token' ? 'true' : 'false') + '">' + esc(usTr('按 Token')) + '</button>' +
+          '<button type="button" data-us-act="us-sort" data-target="' + target + '" data-sort="credit" class="' + (sort === 'credit' ? 'active' : '') + '" aria-pressed="' + (sort === 'credit' ? 'true' : 'false') + '">' + esc(usTr('按积分')) + '</button></div>';
+      }
+      function usEffSessionSort(kind) { return usRankState[kind].sort || (kind === 'credit' ? 'credit' : 'token'); }
+      function usEffWsSort(kind) { return usRankState[kind].wsSort || (kind === 'credit' ? 'credit' : 'token'); }
+      function usSessionFilterRows(kind) {
+        var range = usPeriodRange(kind), sort = usEffSessionSort(kind);
+        var all = usCombinedSessions(sort, range.fromKey, range.toKey);
+        var q = String(usRankState[kind].query || '').trim().toLowerCase();
+        var filtered = q ? all.filter(function (d) {
+          return (d.title && d.title.toLowerCase().indexOf(q) >= 0) || (d.wsName && d.wsName.toLowerCase().indexOf(q) >= 0);
+        }) : all;
+        var totalPrimary = all.reduce(function (sum, d) { return sum + d.primary; }, 0);
+        var maxPrimary = all.length ? all[0].primary : 0;
+        return { all: all, filtered: filtered, totalPrimary: totalPrimary, maxPrimary: maxPrimary, sort: sort };
+      }
+      function renderUsSessionList(kind) {
+        var pane = usPane(kind);
+        if (!pane) return;
+        var listEl = pane.querySelector('[data-us-session-list]');
+        if (!listEl) return;
+        var st = usRankState[kind];
+        var data = usSessionFilterRows(kind);
+        var visible = st.sessionExpanded ? data.filtered : data.filtered.slice(0, 8);
+        var countEl = pane.querySelector('[data-us-session-count]');
+        if (countEl) countEl.textContent = usFillTr('{n} 个会话', { n: formatTokenCount(data.filtered.length) });
+        var clearBtn = pane.querySelector('[data-us-search-clear]');
+        if (clearBtn) clearBtn.style.display = st.query ? '' : 'none';
+        if (!data.filtered.length) {
+          listEl.innerHTML = '<div class="wbs-token-stats-empty">' + esc(usTr(st.query ? '没有匹配的会话' : '该区间暂无可统计的会话')) + '</div>';
+        } else {
+          listEl.innerHTML = visible.map(function (d, i) {
+            var sharePct = data.totalPrimary > 0 ? usPctText(d.primary / data.totalPrimary) : '0.0%';
+            var widthPct = data.maxPrimary > 0 ? Math.max(2, d.primary / data.maxPrimary * 100) : 0;
+            var titleHtml = d.title
+              ? '<span class="wbs-us-item-name" data-wbs-i18n-skip="1" title="' + escAttr(d.title) + '">' + esc(d.title) + '</span>'
+              : '<span class="wbs-us-item-name is-fallback">' + esc(usTr('未命名会话')) + '</span>';
+            var wsChip = d.wsName ? '<span class="wbs-us-ws-chip" data-wbs-i18n-skip="1" title="' + escAttr(d.wsName) + '">' + esc(d.wsName) + '</span>' : '';
+            var secondary = data.sort === 'credit'
+              ? 'Token ' + formatTokenCount(d.tokenTotal)
+              : usTr('积分') + ' ' + usCompactCredits(d.creditTotal);
+            var unitText = data.sort === 'credit' ? usTr('积分') : 'Token';
+            return '<div class="wbs-us-item" data-us-session-row="' + escAttr(d.sessionId) + '">' +
+              '<span class="wbs-us-no' + (i < 3 ? ' is-r' + (i + 1) : '') + '">' + (i + 1) + '</span>' +
+              '<div class="wbs-us-item-main"><div class="wbs-us-item-top">' + titleHtml + wsChip + '</div>' +
+              '<div class="wbs-us-item-meta"><span>' + esc(usFillTr('占区间 {pct}', { pct: sharePct })) + '</span>' +
+              '<span>' + esc(usFillTr('共 {calls} 次调用', { calls: formatTokenCount(d.sortCalls) })) + '</span>' +
+              (d.lastDay ? '<span>' + esc(d.lastDay.slice(5)) + '</span>' : '') + '</div>' +
+              '<div class="wbs-us-item-track"><i class="' + (i === 0 ? 'is-lead' : '') + '" style="width:' + widthPct.toFixed(1) + '%"></i></div></div>' +
+              '<div class="wbs-us-item-val"><strong>' + esc(usMetricBySort(data.sort, d.primary)) + '<small>' + esc(unitText) + '</small></strong><span>' + esc(secondary) + '</span></div></div>';
+          }).join('');
+        }
+        var moreBtn = pane.querySelector('[data-us-session-more]');
+        if (moreBtn) {
+          var rest = Math.max(0, data.filtered.length - 8);
+          moreBtn.style.display = rest > 0 || st.sessionExpanded ? '' : 'none';
+          moreBtn.setAttribute('aria-expanded', st.sessionExpanded ? 'true' : 'false');
+          moreBtn.textContent = usTr(st.sessionExpanded ? '收起' : '展开其余 ' + rest + ' 个');
+          moreBtn.setAttribute('data-rest', String(rest));
+        }
+        var footEl = pane.querySelector('[data-us-session-foot]');
+        if (footEl) {
+          var range = usPeriodRange(kind);
+          var unattr = usUnattrCreditInRange(range.fromKey, range.toKey);
+          var matched = data.all.reduce(function (sum, d) { return sum + d.creditTotal; }, 0);
+          var unattrBox = unattr.credit > 0
+            ? '<div class="wbs-us-unattr"><span>' + esc(usTr('未关联积分')) + '</span><b>' + esc(usCompactCredits(unattr.credit)) + '</b></div>'
+            : '';
+          var basis = data.sort === 'credit' ? usTr('积分含精确匹配与活跃时段邻近匹配') : usTr('积分仅展示已匹配到会话的部分');
+          footEl.innerHTML = unattrBox + '<div>' + esc(basis) + '</div>';
+          void matched;
+        }
+      }
+      function renderUsSessions(kind) {
+        var pane = usPane(kind);
+        var slot = pane && pane.querySelector('[data-us-session-slot]');
+        if (!slot) return;
+        hideUsTooltip();
+        var activeInput = pane.querySelector('[data-us-session-search]');
+        var hadFocus = !!activeInput && document.activeElement === activeInput;
+        var selPos = hadFocus && typeof activeInput.selectionStart === 'number' ? activeInput.selectionStart : null;
+        var st = usRankState[kind], sort = usEffSessionSort(kind);
+        slot.innerHTML = '<section class="wbs-token-stats-section wbs-us-sess-card" data-wbs-i18n-skip="1">' +
+          '<div class="wbs-us-card-head"><div class="wbs-us-head-left"><div class="wbs-token-stats-section-title">' + esc(usTr('会话用量')) + '</div>' +
+          '<span class="wbs-us-count-pill" data-us-session-count></span></div>' + usSortSegHtml('session', sort) + '</div>' +
+          '<div class="wbs-us-search-row"><div class="wbs-us-search-box">' + usIconSvg('search', 14) +
+          '<input type="text" class="wbs-us-search-input" data-us-session-search="' + kind + '" value="' + escAttr(st.query) + '" placeholder="' +
+          escAttr(usTr('搜索会话标题或工作区')) + '" aria-label="' + escAttr(usTr('搜索会话标题或工作区')) + '">' +
+          '<button type="button" class="wbs-us-search-clear" data-us-act="us-clear-search" data-us-search-clear="1" aria-label="' + escAttr(usTr('清除搜索')) + '">' +
+          usIconSvg('close', 11) + '</button></div></div>' +
+          '<div class="wbs-us-list" data-us-session-list></div>' +
+          '<button type="button" class="wbs-us-rank-more" data-us-act="us-more" data-target="session" data-us-session-more></button>' +
+          '<div class="wbs-us-card-foot" data-us-session-foot></div></section>';
+        renderUsSessionList(kind);
+        if (hadFocus) {
+          var nextInput = slot.querySelector('[data-us-session-search]');
+          if (nextInput) {
+            nextInput.focus();
+            if (selPos !== null && nextInput.setSelectionRange) try { nextInput.setSelectionRange(selPos, selPos); } catch (_) {}
+          }
+        }
+      }
+      function renderUsWsBody(kind) {
+        var pane = usPane(kind);
+        if (!pane) return;
+        var bodyEl = pane.querySelector('[data-us-ws-body]');
+        if (!bodyEl) return;
+        if (!usageInsights && !usageInsightsFailed) {
+          bodyEl.innerHTML = '<div class="wbs-token-stats-empty">' + esc(usTr('正在整理会话与工作区')) + '</div>';
+          var moreLoading = pane.querySelector('[data-us-ws-more]');
+          if (moreLoading) moreLoading.style.display = 'none';
+          return;
+        }
+        var range = usPeriodRange(kind), sort = usEffWsSort(kind), st = usRankState[kind];
+        var all = usWorkspacesRange(range.fromKey, range.toKey, sort);
+        var totalPrimary = all.reduce(function (sum, r) { return sum + r.primary; }, 0);
+        var maxPrimary = all.reduce(function (m, r) { return Math.max(m, r.primary); }, 0);
+        var realCount = all.filter(function (r) { return !r.noWorkspace; }).length;
+        var visible = st.wsExpanded ? all : all.slice(0, 8);
+        var countEl = pane.querySelector('[data-us-ws-count]');
+        if (countEl) countEl.textContent = usFillTr('{n} 个工作区', { n: formatTokenCount(realCount) });
+        if (!all.length) {
+          bodyEl.innerHTML = '<div class="wbs-token-stats-empty">' + esc(usTr('该区间暂无工作区用量')) + '</div>';
+        } else {
+          bodyEl.innerHTML = visible.map(function (r, i) {
+            var widthPct = maxPrimary > 0 ? Math.min(100, Math.max(2, r.primary / maxPrimary * 100)) : 0;
+            var sharePct = totalPrimary > 0 ? usPctText(r.primary / totalPrimary) : '0.0%';
+            var secondary = sort === 'credit' ? 'Token ' + formatTokenCount(r.tokenTotal) : usTr('积分') + ' ' + usCompactCredits(r.creditTotal);
+            var unitText = sort === 'credit' ? usTr('积分') : 'Token';
+            var nameHtml, tagHtml = '', rankHtml, iconHtml, subHtml;
+            if (r.noWorkspace) {
+              nameHtml = '<span class="wbs-us-item-name" data-wbs-i18n-skip="1" title="' + escAttr(usTr('未在工作区')) + '">' + esc(usTr('未在工作区')) + '</span>';
+              tagHtml = '<span class="wbs-us-ws-tag">' + esc(usTr('非工作区')) + '</span>';
+              rankHtml = '<span class="wbs-us-no">-</span>';
+              iconHtml = '<span class="wbs-us-ws-ico">' + usIconSvg('folder', 13) + '</span>';
+              subHtml = '<span class="wbs-us-path">' + esc(usTr('未绑定项目目录的会话')) + '</span>';
+            } else {
+              nameHtml = r.name
+                ? '<span class="wbs-us-item-name" data-wbs-i18n-skip="1" title="' + escAttr(r.path || r.name) + '">' + esc(r.name) + '</span>'
+                : '<span class="wbs-us-item-name is-fallback">' + esc(usTr(r.spaceDeleted ? '已删除工作区' : '未关联工作区')) + '</span>';
+              if (r.spaceDeleted) tagHtml = '<span class="wbs-us-ws-tag" title="' + escAttr(usTr('已删除工作区 保留近一年用量')) + '">' + esc(usTr('已删除')) + '</span>';
+              rankHtml = '<span class="wbs-us-no' + (i < 3 ? ' is-r' + (i + 1) : '') + '">' + (i + 1) + '</span>';
+              iconHtml = '<span class="wbs-us-ws-ico' + (r.isSpace ? ' is-space' : '') + '">' + usIconSvg(r.isSpace ? 'space' : 'folder', 13) + '</span>';
+              subHtml = r.path ? '<span class="wbs-us-path" data-wbs-i18n-skip="1" title="' + escAttr(r.path) + '">' + esc(r.path) + '</span>' : '';
+            }
+            return '<div class="wbs-us-item"' + (r.noWorkspace ? ' data-us-nows="1"' : '') + '>' +
+              rankHtml +
+              '<div class="wbs-us-item-main"><div class="wbs-us-item-top">' +
+              iconHtml + nameHtml + tagHtml + '</div>' +
+              subHtml +
+              '<div class="wbs-us-item-meta"><span>' + esc(usFillTr('{n} 个会话', { n: formatTokenCount(r.sessionCount) })) + '</span>' +
+              '<span>' + esc(usFillTr('占区间 {pct}', { pct: sharePct })) + '</span></div>' +
+              '<div class="wbs-us-item-track"><i class="' + (i === 0 ? 'is-lead' : '') + '" style="width:' + widthPct.toFixed(1) + '%"></i></div></div>' +
+              '<div class="wbs-us-item-val"><strong>' + esc(usMetricBySort(sort, r.primary)) + '<small>' + esc(unitText) + '</small></strong><span>' + esc(secondary) + '</span></div></div>';
+          }).join('');
+        }
+        var moreBtn = pane.querySelector('[data-us-ws-more]');
+        if (moreBtn) {
+          var rest = Math.max(0, all.length - 8);
+          moreBtn.style.display = rest > 0 || st.wsExpanded ? '' : 'none';
+          moreBtn.setAttribute('aria-expanded', st.wsExpanded ? 'true' : 'false');
+          moreBtn.textContent = usTr(st.wsExpanded ? '收起' : '展开其余 ' + rest + ' 个');
+          moreBtn.setAttribute('data-rest', String(rest));
+        }
+      }
+      function renderUsWorkspaces(kind) {
+        var pane = usPane(kind);
+        var slot = pane && pane.querySelector('[data-us-ws-slot]');
+        if (!slot) return;
+        hideUsTooltip();
+        var sort = usEffWsSort(kind);
+        slot.innerHTML = '<section class="wbs-token-stats-section wbs-us-ws-card" data-wbs-i18n-skip="1">' +
+          '<div class="wbs-us-card-head"><div class="wbs-us-head-left"><div class="wbs-token-stats-section-title">' + esc(usTr('工作区用量')) + '</div>' +
+          '<span class="wbs-us-count-pill" data-us-ws-count></span></div>' + usSortSegHtml('ws', sort) + '</div>' +
+          '<div data-us-ws-body></div>' +
+          '<button type="button" class="wbs-us-rank-more" data-us-act="us-more" data-target="ws" data-us-ws-more></button></section>';
+        renderUsWsBody(kind);
+      }
+
+      function renderUsHero(kind) {
+        var pane = usPane(kind);
+        var host = pane && pane.querySelector('[data-us-hero-slot]');
+        if (!host) return;
+        hideUsTooltip();
+        host.innerHTML = usHeroHtml(kind);
+      }
+      function renderUsPeak(kind) {
+        var pane = usPane(kind);
+        var host = pane && pane.querySelector('[data-us-peak-slot]');
+        if (!host) return;
+        host.innerHTML = usPeakCardHtml(kind);
+      }
+      function renderUsHour(kind) {
+        var pane = usPane(kind);
+        var host = pane && pane.querySelector('[data-us-hour-slot]');
+        if (!host) return;
+        host.innerHTML = usHourCardHtml(kind);
+        updateUsDetailSyncButtons();
+      }
+      function renderUsageInsightSlots(kind) {
+        if (!kind) kind = usActiveKind();
+        var pane = usPane(kind);
+        if (!pane) return;
+        var heroSlot = pane.querySelector('[data-us-slot="hero"]');
+        if (heroSlot && !heroSlot.innerHTML) {
+          heroSlot.innerHTML = '<div data-us-hero-slot></div><div class="wbs-us-duo-grid"><div data-us-peak-slot></div><div data-us-hour-slot></div></div>';
+        }
+        var usageSlot = pane.querySelector('[data-us-slot="usage"]');
+        if (usageSlot && !usageSlot.innerHTML) {
+          usageSlot.innerHTML = '<div class="wbs-us-duo-grid wbs-us-duo-rank"><div data-us-session-slot></div><div data-us-ws-slot></div></div>';
+        }
+        renderUsHero(kind);
+        renderUsPeak(kind);
+        renderUsHour(kind);
+        renderUsSessions(kind);
+        renderUsWorkspaces(kind);
+      }
+
+      // ---- 全年积分明细同步：复用积分唯一任务槽 遇到进行中退避重试 从不并发抢任务 ----
+      function usDetailSyncBtnHtml() {
+        var label = usDetailSync.running
+          ? usFillTr('同步中 {pct}', { pct: Math.max(0, Math.min(100, Math.round(usDetailSync.percent))) + '%' })
+          : usDetailSync.waiting ? usTr('等待当前积分查询') : usTr('同步全年明细');
+        return '<button type="button" class="wbs-us-sync-btn" data-us-act="us-sync-detail" data-us-sync-btn="1"' + (usDetailSync.running || usDetailSync.waiting ? ' disabled' : '') + '>' +
+          esc(label) + '</button>';
+      }
+      function updateUsDetailSyncButtons() {
+        mask.querySelectorAll('[data-us-sync-btn]').forEach(function (btn) {
+          btn.disabled = usDetailSync.running || usDetailSync.waiting;
+          btn.textContent = usDetailSync.running
+            ? usFillTr('同步中 {pct}', { pct: Math.max(0, Math.min(100, Math.round(usDetailSync.percent))) + '%' })
+            : usDetailSync.waiting ? usTr('等待当前积分查询') : usTr('同步全年明细');
+        });
+      }
+      function pollUsDetailSync(jobId) {
+        usDetailSync.timer = null;
+        if (!mask.isConnected) return;
+        api('/api/credit-stats/sync').then(function (result) {
+          if (!mask.isConnected || !usDetailSync.running || usDetailSync.jobId !== jobId) return;
+          var job = result && result.job || {};
+          if (job.id !== jobId) { finishUsDetailSync(false, usTr('明细同步未完成 可点击按钮重试')); return; }
+          usDetailSync.percent = Number(job.percent) || 0;
+          updateUsDetailSyncButtons();
+          var track = mask.querySelector('.wbs-us-sync-track i');
+          if (track) track.style.width = Math.max(2, usDetailSync.percent) + '%';
+          if (job.running) usDetailSync.timer = setTimeout(function () { pollUsDetailSync(jobId); }, 1000);
+          else finishUsDetailSync(!(job.failures || []).length, '');
+        }).catch(function () {
+          if (!mask.isConnected || !usDetailSync.running) return;
+          usDetailSync.timer = setTimeout(function () { pollUsDetailSync(jobId); }, 2000);
+        });
+      }
+      function finishUsDetailSync(success, message) {
+        usDetailSync.running = false;
+        usDetailSync.waiting = false;
+        usDetailSync.percent = 0;
+        usDetailSync.attempt = 0;
+        usDetailSync.error = message || (success ? '' : usTr('明细同步未完成 可点击按钮重试'));
+        if (!mask.isConnected) return;
+        renderUsHour(usActiveKind());
+        renderUsWorkspaces(usActiveKind());
+        renderUsSessions(usActiveKind());
+        loadUsageInsights(true);
+        if (creditLoaded && !creditBusy) loadCredits({ quiet: true });
+      }
+      function startCreditDetailSync() {
+        if (usDetailSync.running || usDetailSync.waiting) return;
+        usDetailSync.error = '';
+        usDetailSync.attempt = 0;
+        if (creditBusy) {
+          usDetailSync.waiting = true;
+          updateUsDetailSyncButtons();
+          renderUsHour('credit');
+          usDetailSync.timer = setTimeout(function () {
+            usDetailSync.timer = null; usDetailSync.waiting = false; startCreditDetailSync();
+          }, 2000);
+          return;
+        }
+        attemptCreditDetailPost();
+      }
+      function attemptCreditDetailPost() {
+        if (!mask.isConnected) return;
+        if (creditBusy) { startCreditDetailSync(); return; }
+        usDetailSync.running = true;
+        usDetailSync.waiting = false;
+        usDetailSync.percent = 0;
+        updateUsDetailSyncButtons();
+        if (!usDetailSync.percent && mask.querySelector('[data-us-sync-btn]')) renderUsHour('credit');
+        api('/api/credit-stats', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ days: 365, detail: true }) }).then(function (result) {
+          if (!mask.isConnected) return;
+          var job = result && result.job || {};
+          if (!job.running) { finishUsDetailSync(true, ''); return; }
+          usDetailSync.jobId = job.id;
+          usDetailSync.percent = Number(job.percent) || 0;
+          updateUsDetailSyncButtons();
+          pollUsDetailSync(job.id);
+        }).catch(function (error) {
+          if (!mask.isConnected) return;
+          usDetailSync.running = false;
+          var msg = String(error && error.message || '');
+          if (msg.indexOf('正在进行') >= 0 && usDetailSync.attempt < 60) {
+            usDetailSync.attempt++;
+            usDetailSync.waiting = true;
+            renderUsHour('credit');
+            usDetailSync.timer = setTimeout(function () {
+              usDetailSync.timer = null;
+              usDetailSync.waiting = false;
+              attemptCreditDetailPost();
+            }, 2000);
+            return;
+          }
+          usDetailSync.waiting = false;
+          finishUsDetailSync(false, usTr('明细同步未完成 可点击按钮重试'));
+        });
+      }
+      function renderTokenStats() {
+        var current = tokenCurrentStats();
+        var stats = current.stats;
+        var prev = current.previous;
+        var totals = stats.totals || {};
+        var tokenDays = tokenDaysFromStats(stats, current.days);
+        var activeDays = tokenDays.filter(function (day) { return day.value > 0 || day.calls > 0; }).length;
+        var accountMeta = Object.create(null);
+        (tokenAccountsMeta || []).forEach(function (item) { accountMeta[item.uid] = item; });
+        function accountLabel(uid) { return resolveAccountLabel(accountMeta[uid] || { uid: uid }, uid); }
+        var accountRows = (stats.accounts || []).filter(function (item) {
+          return (item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : item.total) > 0;
+        });
+        // 未归属用量必须单独成片：只把已归属部分画成 100% 会让单个账号看起来吃满了全部用量。
+        // 老版本接口不带 unattributed，这里按「总量减去已归属」兜底，别把差额藏起来。
+        var attributedTotal = accountRows.reduce(function (sum, item) {
+          return sum + (item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : Number(item.total) || 0);
+        }, 0);
+        var attributedCalls = accountRows.reduce(function (sum, item) { return sum + (Number(item.calls) || 0); }, 0);
+        var unattributed = stats.unattributed && typeof stats.unattributed === 'object'
+          ? stats.unattributed
+          : { total: Math.max(0, (Number(totals.total) || 0) - attributedTotal),
+            calls: Math.max(0, (Number(totals.calls) || 0) - attributedCalls) };
+        var unattributedTotal = Math.max(0, Number(unattributed.total) || 0);
+        if (unattributedTotal > 0) {
+          accountRows = accountRows.concat([{ account: '', total: unattributedTotal, calls: Number(unattributed.calls) || 0 }]);
+        }
+        var tokenBreakdown = (stats.dailyBreakdown || []).map(function (row) {
+          return { day: row.day, account: row.account, model: row.model, value: row.total == null ? (row.input || 0) + (row.output || 0) + (row.cacheWrite || 0) : row.total };
+        });
+        var enLang = typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en';
+        function kpiTotalCard(label, key, color, hero) {
+          var val = Number(totals[key]) || 0;
+          var series = tokenDays.map(function (d) { return key === 'total' ? d.value : (d[key] || 0); });
+          return usageKpiHtml(label, formatTokenCount(val), {
+            hero: hero, sparkValues: series, sparkColor: color,
+            deltaHtml: usageTokenDelta(val, prev && prev[key], current.days),
+            foot: '日均 ' + formatTokenCount(current.days > 0 ? val / current.days : 0),
+          });
+        }
+        var inputTotal = Number(totals.input) || 0, cacheReadTotal = Number(totals.cacheRead) || 0;
+        var cacheDenom = inputTotal + cacheReadTotal;
+        var cacheShare = cacheDenom > 0 ? (cacheReadTotal / cacheDenom * 100) : 0;
+        var activePct = Math.round(activeDays / Math.max(1, current.days) * 100);
+        var stripFootAvg = function (v) { return '<span class="wbs-us-kpi-foot-text">' + esc('日均 ' + formatTokenCount(v)) + '</span>'; };
+        var stripFootRate = '<span class="wbs-us-kpi-foot-text">' + esc('活跃率 ' + activePct + '%') + '</span>';
+        body.innerHTML = '<div class="wbs-token-stats-grid">' +
+          kpiTotalCard('Token 总量', 'total', 'var(--us-series-1)', true) +
+          kpiTotalCard('输入', 'input', 'var(--us-series-2)', false) +
+          kpiTotalCard('输出', 'output', 'var(--us-series-3)', false) +
+          kpiTotalCard('缓存读取', 'cacheRead', 'var(--us-series-6)', false) +
+          '</div><div class="wbs-us-stat-strip">' +
+          usageStatStripItem('调用次数', formatTokenCount(Number(totals.calls) || 0), stripFootAvg((Number(totals.calls) || 0) / Math.max(1, current.days)), usageTokenDelta(Number(totals.calls) || 0, prev && prev.calls, current.days)) +
+          usageStatStripItem('缓存写入', formatTokenCount(Number(totals.cacheWrite) || 0), stripFootAvg((Number(totals.cacheWrite) || 0) / Math.max(1, current.days)), usageTokenDelta(Number(totals.cacheWrite) || 0, prev && prev.cacheWrite, current.days)) +
+          usageStatStripItem('活跃天数', activeDays + ' / ' + current.days, stripFootRate, '') +
+          usageStatStripItem('缓存命中占比', cacheShare.toFixed(1) + '%', '<span data-wbs-i18n-skip="1">' + esc(formatTokenCount(cacheReadTotal) + ' / ' + formatTokenCount(cacheDenom)) + '</span>', '') +
+          '</div>' +
+          '<div data-us-slot="hero"></div>' +
+          usageTrendChartHtml('每日 Token 趋势', true) +
+          usageStackHtml() +
+          '<div data-us-slot="usage"></div>' +
+          usageHeatSectionHtml() +
+          '<div class="wbs-usage-columns">' +
+          usagePieHtml((stats.models || []).map(function (item) { return { label: item.model, value: item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : item.total, calls: item.calls }; }), '模型用量', 'Token', formatTokenCount, '暂无模型数据', true) +
+          usagePieHtml(accountRows.map(function (item) { return { label: item.account ? accountLabel(item.account) : wbsTranslateString('未归属', WBS_LANGUAGE), value: item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : item.total, calls: item.calls }; }), '账号用量', 'Token', formatTokenCount, '暂无账号数据') + '</div>' +
+          (unattributedTotal > 0 ? '<div class="wbs-credit-stats-note">未归属用量来自已删除会话或跨账号副本 切换账号会转移本机会话归属</div>' : '');
+        wireUsagePies(body);
+        var tokenNames = Object.create(null);
+        (tokenAccountsMeta || []).forEach(function (item) { tokenNames[item.uid] = resolveAccountLabel(item, item.uid); });
+        if (unattributedTotal > 0) tokenNames[''] = wbsTranslateString('未归属', WBS_LANGUAGE);
+        renderUsageBreakdown(body.querySelector('.wbs-trend-panel'), tokenDays, tokenBreakdown, { account: tokenNames, model: Object.create(null) }, tokenTrendState, formatTokenCount);
+        renderUsageStack(body.querySelector('.wbs-usage-stack-section'), tokenDays, tokenBreakdown, tokenStackState, formatTokenCount);
+        wireUsageHeat(tokenDays);
+        renderUsageInsightSlots('token');
+        hasStats = true;
+      }
       function load(force) {
         if (tokenBusy) return;
         tokenBusy = true;
         var serial = ++tokenReadSerial;
-        mask.querySelectorAll('[data-token-days]').forEach(function (button) { button.disabled = true; });
+        mask.querySelectorAll('[data-token-period]').forEach(function (button) { button.disabled = true; });
         refreshButton.disabled = true;
         overlay.hidden = false;
-        body.innerHTML = '<div class="wbs-token-stats-loading" role="status">正在读取 Token 用量</div>';
+        if (!tokenYearReady || force) body.innerHTML = '<div class="wbs-token-stats-loading" role="status">正在读取 Token 用量</div>';
         if (firstLoadTimer) { clearTimeout(firstLoadTimer); firstLoadTimer = null; }
         var loadingLabel = overlay.querySelector('span');
         loadingLabel.hidden = true;
-        var query = '/api/token-stats?days=' + encodeURIComponent(usageDays('token')) + (force ? '&refresh=1' : '');
+        var query = '/api/token-stats?days=365&dimensions=1' + (force ? '&refresh=1' : '');
         api('/api/token-stats?cacheStatus=1').then(function (metadata) {
           if (!mask.isConnected || serial !== tokenReadSerial) return null;
           if (!metadata.cacheReady) {
@@ -22968,53 +25316,475 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           return api(query);
         }).then(function (result) {
           if (!result || !mask.isConnected || serial !== tokenReadSerial) return;
-          var stats = result && result.stats || {};
           loadingLabel.hidden = true;
-          var totals = stats.totals || {};
-          var tokenDays = tokenDaysFromStats(stats, usageDays('token'));
-          var accountRows = (stats.accounts || []).filter(function (item) { return (item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : item.total) > 0; });
-          // 未归属用量必须单独成片：只把已归属部分画成 100% 会让单个账号看起来吃满了全部用量。
-          // 老版本接口不带 unattributed，这里按「总量减去已归属」兜底，别把差额藏起来。
-          var attributedTotal = accountRows.reduce(function (sum, item) {
-            return sum + (item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : Number(item.total) || 0);
-          }, 0);
-          var attributedCalls = accountRows.reduce(function (sum, item) { return sum + (Number(item.calls) || 0); }, 0);
-          var unattributed = stats.unattributed && typeof stats.unattributed === 'object'
-            ? stats.unattributed
-            : { total: Math.max(0, (Number(totals.total) || 0) - attributedTotal),
-              calls: Math.max(0, (Number(totals.calls) || 0) - attributedCalls) };
-          var unattributedTotal = Math.max(0, Number(unattributed.total) || 0);
-          if (unattributedTotal > 0) {
-            accountRows = accountRows.concat([{ nickname: wbsTranslateString('未归属', WBS_LANGUAGE), total: unattributedTotal, calls: Number(unattributed.calls) || 0 }]);
+          tokenYearStats = (result && result.stats) || {};
+          tokenAccountsMeta = (result && result.accounts) || [];
+          tokenYearReady = true;
+          tokenHeatDays = tokenDaysFromStats(tokenYearStats, 365);
+          renderTokenStats();
+          // 积分页可能先于 Token 页打开：预取完成后同步刷新积分页的 Token 次指标与工作区聚合。
+          if (creditHasView && creditData) {
+            renderUsHero('credit');
+            renderUsPeak('credit');
+            renderUsSessions('credit');
+            renderUsWorkspaces('credit');
           }
-          var tokenBreakdown = (stats.dailyBreakdown || []).map(function (row) {
-            return { day: row.day, account: row.account, model: row.model, value: row.total == null ? (row.input || 0) + (row.output || 0) + (row.cacheWrite || 0) : row.total };
-          });
-          body.innerHTML = '<div class="wbs-token-stats-grid">' +
-            '<div><span>调用</span><strong>' + esc(formatTokenCount(totals.calls)) + '</strong></div>' +
-            '<div><span>输入</span><strong>' + esc(formatTokenCount(totals.input)) + '</strong></div>' +
-            '<div><span>输出</span><strong>' + esc(formatTokenCount(totals.output)) + '</strong></div>' +
-            '<div><span>缓存读取</span><strong>' + esc(formatTokenCount(totals.cacheRead)) + '</strong></div>' +
-            '<div><span>缓存写入</span><strong>' + esc(formatTokenCount(totals.cacheWrite)) + '</strong></div>' +
-            '</div><div class="wbs-token-stats-section"><div class="wbs-token-stats-section-title">每日趋势</div>' + usageTrendChartHtml('每日 Token 趋势', true) + '</div>' +
-            usageStackHtml() +
-            usageHeatSectionHtml() +
-            '<div class="wbs-usage-columns">' +
-            usagePieHtml((stats.models || []).map(function (item) { return { label: item.model, value: item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : item.total, calls: item.calls }; }), '模型用量', 'Token 总量', formatTokenCount, '暂无模型数据') +
-            usagePieHtml(accountRows.map(function (item) { return { label: resolveAccountLabel({ uid: item.uid || item.account, nickname: item.nickname, phone: item.phone, note: item.note }, item.nickname || item.account), value: item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : item.total, calls: item.calls }; }), '账号用量', 'Token 总量', formatTokenCount, '暂无账号数据') + '</div>' +
-            (unattributedTotal > 0 ? '<div class="wbs-credit-stats-note">未归属用量来自已删除会话或跨账号副本 切换账号会转移本机会话归属</div>' : '');
-          wireUsagePies(body);
-          var tokenNames = Object.create(null);
-          ((result && result.accounts) || []).forEach(function (item) { tokenNames[item.uid] = resolveAccountLabel(item, item.uid); });
-          if (unattributedTotal > 0) tokenNames[''] = wbsTranslateString('未归属', WBS_LANGUAGE);
-          renderUsageBreakdown(body.querySelector('.wbs-trend-panel'), tokenDays, tokenBreakdown, { account: tokenNames, model: Object.create(null) }, tokenTrendState, formatTokenCount);
-          renderUsageStack(body.querySelector('.wbs-usage-stack-section'), tokenDays, tokenBreakdown, tokenStackState, formatTokenCount);
-          wireUsageHeat(tokenDays);
-
-          hasStats = true;
-        }).catch(function (error) { if (!mask.isConnected || serial !== tokenReadSerial) return; if (hasStats) toast('读取失败 ' + (error.message || error), true, root); else body.innerHTML = '<div class="wbs-token-stats-empty">读取失败 ' + esc(error.message || error) + '</div>'; }).finally(function () { if (!mask.isConnected || serial !== tokenReadSerial) return; tokenBusy = false; if (firstLoadTimer) { clearTimeout(firstLoadTimer); firstLoadTimer = null; } mask.querySelectorAll('[data-token-days]').forEach(function (button) { button.disabled = false; }); refreshButton.disabled = false; overlay.hidden = true; });
+        }).catch(function (error) { if (!mask.isConnected || serial !== tokenReadSerial) return; if (hasStats) toast('读取失败 ' + (error.message || error), true, root); else body.innerHTML = '<div class="wbs-token-stats-empty">读取失败 ' + esc(error.message || error) + '</div>'; }).finally(function () { if (!mask.isConnected || serial !== tokenReadSerial) return; tokenBusy = false; if (firstLoadTimer) { clearTimeout(firstLoadTimer); firstLoadTimer = null; } mask.querySelectorAll('[data-token-period]').forEach(function (button) { button.disabled = false; }); refreshButton.disabled = false; overlay.hidden = true; });
       }
-      if (mask.querySelector('[data-usage-tab].active').getAttribute('data-usage-tab') === 'credit') loadCredits(); else load();
+      function usageExportRange(type, value) {
+        var now = new Date();
+        var pad = function (n) { return String(n).padStart(2, '0'); };
+        var dayText = function (d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
+        if (type === 'year') {
+          var y = Number(value);
+          var start = new Date(y, 0, 1);
+          var end = new Date(Math.min(new Date(y, 11, 31, 23, 59, 59, 999).getTime(), now.getTime()));
+          return { from: dayText(start), to: dayText(end), key: String(y) };
+        }
+        var parts = String(value).split('-');
+        var mStart = new Date(Number(parts[0]), Number(parts[1]) - 1, 1);
+        var mEnd = new Date(Math.min(new Date(Number(parts[0]), Number(parts[1]), 0, 23, 59, 59, 999).getTime(), now.getTime()));
+        return { from: dayText(mStart), to: dayText(mEnd), key: value };
+      }
+      function usageExportDownload(filename, html) {
+        var blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(function () {
+          try { link.remove(); } catch (_) {}
+          try { URL.revokeObjectURL(url); } catch (_) {}
+        }, 2000);
+      }
+      var exportPackCache = null;
+      function exportSafeAccounts(list) {
+        return (Array.isArray(list) ? list : []).map(function (a) {
+          return { uid: String(a && a.uid || ''), nickname: String(a && a.nickname || '') };
+        }).filter(function (a) { return !!a.uid; });
+      }
+      function exportSafeCreditJob(job) {
+        job = job || {};
+        var modelsClean = function (models) {
+          var out = {};
+          var raw = models && typeof models === 'object' ? models : {};
+          Object.keys(raw).forEach(function (m) {
+            var d = raw[m] || {};
+            out[m] = { used: Number(d.used) || 0, count: Number(d.count) || 0 };
+          });
+          return out;
+        };
+        return {
+          id: String(job.id || 'credit-snapshot'),
+          running: false,
+          hasCachedData: true,
+          cacheHit: true,
+          complete: true,
+          percent: 100,
+          completed: Number(job.completed) || 0,
+          synced: Number(job.synced != null ? job.synced : job.completed) || 0,
+          total: Number(job.total) || 0,
+          current: '',
+          from: String(job.from || ''),
+          to: String(job.to || ''),
+          previous: job.previous && typeof job.previous === 'object' ? {
+            used: Number(job.previous.used) || 0,
+            calls: Number(job.previous.calls) || 0,
+            complete: job.previous.complete !== false,
+          } : null,
+          failures: (Array.isArray(job.failures) ? job.failures : []).map(function (f) {
+            return { uid: String(f && f.uid || ''), nickname: String(f && f.nickname || ''), error: String(f && f.error || '') };
+          }),
+          daily: (Array.isArray(job.daily) ? job.daily : []).map(function (row) {
+            if (!row || !row.date) return null;
+            return {
+              date: String(row.date),
+              uid: String(row.uid || ''),
+              used: Number(row.used) || 0,
+              count: Number(row.count) || 0,
+              models: modelsClean(row.models),
+              complete: row.complete !== false,
+            };
+          }).filter(Boolean),
+        };
+      }
+      function exportCollectCredit(onProgress) {
+        var todayKey = creditDateKey(new Date());
+        var fullYearFrom = usInsightShiftDay(todayKey, -340);
+        // 默认弹窗打开已拉取近一年积分数据时直接复用 不额外触发积分任务
+        if (creditData && !creditBusy && Array.isArray(creditData.daily) &&
+            (creditRequestedDays >= 365 || (creditData.from && creditData.from <= fullYearFrom))) {
+          return Promise.resolve({ available: true, job: exportSafeCreditJob(creditData), accounts: exportSafeAccounts(creditAccounts) });
+        }
+        return new Promise(function (resolve) {
+          var attempt = 0;
+          function done(job, accounts, available) {
+            resolve({ available: !!available, job: job, accounts: exportSafeAccounts(accounts) });
+          }
+          function step() {
+            if (!mask.isConnected) { done(null, [], false); return; }
+            if (creditBusy || (usDetailSync && (usDetailSync.running || usDetailSync.waiting))) {
+              if (++attempt > 40) { done(null, creditAccounts, false); return; }
+              onProgress(usTr('正在等待积分任务空闲'));
+              setTimeout(step, 1500);
+              return;
+            }
+            onProgress(usTr('正在同步积分数据'));
+            api('/api/credit-stats', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ days: 365 }) }).then(function (result) {
+              var job = result && result.job;
+              if (!job) { done(null, (result && result.accounts) || creditAccounts, false); return; }
+              var accounts = result.accounts || creditAccounts;
+              if (!job.running) { done(exportSafeCreditJob(job), accounts, true); return; }
+              var jobId = job.id;
+              (function poll() {
+                if (!mask.isConnected) { done(null, accounts, false); return; }
+                api('/api/credit-stats/sync').then(function (res) {
+                  var current = res && res.job || {};
+                  if (current.id !== jobId) { done(null, accounts, false); return; }
+                  onProgress(usTr('正在同步积分数据') + ' ' + Math.max(0, Math.min(100, Math.round(current.percent || 0))) + '%');
+                  if (current.running) setTimeout(poll, 500);
+                  else done(exportSafeCreditJob(current), accounts, true);
+                }).catch(function () { done(null, accounts, false); });
+              })();
+            }).catch(function (error) {
+              var msg = String(error && error.message || '');
+              if (msg.indexOf('正在进行') >= 0 && ++attempt <= 30) {
+                onProgress(usTr('正在等待积分任务空闲'));
+                setTimeout(step, 1500);
+              } else {
+                done(null, creditAccounts, false);
+              }
+            });
+          }
+          step();
+        });
+      }
+      function exportCollectTheme() {
+        var html = document.documentElement;
+        var rootVars = Object.create(null);
+        try {
+          var computed = getComputedStyle(html);
+          for (var i = 0; i < computed.length; i++) {
+            var prop = computed[i];
+            if (/^--(?:wb|wdd|cb)-/i.test(prop)) {
+              var value = String(computed.getPropertyValue(prop) || '').trim();
+              if (value && value.length < 600) rootVars[prop] = value;
+            }
+          }
+          if (Object.keys(rootVars).length < 5 && typeof document.styleSheets !== 'undefined') {
+            for (var s = 0; s < document.styleSheets.length; s++) {
+              var rules;
+              try { rules = document.styleSheets[s].cssRules; } catch (_) { continue; }
+              if (!rules) continue;
+              for (var r = 0; r < rules.length; r++) {
+                var sel = String(rules[r].selectorText || '');
+                if (sel !== ':root' && sel !== 'html') continue;
+                var style = rules[r].style;
+                for (var k = 0; k < style.length; k++) {
+                  var name = style[k];
+                  if (!/^--(?:wb|wdd|cb)-/i.test(name)) continue;
+                  var rv = String(style.getPropertyValue(name) || '').trim();
+                  if (rv && rv.length < 600 && !rootVars[name]) rootVars[name] = rv;
+                }
+              }
+            }
+          }
+          for (var j = 0; j < html.style.length; j++) {
+            var inlineProp = html.style[j];
+            if (!/^--(?:wb|wdd|cb)-/i.test(inlineProp)) continue;
+            var iv = String(html.style.getPropertyValue(inlineProp) || '').trim();
+            if (iv && iv.length < 600) rootVars[inlineProp] = iv;
+          }
+        } catch (_) {}
+        return {
+          htmlAttrs: {
+            'data-wbs-theme-id': html.getAttribute('data-wbs-theme-id') || '',
+            'data-theme': html.getAttribute('data-theme') || '',
+            className: html.className || '',
+          },
+          bodyAttrs: {
+            vscodeThemeName: document.body ? (document.body.getAttribute('data-vscode-theme-name') || '') : '',
+            className: document.body ? (document.body.className || '') : '',
+          },
+          rootVars: rootVars,
+        };
+      }
+      function exportCollectLabels(groups, insightsObj) {
+        var labels = Object.create(null);
+        var seen = Object.create(null);
+        function visit(list) {
+          (Array.isArray(list) ? list : []).forEach(function (item) {
+            if (!item) return;
+            var uid = String(item.uid || item.account || '');
+            if (!uid || seen[uid]) return;
+            seen[uid] = 1;
+            var account = { uid: uid, nickname: item.nickname || '', note: item.note || '', phone: item.phone || '' };
+            labels[uid] = String(resolveAccountLabel(account, item.nickname || uid));
+          });
+        }
+        (groups || []).forEach(visit);
+        if (insightsObj) visit(insightsObj.accounts);
+        return labels;
+      }
+      function exportActivePeriod(kind) {
+        var active = mask.querySelector('[data-' + kind + '-period][aria-pressed="true"]');
+        return active ? active.getAttribute('data-' + kind + '-period') : '7';
+      }
+      function exportBuildSnapshot(includeTitles, pack, tokenPart, creditPart, insightsObj, onProgress) {
+        onProgress(usTr('正在生成离线看板文件'));
+        var now = new Date();
+        var insights = insightsObj && typeof insightsObj === 'object' ? insightsObj : { ok: true };
+        if (!includeTitles) {
+          var rawDir = insights.sessionDirectory || {};
+          var cleanDir = Object.create(null);
+          Object.keys(rawDir).forEach(function (id) {
+            var src = rawDir[id] || {};
+            var copy = Object.create(null);
+            Object.keys(src).forEach(function (key) { if (key !== 'title') copy[key] = src[key]; });
+            copy.title = '';
+            cleanDir[id] = copy;
+          });
+          var shallow = {};
+          Object.keys(insights).forEach(function (key) { if (key !== 'sessionDirectory') shallow[key] = insights[key]; });
+          shallow.sessionDirectory = cleanDir;
+          insights = shallow;
+        }
+        var tokenStats = tokenPart.stats || {};
+        var periodGroups = [
+          mask.querySelector('[data-usage-tab].active') ? (mask.querySelector('[data-usage-tab].active').getAttribute('data-usage-tab') || 'credit') : 'credit',
+          exportActivePeriod('credit'),
+          exportActivePeriod('token'),
+        ];
+        return {
+          version: 1,
+          exportedAt: now.toISOString(),
+          exportedAtMs: now.getTime(),
+          language: (typeof WBS_LANGUAGE !== 'undefined' && WBS_LANGUAGE === 'en') ? 'en' : 'zh',
+          theme: exportCollectTheme(),
+          accountLabels: exportCollectLabels([creditPart.accounts, tokenPart.accounts], insights),
+          token: { stats: tokenStats, accounts: exportSafeAccounts(tokenPart.accounts) },
+          credit: { available: !!creditPart.available, job: creditPart.job || null, accounts: exportSafeAccounts(creditPart.accounts) },
+          insights: insights,
+          modelIcons: usageStatsExportModelIcons(),
+          initialView: { tab: periodGroups[0], creditPeriod: periodGroups[1], tokenPeriod: periodGroups[2] },
+        };
+      }
+      function usageExportJsonForScript(value) {
+        return JSON.stringify(value == null ? null : value)
+          .replace(/</g, '\\u003c')
+          .replace(/\u2028/g, '\\u2028')
+          .replace(/\u2029/g, '\\u2029');
+      }
+      function openUsageExport() {
+        if (!mask.isConnected) return;
+        var existingSheet = mask.querySelector('.wbs-usage-export-sheet');
+        if (existingSheet) existingSheet.remove();
+        var sheet = document.createElement('div');
+        sheet.className = 'wbs-usage-export-sheet';
+        sheet.innerHTML = '<div class="wbs-usage-export-card" role="dialog" aria-modal="true" aria-labelledby="wbs-usage-export-title">' +
+          '<div class="wbs-usage-export-head"><div class="wbs-usage-export-heading">' +
+          '<span class="wbs-usage-export-badge" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3v10"/><path d="M5.8 9.2 10 13.4l4.2-4.2"/><path d="M3.5 15.5h13"/></svg></span>' +
+          '<div><div class="wbs-modal-title" id="wbs-usage-export-title">' + esc(usTr('导出交互用量看板')) + '</div>' +
+          '<div class="wbs-usage-export-sub"><span>' + esc(usTr('与软件内一致的交互看板')) + '</span><span>' + esc(usTr('单文件离线 HTML 打开即可使用')) + '</span></div></div></div>' +
+          '<button class="wbs-usage-export-close" type="button" data-export-close title="' + escAttr(usTr('关闭导出')) + '" aria-label="' + escAttr(usTr('关闭导出')) + '"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>' +
+          '<div class="wbs-usage-export-tags"><span>' + esc(usTr('页签与周期切换')) + '</span><span>' + esc(usTr('图表与热力悬浮')) + '</span><span>' + esc(usTr('徽章与巅峰日下钻')) + '</span><span>' + esc(usTr('会话搜索与排序')) + '</span></div>' +
+          '<label class="wbs-usage-export-check" for="wbs-export-include-titles">' +
+          '<input type="checkbox" id="wbs-export-include-titles" data-export-titles checked>' +
+          '<span class="wbs-usage-export-check-text"><span class="wbs-usage-export-check-title">' + esc(usTr('包含会话标题')) + '</span>' +
+          '<span class="wbs-usage-export-check-desc">' + esc(usTr('取消勾选后会话标题显示为未命名会话 方便对外分享')) + '</span></span></label>' +
+          '<div class="wbs-usage-export-status" data-export-status role="status" aria-live="polite"></div>' +
+          '<div class="wbs-usage-export-actions"><button class="wbs-us-btn-ghost" type="button" data-export-close>' + esc(usTr('取消')) + '</button>' +
+          '<button class="wbs-modal-btn wbs-usage-export-submit" type="button" data-export-submit>' + esc(usTr('生成并下载')) + '</button></div></div>';
+        var modalNode = mask.querySelector('.wbs-token-stats-modal') || mask;
+        modalNode.appendChild(sheet);
+        var titlesCheckbox = sheet.querySelector('[data-export-titles]');
+        var statusNode = sheet.querySelector('[data-export-status]');
+        var submitBtn = sheet.querySelector('[data-export-submit]');
+        function closeSheet() {
+          if (sheet && sheet.parentNode) sheet.parentNode.removeChild(sheet);
+        }
+        function setStatus(text, isError) {
+          statusNode.textContent = text || '';
+          statusNode.classList.toggle('is-error', !!isError);
+        }
+        function setBusy(busy) {
+          submitBtn.disabled = busy;
+          titlesCheckbox.disabled = busy;
+          sheet.querySelectorAll('[data-export-close]').forEach(function (node) { node.disabled = busy; });
+          sheet.classList.toggle('is-busy', busy);
+        }
+        sheet.querySelectorAll('[data-export-close]').forEach(function (button) { button.addEventListener('click', closeSheet); });
+        sheet.addEventListener('click', function (event) { if (event.target === sheet) closeSheet(); });
+        submitBtn.addEventListener('click', function () {
+          if (submitBtn.disabled) return;
+          var includeTitles = !!titlesCheckbox.checked;
+          setBusy(true);
+          setStatus(usTr('正在汇总本地用量快照'));
+          var packPromise = exportPackCache
+            ? Promise.resolve(exportPackCache)
+            : api('/api/usage-export-pack').then(function (pack) {
+              if (!pack || pack.ok === false || !pack.beforeSnapshot || !pack.afterSnapshot) throw new Error(usTr('导出资源不可用 请重启软件后重试'));
+              exportPackCache = pack;
+              return pack;
+            });
+          var tokenPromise = (tokenYearReady && tokenYearStats)
+            ? Promise.resolve({ stats: tokenYearStats, accounts: tokenAccountsMeta })
+            : api('/api/token-stats?days=365&dimensions=1').then(function (r) {
+              return { stats: (r && r.stats) || {}, accounts: (r && r.accounts) || [] };
+            });
+          var creditPromise = exportCollectCredit(setStatus);
+          var insightsPromise = loadUsageInsights(false);
+          var iconCatalogPromise = (!usageStatsIconCatalog.loaded && !usageStatsIconsOfflineMode() && typeof api === 'function')
+            ? api('/api/model-icons').then(function (r) { if (r && r.models) usageStatsSetIconCatalog(r); return true; }).catch(function () { return false; })
+            : Promise.resolve(true);
+          Promise.all([packPromise, tokenPromise, creditPromise, insightsPromise, iconCatalogPromise]).then(function (results) {
+            var pack = results[0];
+            var snapshot = exportBuildSnapshot(includeTitles, pack, results[1], results[2], results[3], setStatus);
+            var html = pack.beforeSnapshot + usageExportJsonForScript(snapshot) + pack.afterSnapshot;
+            var todayKey = creditDateKey(new Date());
+            var slug = String(typeof PROFILE_ID !== 'undefined' ? PROFILE_ID : 'workdaddy').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'workdaddy';
+            var filename = slug + '-usage-dashboard-' + todayKey + '.html';
+            usageExportDownload(filename, html);
+            try { wbsUsageTrack('feature', 'usage_export'); } catch (_) {}
+            setStatus(usFillTr('已生成 {file}', { file: filename }));
+            setBusy(false);
+            setTimeout(function () { if (sheet.parentNode && !submitBtn.disabled) closeSheet(); }, 1200);
+          }).catch(function (error) {
+            setBusy(false);
+            setStatus((error && error.message) || usTr('导出失败 请稍后重试'), true);
+          });
+        });
+      }
+      var exportButton = mask.querySelector('[data-usage-export]');
+      if (exportButton) exportButton.addEventListener('click', openUsageExport);
+      if (typeof MutationObserver === 'function') {
+        var onUsageEnvChange = function () {
+          syncUsageColorScheme();
+          if (usageEnvTimer) clearTimeout(usageEnvTimer);
+          usageEnvTimer = setTimeout(function () {
+            usageEnvTimer = null;
+            if (!mask.isConnected) return;
+            var tokenPane = mask.querySelector('[data-usage-pane="token"]');
+            var creditPane = mask.querySelector('[data-usage-pane="credit"]');
+            if (tokenPane && !tokenPane.hidden && tokenYearReady) renderTokenStats();
+            else if (creditPane && !creditPane.hidden && creditData && !creditBusy) renderCredits();
+          }, 160);
+        };
+        var htmlObserver = new MutationObserver(onUsageEnvChange);
+        htmlObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-wbs-theme-id', 'data-wbs-language', 'class', 'style'] });
+        usageEnvObservers.push(htmlObserver);
+        if (document.body) {
+          var bodyObserver = new MutationObserver(onUsageEnvChange);
+          bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['data-vscode-theme-name', 'class'] });
+          usageEnvObservers.push(bodyObserver);
+        }
+      }
+      // 满足感洞察模块统一事件委托：输入时只刷新列表节点 保留输入框与中文输入法组合状态
+      mask.addEventListener('click', function (event) {
+        var targetEl = event.target && event.target.closest ? event.target : null;
+        if (!targetEl) return;
+        if (targetEl.closest('[data-usage-tab]')) {
+          hideUsTooltip();
+          renderUsageInsightSlots(usActiveKind());
+          return;
+        }
+        var periodBtn = targetEl.closest('[data-token-period],[data-credit-period]');
+        if (periodBtn) {
+          hideUsTooltip();
+          var pk = periodBtn.getAttribute('data-token-period') !== null ? 'token' : 'credit';
+          renderUsageInsightSlots(pk);
+          return;
+        }
+        var actEl = targetEl.closest('[data-us-act]');
+        if (!actEl || !mask.contains(actEl)) return;
+        var act = actEl.getAttribute('data-us-act');
+        var kind = usActiveKind();
+        if (act !== 'us-peak-day') hideUsTooltip();
+        if (act === 'us-toggle-badges') {
+          usHeroState.showBadges = !usHeroState.showBadges;
+          renderUsHero(kind);
+        } else if (act === 'us-peak-day') {
+          var dateKey = actEl.getAttribute('data-date') || '';
+          usPeakState[kind].selected = usPeakState[kind].selected === dateKey ? '' : dateKey;
+          renderUsPeak(kind);
+        } else if (act === 'us-peak-close') {
+          usPeakState[kind].selected = '';
+          renderUsPeak(kind);
+        } else if (act === 'us-sort') {
+          var sortVal = actEl.getAttribute('data-sort') === 'credit' ? 'credit' : 'token';
+          if (actEl.getAttribute('data-target') === 'ws') {
+            usRankState[kind].wsSort = sortVal;
+            renderUsWorkspaces(kind);
+          } else {
+            usRankState[kind].sort = sortVal;
+            renderUsSessions(kind);
+          }
+        } else if (act === 'us-more') {
+          if (actEl.getAttribute('data-target') === 'ws') {
+            usRankState[kind].wsExpanded = !usRankState[kind].wsExpanded;
+            renderUsWsBody(kind);
+          } else {
+            usRankState[kind].sessionExpanded = !usRankState[kind].sessionExpanded;
+            renderUsSessionList(kind);
+          }
+        } else if (act === 'us-clear-search') {
+          usRankState[kind].query = '';
+          renderUsSessionList(kind);
+          var input = usPane(kind) && usPane(kind).querySelector('[data-us-session-search]');
+          if (input) { input.value = ''; input.focus(); }
+        } else if (act === 'us-sync-detail') {
+          startCreditDetailSync();
+        }
+      });
+      mask.addEventListener('input', function (event) {
+        var el = event.target;
+        if (!el || !el.getAttribute) return;
+        var inputKind = el.getAttribute('data-us-session-search');
+        if (!inputKind || !usRankState[inputKind]) return;
+        usRankState[inputKind].query = el.value || '';
+        renderUsSessionList(inputKind);
+      });
+      mask.addEventListener('pointerover', function (event) {
+        var el = event.target && event.target.closest ? event.target.closest('[data-us-tip-title]') : null;
+        if (!el || !mask.contains(el)) { if (usTipAnchor) hideUsTooltip(); return; }
+        showUsTooltipFromAnchor(el, event.clientX || 0, event.clientY || 0);
+      });
+      mask.addEventListener('pointermove', function (event) {
+        if (usTipAnchor && usTipEl && !usTipEl.hidden) positionUsTooltip(event.clientX || 0, event.clientY || 0);
+      });
+      mask.addEventListener('pointerout', function (event) {
+        if (!usTipAnchor) return;
+        var from = event.target && event.target.closest ? event.target.closest('[data-us-tip-title]') : null;
+        if (from !== usTipAnchor) return;
+        if (event.relatedTarget && usTipAnchor.contains(event.relatedTarget)) return;
+        hideUsTooltip();
+      });
+      mask.addEventListener('focusin', function (event) {
+        var el = event.target && event.target.closest ? event.target.closest('[data-us-tip-title]') : null;
+        if (el && mask.contains(el)) { showUsTooltipFromAnchor(el, 0, 0); positionUsTooltipAtAnchor(el); }
+      });
+      mask.addEventListener('focusout', function () { if (usTipAnchor) hideUsTooltip(); });
+      var usageScrollEl = mask.querySelector('.wbs-usage-scroll');
+      if (usageScrollEl) usageScrollEl.addEventListener('scroll', hideUsTooltip, { passive: true });
+      loadUsageInsights(false);
+      // Token 本地 365 天含维度数据一次预取并前端切片：积分页也能立即展示 Token 次指标与按 Token 排序。
+      load();
+      if (mask.querySelector('[data-usage-tab].active').getAttribute('data-usage-tab') === 'credit') loadCredits();
+      usageStatsSeedIconsFromWindow();
+      refreshModelIcons(false);
+      if (!usageStatsIconsOfflineMode() && typeof api === 'function') {
+        modelIconPollTimer = setInterval(function () {
+          if (!mask.isConnected) {
+            if (modelIconPollTimer) clearInterval(modelIconPollTimer);
+            modelIconPollTimer = null;
+            return;
+          }
+          refreshModelIcons(false);
+        }, 30000);
+      }
     }
 
     // ===== Tab 懒加载 =====
@@ -23062,7 +25832,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // ===== Tab 切换 =====
     function switchTab(name) {
       if (typeof closeAccountNotePopover === 'function') closeAccountNotePopover();
-      wbsUsageTrack('tab', name);
       var tabs = root.querySelectorAll('.wbs-tab');
       var panes = root.querySelectorAll('.wbs-pane');
       for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle('active', tabs[i].getAttribute('data-tab') === name);
@@ -23074,8 +25843,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // CodeDaddy 的主题以官方 agents.settings 为准：每次打开主题页都重新对一次，
         // 避免官方设置改过之后面板仍显示旧选项。
       } else if (name === 'sessions' && sessionsPane) {
-        // 首次构建自带首屏加载；已构建则只做静默刷新，不重复启动轮询。
-        if (!ensurePaneBuilt(name)) refreshSessionsSilently();
+        // 首次构建自带首屏加载；已构建则强制静默重拉，避免离开页签期间官方侧删除的
+        // 会话还留在列表里（普通静默刷新可能被 loading/弹窗/勾选态挡住）。
+        if (!ensurePaneBuilt(name)) refreshSessionsSilently({ force: true });
         // 新增定时任务只在按钮上挂数字，不主动弹窗。
         if (typeof refreshOfficialTaskBadge === 'function') refreshOfficialTaskBadge();
       } else if (name === 'automations' && automationPane) {
@@ -24126,7 +26896,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       sharedPool: null, sharedPoolBusy: false, restoreBackupBusy: false, ownership: null,
       syncSettings: null, syncSettingsAt: 0, syncSettingsBusy: false, syncModeBusy: false, syncModePending: null, syncSettingsSerial: 0, syncSettingsPending: null, syncSettingsLiveBusy: false, syncTargetsBusy: false, syncTargetsPending: 0, linkFingerprint: '',
       modalReturnFocus: null,
-      searchQuery: '', searchResults: [], searchState: '', searchMode: '', searchIndexed: 0, searchSessions: 0, searchHitTotal: 0, searchTimer: null, searchSerial: 0, searching: false
+      searchQuery: '', searchResults: [], searchState: '', searchMode: '', searchIndexed: 0, searchSessions: 0, searchHitTotal: 0, searchTimer: null, searchSerial: 0, searching: false, searchTracked: false
     };
     function isTaskSessionRecordUI(s) {
       // 任务（未选择项目/一次性）会话：以官方 is_playground=1 为准。
@@ -25372,6 +28142,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-other" aria-haspopup="menu" aria-expanded="false">其他设置</button>' +
         '<div class="wbs-sess-morelist" id="wbs-sess-other-menu" role="menu" aria-labelledby="wbs-sess-other" hidden>' +
         '<button class="wbs-sess-moreopt" type="button" role="menuitem" id="wbs-sess-restore-backup" hidden title="用最近一次共享池备份恢复会话数据">恢复备份</button>' +
+        (CAPS.poolDbName === 'codebuddy.db' ? '<button class="wbs-sess-moreopt" type="button" role="menuitem" id="wbs-sess-archives">查看会话冲突归档</button>' : '') +
         '<button class="wbs-sess-moreopt" type="button" role="menuitem" id="wbs-sess-reclaim-owner" hidden title="把归属其他账号的会话切回当前登录账号 不复制文件">切回当前账号</button>' +
         '<button class="wbs-sess-moreopt" type="button" role="menuitem" id="wbs-sess-import" title="从加密文件导入会话">导入</button>' +
         '<button class="wbs-sess-moreopt" type="button" role="menuitem" id="wbs-sess-duplicates" title="检查重复同步副本">重复副本</button>' +
@@ -25692,16 +28463,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           return !mask.hidden && mask.getClientRects().length > 0;
         });
     }
-    function refreshSessionsSilently() {
-      if (!canRefreshSessions() || sessionsState.loading) return;
-      return loadSessions({ silent: true });
+    function refreshSessionsSilently(options) {
+      var force = !!(options && options.force);
+      if (!force && (!canRefreshSessions() || sessionsState.loading)) return;
+      return loadSessions({ silent: true, force: force });
+    }
+    // daemon 每次删除都会递增 sessionRevision；2 秒一次的 /api/current 轮询据此
+    // 强制重拉列表，绕开 canRefreshSessions 的弹窗/批量/页签门槛，避免幽灵会话行。
+    function syncSessionsRevision(rev) {
+      var value = Number(rev) || 0;
+      if (!sessionsState || value <= 0 || value <= (Number(sessionsState.listRevision) || 0)) return;
+      sessionsState.listRevision = value;
+      if (typeof refreshSessionsSilently === 'function') refreshSessionsSilently({ force: true });
     }
     function loadSessions(options) {
       if (!sessionsPane) return;
       var listEl = sessionsPane.querySelector('#wbs-sess-list');
       if (!listEl) return;
       var silent = !!(options && options.silent);
-      if (silent && (!canRefreshSessions() || sessionsState.loading)) return;
+      var force = !!(options && options.force);
+      if (silent && !force && (!canRefreshSessions() || sessionsState.loading)) return;
       var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool), sessionsState.ownership, sessionsState.spaces]) : null;
       var serial = sessionsState.readSerial = (sessionsState.readSerial || 0) + 1;
       sessionsState.loading = true;
@@ -25713,7 +28494,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 静默轮询不带这个参数，避免高频查询三张表。
       if (!silent) url += '&refreshSpaces=1';
       return api(url).then(function (d) {
-        if (!alive || serial !== sessionsState.readSerial || (silent && !canRefreshSessions())) return;
+        if (!alive || serial !== sessionsState.readSerial || (silent && !force && !canRefreshSessions())) return;
+        // 版本号单调递增：旧响应迟到时直接丢弃，不能把刚删掉的行写回列表。
+        var respRevision = Number(d && d.sessionRevision) || 0;
+        if (respRevision && respRevision < (Number(sessionsState.listRevision) || 0)) return;
+        if (respRevision) sessionsState.listRevision = respRevision;
         // 宿主还没生成会话库时 daemon 返回空态（sessionDbMissing）。这不是加载
         // 失败，也不该把列表清成空白：给出可操作的说明，等客户端产生会话后刷新。
         if (d && d.sessionDbMissing) {
@@ -25826,6 +28611,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (sessionsState.searchTimer) { clearTimeout(sessionsState.searchTimer); sessionsState.searchTimer = null; }
       sessionsState.searchSerial++;
       sessionsState.searchQuery = '';
+      sessionsState.searchTracked = false;
       sessionsState.searchResults = [];
       sessionsState.searching = false;
       var input = sessionsPane && sessionsPane.querySelector('#wbs-sess-search');
@@ -25863,6 +28649,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       api(url).then(function (result) {
         if (!alive || serial !== sessionsState.searchSerial || !sessionsState.searchQuery) return;
         sessionsState.searching = false;
+        // 一次搜索会话只计 1 次功能使用：连续输入触发的多次防抖请求不重复计数，清空后重新搜索才再计。
+        if (!sessionsState.searchTracked) {
+          sessionsState.searchTracked = true;
+          wbsUsageTrack('feature', 'session_search');
+        }
         sessionsState.searchResults = (result && result.results) || [];
         sessionsState.searchState = String(result && result.state || '');
         sessionsState.searchMode = String(result && result.mode || '');
@@ -25898,7 +28689,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       toast('正在切换到会话所属账号', false, root);
       // 定时任务会在哪个账号重跑，由「定时任务列表」的新增提示负责，切号本身不拦截。
-      api('/api/switch', {
+      requestWithPoolProgress('/api/switch', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ uid: owner, reload: true }),
       }).catch(function (error) {
@@ -25992,12 +28783,70 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     // 共享池开启后，如果会话仍挂在旧账号（例如在 WorkBuddy/CodeBuddy 原生界面
     // 切过账号），当前账号会看到空列表。这里提供一次显式修复：把归属切回当前账号。
+    // 账号页和会话页共用一张浮动进度卡，轮询无需读取会话库。
+    var migrationRequests = 0;
+    var migrationGeneration = 0;
+    var migrationCard = null;
+    function renderPoolProgress(progress) {
+      if (!progress) {
+        if (migrationCard) migrationCard.remove();
+        migrationCard = null;
+        return;
+      }
+      if (!migrationCard) {
+        migrationCard = el('div', 'wbs-pool-progress');
+        migrationCard.setAttribute('role', 'status');
+        migrationCard.innerHTML = '<strong></strong><progress></progress><div></div>';
+        root.appendChild(migrationCard);
+      }
+      var bar = migrationCard.querySelector('progress');
+      var label = sessTr('正在迁移共享会话');
+      if (progress.total) {
+        bar.max = progress.total;
+        bar.value = progress.completed;
+        label = sessTr('已迁移 {done} / {total} 个会话')
+          .replace('{done}', String(progress.completed)).replace('{total}', String(progress.total));
+      } else {
+        bar.removeAttribute('value');
+      }
+      bar.setAttribute('aria-label', label);
+      migrationCard.querySelector('strong').textContent = label;
+      var message = progress.total && progress.completed === progress.total ? sessTr('正在核对会话归属') : '';
+      if (progress.waitingFor) {
+        var wait = progress.waitingFor === 'native' ? '正在重试读取会话'
+          : progress.waitingFor === 'session' ? '正在等待会话空闲' : '文件正在占用 正在自动重试';
+        message = sessTr(wait) + '  ' + sessTr('累计等待 {seconds} / 30 秒')
+          .replace('{seconds}', String(Math.floor(progress.waitedMs / 1000)));
+      }
+      migrationCard.querySelector('div').textContent = message;
+    }
+    function requestWithPoolProgress(path, options) {
+      if (CAPS.poolDbName !== 'codebuddy.db') return api(path, options);
+      var generation = migrationGeneration;
+      migrationRequests++;
+      function poll() {
+        if (generation !== migrationGeneration) return;
+        api('/api/sessions/shared-pool?progress=1').then(function (result) {
+          if (alive && generation === migrationGeneration) renderPoolProgress(result.progress);
+        }).catch(function () {}).finally(function () {
+          if (alive && generation === migrationGeneration) setBuildTimeout(poll, 400);
+        });
+      }
+      if (migrationRequests === 1) setBuildTimeout(poll, 250);
+      return api(path, options).finally(function () {
+        migrationRequests--;
+        if (migrationRequests) return;
+        migrationGeneration++;
+        renderPoolProgress(null);
+      });
+    }
+
     function reclaimSharedPoolOwnership() {
       if (sessionsState.sharedPoolBusy) return;
       sessionsState.sharedPoolBusy = true;
       var listEl = sessionsPane && sessionsPane.querySelector('#wbs-sess-list');
       if (listEl) listEl.innerHTML = '<div class="wbs-empty">正在把会话归属切回当前账号</div>';
-      api('/api/sessions/shared-pool', {
+      requestWithPoolProgress('/api/sessions/shared-pool', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'reclaim' }),
@@ -26007,13 +28856,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         toast('已把 ' + (migrated.sessions || 0) + ' 个会话切回当前账号', false, root);
         return loadSessions({});
       }).catch(function (error) {
-        // 409 里的结构化字段就是用户下一步该做什么：recoveryRequired 要先恢复备份。
-        // 只显示一条通用失败会让用户反复点「重试」，永远走不出迁移未完成的状态。
+        // 原生服务重新连接后可以先按真实归属核对日志。
         var payload = error && error.payload && typeof error.payload === 'object' ? error.payload : {};
         var recoveryRequired = payload.recoveryRequired === true;
         var message = (error && error.message) || String(error);
         var hint = recoveryRequired
-          ? '上次迁移未完成 请到其他设置里点恢复备份完成恢复'
+          ? sessTr('会话归属尚未确认 请先在 其他设置 中选择 切回当前账号 核对 恢复旧备份会覆盖当前会话数据库')
           : '';
         toast('切回当前账号失败 ' + message, true, root);
         if (listEl) {
@@ -26486,7 +29334,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<span class="wbs-sess-summary-tag wbs-sess-summary-size" title="所选账号全部会话的大小 不受时间和大小筛选影响">总大小 <strong>' + sessionCopySizeText(sessionsState.totalBytes) + '</strong></span>' +
         (isSharedPoolEnabledUI()
           ? '<span class="wbs-sess-summary-tag wbs-sess-summary-pool">共享池已开启</span>' +
-            '<span class="wbs-sess-summary-tag wbs-sess-summary-pool">只保留单份存储</span>'
+            '<span class="wbs-sess-summary-tag wbs-sess-summary-pool">' +
+            (sessionsState.sharedPool.migrating ? '正在迁移共享会话' :
+              sessionsState.sharedPool.recoveryRequired || (sessionsState.ownership && sessionsState.ownership.otherTotal > 0)
+              ? '归属迁移未完成' : '切号时转移归属') + '</span>'
           : '') +
         (sessionsState.batchMode
           ? '<span class="wbs-sess-summary-selected" id="wbs-sess-batch-count" role="status">' + esc(sessSelectedLabel(selectedNow)) + '</span>'
@@ -26501,7 +29352,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       pool = pool || {};
       var backup = pool.backup || {};
       var interrupted = pool.restoreInterrupted || {};
-      return [!!pool.enabled, !!pool.recoveryRequired, backup.exists === true, backup.createdAt || '',
+      return [!!pool.enabled, !!pool.migrating, !!pool.recoveryRequired, backup.exists === true, backup.createdAt || '',
         String(interrupted.message || '')];
     }
     function updateAutoCopyAllButton() {
@@ -30588,11 +33439,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var pool = sessionsState.sharedPool || {};
       var backup = pool.backup || {};
       var required = pool.recoveryRequired === true;
-      el.hidden = !required;
-      if (!required) return;
+      var ownership = sessionsState.ownership;
+      var partial = pool.enabled && ownership && ownership.currentUid && ownership.otherTotal > 0 && !ownership.mismatch;
+      el.hidden = pool.migrating || (!required && !partial);
+      if (el.hidden) return;
       var textEl = el.querySelector('#wbs-sess-pool-notice-text');
       var button = el.querySelector('#wbs-sess-pool-notice-restore');
       var repair = el.querySelector('#wbs-sess-pool-notice-repair');
+      var reconcile = required && pool.enabled && pool.migration && pool.migration.recoveryRequired && !pool.journal;
+      if (!required || reconcile) {
+        if (button) button.hidden = true;
+        if (repair) repair.hidden = true;
+        if (textEl) textEl.textContent = reconcile
+          ? sessTr('会话归属尚未确认 请先在 其他设置 中选择 切回当前账号 核对 恢复旧备份会覆盖当前会话数据库')
+          : sessTr('共享池仍有 {n} 个会话归属其他账号 可在 其他设置 中选择 切回当前账号 重试').replace('{n}', String(ownership.otherTotal));
+        return;
+      }
       var hasBackup = backup.exists === true;
       var busy = !!sessionsState.sharedPoolBusy || !!sessionsState.restoreBackupBusy;
       var journal = pool.journal || {};
@@ -31181,7 +34043,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (cancelBtn) cancelBtn.focus();
       }
       // 返回 promise：同步方式三档要在开池结束后刷新档位与目标账号。
-      return api('/api/sessions/shared-pool', {
+      return requestWithPoolProgress('/api/sessions/shared-pool', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -31267,11 +34129,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       confirmSessRisk({
         title: '开启共享会话池',
         lines: [
-          '开启后 所有账号共用同一套会话和工作区 切换账号只转移会话归属 不复制文件 磁盘只保留一份',
+          '开启后 所有账号共用同一套会话和工作区 切换账号时转移会话归属',
           '开启前会备份 ' + poolDbName + ' 和 meta.json 并始终只保留最新一份备份 重复开启会覆盖旧备份' +
             (hasDedupe
               ? '随后合并历史同步产生的重复副本 每组保留一份 并删除其余副本的数据库记录和消息文件 如出现异常 可用恢复备份还原'
-              : '随后把现有会话的归属迁到当前账号 会话正文随归属一起移动到该账号目录 如出现异常 可用恢复备份还原'),
+              : '随后把现有会话的归属迁到当前账号 旧版同名目录会单独保留在 .codedaddy-pool-conflicts 下 不会合并或覆盖'),
           '现有逐条连接会全部断开 改为所有会话和工作区都连接全部账号',
           hasDedupe
             ? '同一项目路径下由多个账号产生的重复工作区也会自动合并 保留一条并重新关联会话'
@@ -32062,6 +34924,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           confirmRestoreBackup();
         });
       }
+      var archiveBtn = sessionsPane.querySelector('#wbs-sess-archives');
+      if (archiveBtn) archiveBtn.addEventListener('click', function () {
+        api('/api/open-dir?kind=pool-conflicts').catch(function (error) { toast(error.message, true, root); });
+      });
       var reclaimOwnerBtn = sessionsPane.querySelector('#wbs-sess-reclaim-owner');
       if (reclaimOwnerBtn) {
         reclaimOwnerBtn.addEventListener('click', function () {
@@ -32963,7 +35829,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var extra = (d && d.cascaded) ? ' 含关联副本 ' + d.cascaded + ' 个' : '';
           toast('已删除 ' + ((d && typeof d.deleted === 'number') ? d.deleted : ids.length) + ' 个会话' + extra, false, root);
           if (okBtn.onclick === submit) showSessModal(false);
-          loadSessions();
+          // 先从本地快照摘掉刚删的行，立刻重画，不等网络往返；随后强制重拉一次，
+          // 防止在途静默轮询的旧响应把幽灵行写回来。
+          if (typeof sessionsState !== 'undefined' && sessionsState && Array.isArray(sessionsState.list)) {
+            var removedSet = Object.create(null);
+            ids.forEach(function (id) { removedSet[String(id)] = true; });
+            sessionsState.list = sessionsState.list.filter(function (s) { return !removedSet[String(s && s.id)]; });
+            ids.forEach(function (id) { delete sessionsState.selected[id]; });
+            if (typeof renderSessions === 'function') renderSessions();
+            if (typeof updateSessCount === 'function') updateSessCount();
+          }
+          loadSessions({ silent: true, force: true });
         }).catch(function (error) {
           toast('删除失败: ' + deleteFailureText(error), true, root);
           if (okBtn.onclick === submit) loadDeletePreview();
@@ -33684,7 +36560,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 写的是各自的 scripts/<fileBase>.ico 与任务栏 HICON。曾经和毛玻璃机器人共用
       // avatarLibrary，CodeDaddy 整卡消失，后端 /api/avatar-icon 却一直返回 200。
       var hasProgramIcon = CAPS.programIcon !== false;
-      // 毛玻璃只是悬浮机器人的一种外观，走 CAPS.glassRobot。
+      // 毛玻璃只是悬浮机器人的一种外观，走 CAPS.glassRobot；独立应用机器人窗口被轮廓裁剪不提供毛玻璃。
       var hasGlassRobot = CAPS.glassRobot !== false;
       // 壁纸层的差异走能力开关（profiles.js 的 differences.themeWallpaper），不复用主题开关：
       // CodeDaddy 跟宿主主题，没有壁纸，所以壁纸卡与低负载说明都要少提这一项。
@@ -33708,12 +36584,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-theme-seg wbs-robot-seg" role="radiogroup" aria-label="机器人外观">' +
         '<label class="wbs-theme-opt wbs-robot-option" title="白底黑眼"><input type="radio" name="wbs-robot-style" value="white"><span>白色</span></label>' +
         '<label class="wbs-theme-opt wbs-robot-option" title="黑底白眼"><input type="radio" name="wbs-robot-style" value="black"><span>黑色</span></label>' +
-        (hasGlassRobot ? '<label class="wbs-theme-opt wbs-robot-option" title="毛玻璃底与镂空眼睛"><input type="radio" name="wbs-robot-style" value="glass"><span>毛玻璃</span></label>' : '') +
+        (hasGlassRobot && !WDD_STANDALONE ? '<label class="wbs-theme-opt wbs-robot-option" title="毛玻璃底与镂空眼睛"><input type="radio" name="wbs-robot-style" value="glass"><span>毛玻璃</span></label>' : '') +
         '</div>' +
         '<div class="wbs-ask-row">' +
         '<label class="wbs-ask-label" for="wbs-fab-auto-dock">自动贴边<span class="wbs-ask-hint">闲置 5 秒后收起 鼠标靠近即展开</span></label>' +
         '<label class="wbs-switch"><input type="checkbox" id="wbs-fab-auto-dock"><span class="wbs-switch-slider"></span></label>' +
-        '</div></div>';
+        '</div>' + '</div>';
       // 主题外观分两组：上排选深浅模式，下排选配色方案（经典 + 六套）。
       // 每套配色都有浅色/深色版本，跟随上排所选模式切换；毛玻璃只配经典配色。
       function themeModeOption(value, label, title) {
@@ -33850,9 +36726,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '</div>';
       themePane.innerHTML = avatarCard + fabCard + themeCard + wallpaperCard + usageCard + messageUsageCard + panelCard + liteCard;
       if (WDD_STANDALONE) {
-        // 独立应用没有宿主页面：悬浮机器人外观 文字阴影 daddy小窗 会话指标依赖宿主注入 对应设置卡移除；
-        // 壁纸卡保留 由独立窗口背景层直接应用所选壁纸与蒙版模糊设置
-        Array.prototype.forEach.call(themePane.querySelectorAll('.wbs-fab-settings, #wbs-text-shadow-card, .wbs-usage-card, .wbs-message-usage-card'), function (card) {
+        // 独立应用没有宿主页面：文字阴影 daddy小窗 会话指标依赖宿主注入 对应设置卡移除；
+        // 壁纸卡保留 由独立窗口背景层直接应用所选壁纸与蒙版模糊设置 悬浮机器人外观卡保留 由独立窗口机器人直接应用
+        Array.prototype.forEach.call(themePane.querySelectorAll('#wbs-text-shadow-card, .wbs-usage-card, .wbs-message-usage-card'), function (card) {
           card.remove();
         });
       }
@@ -34256,7 +37132,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             '<label class="wbs-pcard-title" for="wbs-usage-analytics">匿名使用统计</label>' +
             '<label class="wbs-switch wbs-telemetry-switch"><input type="checkbox" id="wbs-usage-analytics" aria-label="匿名使用统计" aria-describedby="wbs-usage-analytics-help" disabled><span class="wbs-switch-slider"></span></label>' +
           '</div>' +
-          '<div class="wbs-pcard-sub" id="wbs-usage-analytics-help">统计匿名安装标识 产品 版本 系统 语言与主题 每日活跃 页签点击与功能使用次数</div>' +
+          '<div class="wbs-pcard-sub" id="wbs-usage-analytics-help">统计匿名安装标识 产品 版本 系统 每日活跃 功能使用次数</div>' +
           '<div class="wbs-pcard-sub">仅用于后续功能优化优先级与开发优先级</div>' +
           '<div class="wbs-pcard-sub" id="wbs-usage-analytics-status" role="status" aria-live="polite">正在读取设置</div>' +
         '</div>' +
@@ -34825,16 +37701,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
     }
 
-    // 新版本首次启动的统计告知：每个版本只提示一次，确认状态由守护进程写进数据目录，
-    // 覆盖安装与换窗口后都不会重复提示。弹窗只保留统计用途一句说明。
+    // 首次安装的统计告知：确认状态由守护进程写进数据目录，后续更新版本不再提示。
+    // 弹窗只保留统计用途一句说明。
     function showTelemetryNoticeOnce() {
       api('/api/telemetry-settings').then(function (data) {
-        if (!data || !data.appVersion) return;
-        if (String(data.noticeVersion || '') === String(data.appVersion)) return;
+        if (!data || !data.noticePending) return;
         var acknowledge = function () {
           return api('/api/telemetry-notice', {
             method: 'POST', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ version: data.appVersion }),
+            body: '{}',
           }).catch(function () {});
         };
         var enabled = data.enabled !== false;
@@ -35885,8 +38760,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       var dockSwitch = themePane.querySelector('#wbs-fab-auto-dock');
       if (dockSwitch) {
-        dockSwitch.checked = fabQuietMode.isEnabled();
-        dockSwitch.addEventListener('change', function () { fabQuietMode.setEnabled(this.checked); });
+        if (WDD_STANDALONE && typeof window.wddWindowAction === 'function' && typeof window.wddSetRobotAutoDock === 'function') {
+          // 独立应用的自动贴边由启动器实现：松手吸附宿主窗口边缘 闲置收成窄条 开关状态由启动器保存
+          window.wddWindowAction('state').then(function (r) {
+            if (r && typeof r.autoDock === 'boolean') dockSwitch.checked = r.autoDock;
+            if (r && (r.style === 'black' || r.style === 'white') && typeof window.wddSetRobotStyle === 'function') window.wddSetRobotStyle(r.style);
+          }).catch(function () {});
+          dockSwitch.addEventListener('change', function () { window.wddSetRobotAutoDock(this.checked); });
+        } else {
+          dockSwitch.checked = fabQuietMode.isEnabled();
+          dockSwitch.addEventListener('change', function () { fabQuietMode.setEnabled(this.checked); });
+        }
       }
       var liteSwitch = themePane.querySelector('#wbs-lite-mode');
       if (liteSwitch) {
@@ -42578,7 +45462,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               try { sessionStorage.setItem(SEARCH_OPEN_KEY, JSON.stringify({ id: pendingPoolSession, at: Date.now() })); } catch (_) {}
             }
           }
-          api('/api/switch', {
+          requestWithPoolProgress('/api/switch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -43048,6 +45932,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!alive || !state.open) return;
         var uid = String((current && current.uid) || '');
         var known = state.current && state.current.uid ? String(state.current.uid) : '';
+        if (typeof syncSessionsRevision === 'function') syncSessionsRevision(current && current.sessionRevision);
         if (uid === known) return;
         if (typeof refreshSessionsSilently === 'function') refreshSessionsSilently();
         refresh();
@@ -45368,6 +48253,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-sess-sync-error[hidden]{display:none!important}',
     '.wbs-sess-sync-error .wbs-sess-bbtn{width:auto;justify-content:center}',
     // 共享池未完成的提示行：占满一行、紧贴档位，恢复入口就在这句话右边。
+    '.wbs-pool-progress{position:fixed;z-index:2147483647;bottom:24px;left:50%;transform:translateX(-50%);width:min(360px,calc(100vw - 48px));box-sizing:border-box;padding:14px 18px;pointer-events:none;font-size:13px;line-height:1.6;color:var(--wb-color-text-primary,#222);background:var(--wb-bg-popover,#fff);border:1px solid var(--wb-border-default,#ddd);border-radius:12px;box-shadow:0 6px 24px #0002}',
+    '.wbs-pool-progress progress{display:block;width:100%;height:8px;margin:6px 0;accent-color:var(--wb-accent-blue,#3478db)}',
     '.wbs-sess-pool-notice{display:flex;align-items:center;gap:8px;padding:6px 12px 0;font-size:12px;line-height:1.5;color:var(--wb-color-text-secondary,#666)}',
     '.wbs-sess-pool-notice[hidden]{display:none!important}',
     '.wbs-sess-pool-notice-text{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}',
@@ -45855,41 +48742,379 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     'html.cb-dark .wbs-session-copy-notice,html[data-theme="dark"] .wbs-session-copy-notice,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-notice{border-color:var(--wb-border-default,rgba(255,255,255,.16));background:var(--wb-bg-popover,#25262a);color:var(--wb-color-text-primary,#f2f3f5);box-shadow:0 14px 38px rgba(0,0,0,.42)}html.cb-dark .wbs-session-copy-track,html[data-theme="dark"] .wbs-session-copy-track,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-track{background:var(--wb-bg-tertiary,#34363b)}html.cb-dark .wbs-session-copy-route,html[data-theme="dark"] .wbs-session-copy-route,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-route,html.cb-dark .wbs-session-copy-status,html[data-theme="dark"] .wbs-session-copy-status,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-status{color:var(--wb-color-text-secondary,#b9bdc7)}html.cb-dark .wbs-session-copy-notice.is-conflict .wbs-session-copy-status,html[data-theme="dark"] .wbs-session-copy-notice.is-conflict .wbs-session-copy-status,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-notice.is-conflict .wbs-session-copy-status{color:#e4b36a}',
     'html.cb-dark .wbs-session-copy-summary,html[data-theme="dark"] .wbs-session-copy-summary,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-summary,html.cb-dark .wbs-session-copy-detail-label,html[data-theme="dark"] .wbs-session-copy-detail-label,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-detail-label{color:var(--wb-color-text-primary,#f2f3f5)}html.cb-dark .wbs-session-copy-summary-group.is-copied .wbs-session-copy-summary-label,html[data-theme="dark"] .wbs-session-copy-summary-group.is-copied .wbs-session-copy-summary-label,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-summary-group.is-copied .wbs-session-copy-summary-label{background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 23%,transparent);color:var(--wb-button-primary-bg,#1f1f1f)}html.cb-dark .wbs-session-copy-summary-group.is-failed .wbs-session-copy-summary-label,html[data-theme="dark"] .wbs-session-copy-summary-group.is-failed .wbs-session-copy-summary-label,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-summary-group.is-failed .wbs-session-copy-summary-label{background:color-mix(in srgb,#c77a17 23%,transparent);color:#e4b36a}html.cb-dark .wbs-session-copy-summary-line.is-copied,html[data-theme="dark"] .wbs-session-copy-summary-line.is-copied,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-summary-line.is-copied{color:var(--wb-button-primary-bg,#1f1f1f)}html.cb-dark .wbs-session-copy-summary-line.is-failed,html[data-theme="dark"] .wbs-session-copy-summary-line.is-failed,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-summary-line.is-failed{color:#e4b36a}html.cb-dark .wbs-session-copy-details,html[data-theme="dark"] .wbs-session-copy-details,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-details{background:var(--wb-bg-popover,#25262a);color:var(--wb-color-text-primary,#f2f3f5)}html.cb-dark .wbs-session-copy-detail-list,html[data-theme="dark"] .wbs-session-copy-detail-list,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-detail-list{border-color:var(--wb-border-default,rgba(255,255,255,.16));background:var(--wb-bg-secondary,#202126)}html.cb-dark .wbs-session-copy-detail-row,html[data-theme="dark"] .wbs-session-copy-detail-row,body[data-vscode-theme-name*="dark" i] .wbs-session-copy-detail-row{border-color:var(--wb-border-default,rgba(255,255,255,.12))}',
     '@media(max-width:460px){.wbs-session-copy-notice{min-height:104px;padding:11px 12px 10px}.wbs-session-copy-route{margin-left:29px;margin-right:24px}.wbs-session-copy-status{font-size:12px}.wbs-session-copy-detail-row{grid-template-columns:52px minmax(0,1fr);gap:5px}.wbs-session-copy-detail-row.is-copied{grid-template-columns:52px minmax(0,1fr) auto}.wbs-session-copy-detail-note{grid-column:2;font-size:12px;line-height:1.5}}',
-    '.wbs-usage-modal-mask{position:fixed!important;inset:0!important;z-index:2147483647!important;box-sizing:border-box;padding:24px;border-radius:0!important;background:rgba(15,18,24,.36)}',
-    '.wbs-token-stats-modal{width:min(980px,calc(100vw - 48px));max-width:calc(100vw - 48px);height:min(84vh,800px);max-height:calc(100vh - 48px);display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--wb-border-default,rgba(20,24,32,.14));border-radius:16px;padding:0;box-shadow:0 24px 80px rgba(15,18,24,.22)}',
-    '.wbs-usage-header{position:sticky;top:0;z-index:4;flex-shrink:0;padding:20px 22px 0;border-bottom:1px solid var(--wb-border-subtle,#eee);background:color-mix(in srgb,var(--wb-bg-popover,#fff) 94%,transparent)}.wbs-usage-scroll{min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;flex:1;padding:8px 22px 22px}.wbs-usage-dashboard{scrollbar-width:none}.wbs-usage-dashboard::-webkit-scrollbar{display:none}.wbs-token-stats-modal>.wbs-modal-actions{flex-shrink:0;padding:13px 22px;border-top:1px solid var(--wb-border-subtle,#eee);background:var(--wb-bg-popover,#fff)}.wbs-token-stats-modal .wbs-token-model-scroll{overflow:visible}.wbs-token-stats-modal .wbs-token-model-scroll:after{display:none}.wbs-credit-query-content{position:relative;min-height:430px}',
-    '.wbs-token-stats-head{display:flex;align-items:center;justify-content:space-between;gap:10px}',
-    '.wbs-usage-refresh{flex:0 0 auto}',
-    '.wbs-usage-refresh:hover:not(:disabled){background:var(--wb-bg-tertiary,#e6e8ec);color:var(--wb-color-text-primary,#1f1f1f)}',
-    '.wbs-usage-refresh:focus-visible{outline:2px solid currentColor;outline-offset:2px}',
-    '.wbs-token-source-note{margin:0 0 12px;font-size:12px;line-height:1.6;color:var(--wb-icon-secondary,#667085);overflow-wrap:anywhere;text-wrap:pretty}',
-    '.wbs-usage-tabs{display:flex;gap:18px;margin:13px 0 0;border-bottom:1px solid var(--wb-border-subtle,#eee)}.wbs-usage-tabs button{border:0;border-bottom:2px solid transparent;background:transparent;color:var(--wb-icon-secondary,#667085);padding:7px 2px 9px;font:inherit;font-size:12px;cursor:pointer;transition:color .15s,border-color .15s}.wbs-usage-tabs button.active{border-bottom-color:var(--wb-color-text-primary,#1f1f1f);color:var(--wb-color-text-primary,#1f1f1f);font-weight:700}.wbs-credit-stats-note{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0;color:var(--wb-icon-secondary,#667085);font-size:12px;line-height:1.5;overflow-wrap:anywhere;text-wrap:pretty}.wbs-credit-sync{height:26px;padding:0 9px;border:1px solid var(--wb-border-default,#e2e4e8);border-radius:7px;background:var(--wb-bg-tertiary,#f5f6f8);color:var(--wb-color-text-primary,#1f1f1f);font:inherit;font-size:11px;cursor:pointer}.wbs-credit-sync:disabled{opacity:.6;cursor:wait}.wbs-credit-stats-body{min-height:240px}',
-    '.wbs-usage-period{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:16px 0 12px;color:var(--wb-color-text-secondary,#667085);font-size:11px}.wbs-usage-segment{display:inline-flex;align-items:center;gap:2px;max-width:100%;padding:3px;border:1px solid var(--wb-border-subtle,#eee);border-radius:9px;background:var(--wb-bg-tertiary,#f5f6f8)}.wbs-usage-segment button{min-width:55px;height:27px;padding:0 9px;border:0;border-radius:6px;background:transparent;color:var(--wb-color-text-secondary,#667085);font:inherit;font-size:11px;cursor:pointer;white-space:nowrap}.wbs-usage-segment button.active{background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,.1)}.wbs-usage-segment button:disabled{opacity:.55;cursor:wait}.wbs-usage-segment button:focus-visible,.wbs-trend-legend button:focus-visible{outline:2px solid var(--wbs-primary);outline-offset:2px}',
-    // 分组统计（按账号/按模型）：总览沿用主题色，其余序列改用互不相同的色相，
-    // 每个色相在浅色/深色主题各有一份定义（--wbs-series-*），避免同色明度梯变难以区分。
-    '.wbs-trend-panel,.wbs-usage-pie-section,.wbs-usage-stack-section{--wbs-chart-base:var(--wbs-credit-theme-color,var(--wbs-primary));--wbs-trend-series-1:var(--wbs-chart-base);--wbs-trend-series-2:var(--wbs-series-2);--wbs-trend-series-3:var(--wbs-series-3);--wbs-trend-series-4:var(--wbs-series-4);--wbs-trend-series-5:var(--wbs-series-5);--wbs-trend-series-6:var(--wbs-series-6);--wbs-trend-series-7:var(--wbs-series-7);--wbs-trend-series-8:var(--wbs-series-8);--wbs-trend-series-9:var(--wbs-series-9);--wbs-trend-series-10:var(--wbs-series-10);--wbs-trend-series-11:var(--wbs-series-11);--wbs-trend-series-12:var(--wbs-series-12)}',
-    '.wbs-trend-controls{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:9px}.wbs-trend-modes{flex-shrink:0}.wbs-trend-modes button{min-width:48px}.wbs-trend-legend{display:flex;align-items:center;gap:6px;flex:1;flex-wrap:wrap;min-width:140px;max-height:74px;overflow-y:auto;scrollbar-width:none}.wbs-trend-legend::-webkit-scrollbar{display:none}.wbs-trend-legend button{display:inline-flex;align-items:center;gap:6px;max-width:165px;height:27px;padding:0 8px;border:1px solid var(--wb-border-subtle,#eee);border-radius:6px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-secondary,#667085);font:inherit;font-size:11px;cursor:pointer;opacity:.55}.wbs-trend-legend button.active{opacity:1;color:var(--wb-color-text-primary,#1f1f1f)}.wbs-trend-legend button i{flex:none;width:8px;height:8px;border-radius:50%;background:var(--wbs-series-color);color:var(--wbs-series-color)}.wbs-trend-legend button span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wbs-trend-no-series{font-size:11px;color:var(--wb-color-text-secondary,#667085)}',
-    '.wbs-token-stats-actions{display:flex;justify-content:flex-end;gap:7px;margin:2px 0 12px}.wbs-token-stats-actions button{height:30px;padding:0 14px;border-radius:7px;font:inherit;font-size:11px;cursor:pointer}.wbs-token-stats-search{border:1px solid var(--wb-button-primary-bg,#1f1f1f);background:var(--wb-button-primary-bg,#1f1f1f);color:var(--wb-button-primary-fg,#fff)}.wbs-token-stats-reset{border:1px solid var(--wb-border-default,#e2e4e8);background:var(--wb-bg-tertiary,#f5f6f8);color:var(--wb-color-text-secondary,#667085)}.wbs-token-stats-actions button:disabled{opacity:.55;cursor:wait}',
-    '.wbs-token-stats-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}',
-    '.wbs-token-stats-grid>div{position:relative;display:flex;min-width:0;overflow:hidden;flex-direction:column;gap:6px;padding:14px 12px 13px;border:1px solid var(--wb-border-subtle,#eee);border-radius:9px;background:var(--wb-bg-popover,#fff)}',
-    '.wbs-token-stats-grid span{font-size:10px;color:var(--wb-icon-secondary,#667085)}',
-    '.wbs-token-stats-grid strong{font-size:14px;line-height:1.25;color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums}.wbs-usage-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;align-items:start}',
-    '.wbs-usage-pie{display:grid;grid-template-columns:116px minmax(0,1fr);gap:14px;align-items:start;min-width:0}.wbs-pie-plot{width:116px;height:116px;margin-top:4px}.wbs-pie-plot svg{display:block;width:100%;height:100%;overflow:visible}.wbs-pie-slice{fill:var(--wbs-pie-color);stroke:var(--wb-bg-popover);stroke-width:1.5;outline:none;transition:opacity .12s,filter .12s}.has-pie-preview .wbs-pie-slice:not(.is-preview){opacity:.35}.wbs-pie-slice.is-preview,.wbs-pie-slice:focus-visible{fill:var(--wbs-pie-color);filter:drop-shadow(0 2px 3px rgba(0,0,0,.12))}.wbs-pie-subtitle{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px;margin:-5px 0 12px;color:var(--wb-color-text-secondary);font-size:12px;line-height:1.5}.wbs-pie-subtitle strong{font-size:12px;font-weight:600;color:var(--wb-color-text-primary);font-variant-numeric:tabular-nums}.wbs-pie-tooltip{position:fixed;z-index:20;max-width:min(260px,calc(100vw - 24px));padding:9px 11px;border:1px solid var(--wb-border-subtle);border-radius:8px;background:var(--wb-bg-popover);color:var(--wb-color-text-primary);box-shadow:0 4px 16px rgba(0,0,0,.12);pointer-events:none;font-size:12px;line-height:1.6;overflow-wrap:anywhere}.wbs-pie-tooltip[hidden]{display:none}.wbs-pie-tooltip strong{font-weight:600}.wbs-pie-tooltip [data-pie-tip-detail]{color:var(--wb-color-text-secondary)}',
-    '.wbs-pie-legend{min-width:0;overflow:visible}.wbs-pie-row{display:grid;grid-template-columns:8px minmax(0,1fr) auto 40px;gap:6px;align-items:center;min-height:33px;border-bottom:0;font-size:11px;color:var(--wb-color-text-primary)}.wbs-pie-row>i{width:7px;height:7px;border-radius:50%}.wbs-pie-name{min-width:0;overflow-wrap:anywhere;line-height:1.4}.wbs-pie-name small{display:block;font-size:10px;color:var(--wb-color-text-secondary);font-weight:400}.wbs-pie-row>b{font-weight:600;font-variant-numeric:tabular-nums}.wbs-pie-percent{text-align:right;color:var(--wb-color-text-secondary);font-variant-numeric:tabular-nums}.wbs-pie-other>summary{cursor:pointer;list-style:none}.wbs-pie-other>summary::-webkit-details-marker{display:none}.wbs-pie-other>summary .wbs-pie-name:before{content:"▸ ";color:var(--wb-icon-secondary)}.wbs-pie-other[open]>summary .wbs-pie-name:before{content:"▾ "}.wbs-pie-other>summary:hover{background:var(--wb-bg-hover)}.wbs-pie-other>summary:focus-visible{outline:2px solid var(--wb-accent-blue);outline-offset:-2px}.wbs-pie-details{padding-left:10px}',
-    '.wbs-pie-row.is-preview{background:var(--wb-bg-hover);border-radius:5px}.wbs-pie-row{padding:3px 4px;box-sizing:border-box}@media(max-width:900px) and (min-width:701px),(max-width:420px){.wbs-usage-pie{grid-template-columns:90px minmax(0,1fr);gap:8px}.wbs-pie-plot{width:90px;height:90px}.wbs-pie-row{grid-template-columns:6px minmax(0,1fr) auto;gap:4px}.wbs-pie-percent{grid-column:3;font-size:10px}.wbs-pie-row>b{align-self:end}.wbs-pie-name{grid-row:span 2}}',
-    '.wbs-token-stats-section{margin-top:20px;border-top:1px solid var(--wb-border-subtle,#eee);padding-top:14px}.wbs-token-stats-section-title{font-size:12px;font-weight:700;color:var(--wb-color-text-primary,#1f1f1f);margin-bottom:11px}',
-    '.wbs-token-stats-chart{display:block;height:176px;overflow-x:auto;overflow-y:hidden;padding:5px 12px;border:1px solid var(--wb-border-subtle,#eee);border-radius:10px;background:var(--wb-bg-secondary,#fafafa);scrollbar-width:none}.wbs-token-stats-chart::-webkit-scrollbar{display:none}.wbs-usage-trend-canvas{display:block;height:166px}.wbs-usage-trend-canvas:focus-visible{outline:2px solid var(--wb-color-text-primary);outline-offset:-3px;border-radius:5px}.wbs-usage-trend-tooltip{width:max-content;min-width:104px;max-width:min(320px,calc(100vw - 20px));display:flex;flex-direction:column;gap:6px;padding:8px 11px;font-size:11px;line-height:1.35;pointer-events:none;white-space:nowrap}.wbs-usage-trend-tooltip[hidden]{display:none}.wbs-usage-trend-tooltip span{color:var(--wb-color-text-secondary,#5f6368)}.wbs-usage-trend-tooltip [data-trend-values]{display:flex;flex-direction:column;gap:3px}.wbs-usage-trend-tooltip [data-trend-values]>div{display:flex;justify-content:space-between;gap:18px}.wbs-usage-trend-tooltip [data-trend-values] span{max-width:180px;overflow:hidden;text-overflow:ellipsis}.wbs-usage-trend-tooltip strong{font-size:12px;font-variant-numeric:tabular-nums}',
-    '.wbs-stack-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:9px}.wbs-stack-grains{flex:none}.wbs-stack-grains button{min-width:46px}.wbs-stack-legend{display:flex;align-items:center;gap:6px;flex:1;flex-wrap:wrap;min-width:120px;max-height:56px;overflow-y:auto;scrollbar-width:none}.wbs-stack-legend::-webkit-scrollbar{display:none}.wbs-stack-chip{display:inline-flex;align-items:center;gap:6px;max-width:158px;height:24px;padding:0 8px;border:1px solid var(--wb-border-subtle,#eee);border-radius:6px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-secondary,#667085);font-size:11px}.wbs-stack-chip i{flex:none;width:8px;height:8px;border-radius:2px;background:var(--wbs-series-color);color:var(--wbs-series-color)}.wbs-stack-chip span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wbs-usage-stack-canvas{display:block;height:166px}.wbs-usage-stack-canvas[hidden]{display:none}.wbs-stack-empty{display:flex;align-items:center;justify-content:center;min-height:166px}.wbs-stack-empty[hidden]{display:none}',
-    '.wbs-heatmap-layout{display:flex;align-items:flex-start;gap:20px;flex-wrap:wrap}.wbs-heatmap-weeks{display:flex;gap:3px;min-width:0;max-width:100%;overflow-x:auto;padding:2px 0;scrollbar-width:none}.wbs-heatmap-weeks::-webkit-scrollbar{display:none}.wbs-heatmap-week{display:flex;flex-direction:column;gap:3px}.wbs-heatmap-cell{flex:none;width:13px;height:13px;border-radius:3px;background:rgba(127,127,127,.18)}.wbs-heatmap-cell.is-blank{background:transparent}.wbs-heatmap-cell[data-heat-level="1"]{background:rgba(var(--wbs-primary-rgb,34,197,94),.18)}.wbs-heatmap-cell[data-heat-level="2"]{background:rgba(var(--wbs-primary-rgb,34,197,94),.38)}.wbs-heatmap-cell[data-heat-level="3"]{background:rgba(var(--wbs-primary-rgb,34,197,94),.62)}.wbs-heatmap-cell[data-heat-level="4"]{background:rgba(var(--wbs-primary-rgb,34,197,94),1)}.wbs-heatmap-cell[data-heat-level]:hover{outline:1.5px solid var(--wb-color-text-primary,#1f1f1f);outline-offset:1px}.wbs-heatmap-summary{display:flex;flex-direction:column;gap:8px;min-width:156px;font-size:11px;color:var(--wb-color-text-secondary,#667085)}.wbs-heatmap-summary>div{display:flex;justify-content:space-between;gap:16px}.wbs-heatmap-summary strong{font-weight:600;color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums;text-align:right}',
-    '.wbs-heat-title{flex:1 1 auto;margin:0}',
-    '.wbs-heat-ranges button,.wbs-heat-grains button{min-width:52px}',
-    '.wbs-heatmap-weekcells{display:flex;flex-wrap:wrap;gap:3px;min-width:0;max-width:100%}',
-    '.wbs-heatmap-weekcell{flex:none}',
-    '.wbs-token-model-scroll{position:relative;overflow:visible}.wbs-token-model-scroll:after{display:none}.wbs-token-stats-table{display:flex;flex-direction:column}.wbs-token-stats-table>div{display:grid;grid-template-columns:minmax(0,1fr) 88px 58px;gap:8px;align-items:center;min-height:30px;border-bottom:1px solid var(--wb-border-subtle,#eee);font-size:11px;color:var(--wb-color-text-secondary,#667085)}.wbs-token-stats-table>div:last-child{border-bottom:0}.wbs-token-stats-table span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wbs-token-stats-table b{color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums;text-align:right}.wbs-token-stats-table em{font-style:normal;color:var(--wb-icon-tertiary,#8a8f98);text-align:right}',
-    '.wbs-token-stats-loading{min-height:410px;display:flex;align-items:center;justify-content:center;color:var(--wb-icon-secondary,#667085);font-size:12px}.wbs-token-stats-content{position:relative;min-height:410px}.wbs-token-stats-body{min-height:410px}.wbs-token-stats-overlay{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;border-radius:9px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 38%,transparent);color:var(--wb-icon-secondary,#667085)}.wbs-token-stats-overlay[hidden],.wbs-token-stats-overlay span[hidden]{display:none!important}.wbs-token-stats-spinner{display:flex;flex-direction:column;align-items:center;gap:10px;color:var(--wb-icon-secondary,#667085);font-size:11px}.wbs-token-stats-spinner svg{width:24px;height:24px;animation:wbs-token-spin .8s linear infinite;color:var(--wb-icon-secondary,#667085)}.wbs-token-stats-spinner circle{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-dasharray:36 22}@keyframes wbs-token-spin{to{transform:rotate(360deg)}}.wbs-token-stats-empty{font-size:12px;line-height:1.6;color:var(--wb-color-text-secondary,#666)}.wbs-token-empty-trend{margin:auto;text-align:center}.wbs-token-empty-model{display:flex!important;align-items:center;justify-content:center;min-height:150px;text-align:center}.wbs-token-model-scroll.no-overflow:has(.wbs-token-empty-model){max-height:none}',
-    'html.cb-dark #wbs-token-stats-modal,html[data-theme="dark"] #wbs-token-stats-modal,body[data-vscode-theme-name*="dark" i] #wbs-token-stats-modal{color-scheme:dark;background:rgba(0,0,0,.56)}#wbs-token-stats-modal .wbs-token-stats-modal{box-sizing:border-box}.wbs-token-stats-modal{position:relative}.wbs-credit-stats-toolbar{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;font-size:11px;color:var(--wb-icon-secondary,#667085)}.wbs-token-stats-grid.wbs-credit-stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.wbs-credit-chart{height:176px}.wbs-credit-sync{height:auto;min-height:28px;white-space:normal}.wbs-credit-sync-overlay{position:absolute;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:16px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 84%,transparent);border-radius:inherit;pointer-events:auto}.wbs-credit-sync-overlay[hidden],[data-credit-result][hidden],[data-usage-pane][hidden]{display:none!important}.wbs-credit-sync-progress{display:flex;flex-direction:column;align-items:stretch;gap:12px;width:min(100%,340px);font-size:12px;line-height:1.6;overflow-wrap:anywhere;color:var(--wb-color-text-primary,#1f1f1f)}.wbs-credit-sync-progress>span{color:var(--wb-icon-secondary,#667085)}.wbs-credit-sync-progress progress{width:100%;height:8px;accent-color:var(--wb-button-primary-bg,#1f1f1f)}.wbs-credit-sync-progress button{align-self:center}.wbs-usage-tabs button:focus-visible,.wbs-credit-sync:focus-visible{outline:2px solid var(--wb-color-text-primary,#1f1f1f);outline-offset:2px}',
-    '@media(max-width:700px){.wbs-usage-modal-mask{padding:12px}.wbs-usage-columns{grid-template-columns:1fr}.wbs-token-stats-modal{width:calc(100vw - 24px);max-width:calc(100vw - 24px);height:calc(100vh - 24px);max-height:calc(100vh - 24px)}.wbs-token-stats-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}',
-    '@media(max-width:620px){.wbs-usage-header{padding:14px 14px 0}.wbs-usage-scroll{padding:4px 14px 14px}.wbs-token-stats-modal>.wbs-modal-actions{padding:10px 14px}.wbs-trend-controls{flex-direction:column}.wbs-trend-legend{width:100%;flex:none}.wbs-usage-segment button{min-width:0}}',
+    '#wbs-token-stats-modal{color-scheme:light;--us-accent:#d97757;--us-accent-ink:#b55333;--us-accent-soft:color-mix(in srgb,var(--us-accent) 12%,transparent);--us-accent-btn-bg:#cf6844;--us-accent-btn-fg:#ffffff;--us-series-1:#d97757;--us-series-2:#5b8ec4;--us-series-3:#7e9c5a;--us-series-4:#a380b3;--us-series-5:#d1a14e;--us-series-6:#4ca69e;--us-series-7:#c97585;--us-series-8:#8f8a80;--us-series-9:#3f6b8f;--us-series-10:#b87d3d;--us-series-11:#6e8e78;--us-series-12:#9b7f66;--us-other:#a6a29b;--us-bg:#f4f5f7;--us-card:#ffffff;--us-border:color-mix(in srgb,var(--wb-color-text-primary,#1f2328) 9%,transparent);--us-border-strong:color-mix(in srgb,var(--wb-color-text-primary,#1f2328) 16%,transparent);--us-track:color-mix(in srgb,var(--wb-color-text-primary,#1f2328) 7%,transparent);--us-segment-bg:color-mix(in srgb,var(--wb-color-text-primary,#1f2328) 5%,transparent);--us-segment-active:#ffffff;--us-text-1:var(--wb-color-text-primary,#1f2328);--us-text-2:color-mix(in srgb,var(--wb-color-text-primary,#1f2328) 68%,transparent);--us-text-3:color-mix(in srgb,var(--wb-color-text-primary,#1f2328) 58%,transparent);--us-grid:color-mix(in srgb,var(--wb-color-text-primary,#1f2328) 10%,transparent);--us-axis-line:color-mix(in srgb,var(--wb-color-text-primary,#1f2328) 16%,transparent);--us-crosshair:color-mix(in srgb,var(--wb-color-text-primary,#1f2328) 32%,transparent);--us-hover-bg:color-mix(in srgb,var(--wb-color-text-primary,#1f2328) 5%,transparent);--us-shadow:0 1px 2px rgba(15,23,42,.04),0 1px 3px rgba(15,23,42,.03);--us-tip-bg:rgba(255,255,255,.98)}',
+    '#wbs-token-stats-modal.wbs-us-dark,html[data-theme="dark"] #wbs-token-stats-modal,html.cb-dark #wbs-token-stats-modal,body[data-vscode-theme-name*="dark" i] #wbs-token-stats-modal{color-scheme:dark;--us-accent:#e99777;--us-accent-ink:#f0a488;--us-accent-soft:color-mix(in srgb,var(--us-accent) 16%,transparent);--us-accent-btn-bg:#e99777;--us-accent-btn-fg:#23140d;--us-series-1:#e99777;--us-series-2:#7fa8d4;--us-series-3:#9db58a;--us-series-4:#c59bbd;--us-series-5:#d8b56d;--us-series-6:#72c2ba;--us-series-7:#de98a5;--us-series-8:#b3aea4;--us-series-9:#8ab4dc;--us-series-10:#d19a5b;--us-series-11:#89b098;--us-series-12:#bda58c;--us-other:#7d7a74;--us-bg:color-mix(in srgb,var(--wb-bg-primary,#121214) 94%,#000000);--us-card:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 5%,var(--wb-bg-primary,#121214));--us-border:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 9%,transparent);--us-border-strong:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 16%,transparent);--us-track:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 8%,transparent);--us-segment-bg:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 6%,transparent);--us-segment-active:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 13%,transparent);--us-text-1:var(--wb-color-text-primary,#f2f3f5);--us-text-2:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 72%,transparent);--us-text-3:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 56%,transparent);--us-grid:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 8%,transparent);--us-axis-line:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 14%,transparent);--us-crosshair:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 34%,transparent);--us-hover-bg:color-mix(in srgb,var(--wb-color-text-primary,#f2f3f5) 6%,transparent);--us-shadow:none;--us-tip-bg:color-mix(in srgb,var(--wb-bg-popover,#1c1c1f) 97%,#000000)}',
+    '#wbs-token-stats-modal .wbs-usage-modal-mask{position:fixed!important;inset:0!important;z-index:2147483647!important;box-sizing:border-box;padding:20px;display:flex;align-items:center;justify-content:center;border-radius:0;background:rgba(15,18,24,.42);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--us-text-1)}',
+    '.wbs-modal-mask.wbs-usage-modal-mask{position:fixed!important;inset:0!important;z-index:2147483647!important;box-sizing:border-box;padding:20px;display:flex;align-items:center;justify-content:center;border-radius:0!important;background:rgba(15,18,24,.42)}',
+    '#wbs-token-stats-modal .wbs-token-stats-modal{position:relative;width:min(1280px,calc(100vw - 40px));max-width:calc(100vw - 40px);height:min(88vh,900px);max-height:calc(100vh - 40px);display:flex;flex-direction:column;overflow:hidden;box-sizing:border-box;padding:0;border:1px solid var(--us-border);border-radius:16px;background:var(--us-card);color:var(--us-text-1);box-shadow:0 24px 64px rgba(15,18,24,.22)}',
+    '#wbs-token-stats-modal .wbs-usage-header{flex-shrink:0;position:relative;z-index:5;padding:0;border-bottom:1px solid var(--us-border);background:var(--wb-bg-primary,#ffffff)}',
+    '#wbs-token-stats-modal .wbs-usage-header-inner{max-width:1360px;margin:0 auto;padding:14px 24px 12px;box-sizing:border-box}',
+    '#wbs-token-stats-modal .wbs-token-stats-head{display:flex;align-items:center;justify-content:space-between;gap:12px}',
+    '#wbs-token-stats-modal .wbs-usage-head-left{display:flex;align-items:center;gap:10px;min-width:0}',
+    '#wbs-token-stats-modal .wbs-modal-title{font-size:18px;font-weight:700;line-height:1.3;color:var(--us-text-1);letter-spacing:0}',
+    '#wbs-token-stats-modal .wbs-usage-back{flex:none;width:30px;height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--us-border);border-radius:8px;background:var(--us-card);color:var(--us-text-2);cursor:pointer;transition:background .15s,color .15s,border-color .15s}',
+    '#wbs-token-stats-modal .wbs-usage-back:hover{background:var(--us-hover-bg);color:var(--us-text-1);border-color:var(--us-border-strong)}',
+    '#wbs-token-stats-modal .wbs-usage-back:focus-visible{outline:2px solid var(--us-accent);outline-offset:2px}',
+    '#wbs-token-stats-modal .wbs-usage-back .us-icon-close{display:block}',
+    '#wbs-token-stats-modal .wbs-usage-back .us-icon-back{display:none}',
+    'body[data-wdd-standalone="1"] #wbs-token-stats-modal .wbs-usage-back .us-icon-close{display:none}',
+    'body[data-wdd-standalone="1"] #wbs-token-stats-modal .wbs-usage-back .us-icon-back{display:block}',
+    '#wbs-token-stats-modal .wbs-usage-head-actions{display:flex;align-items:center;gap:8px;flex:none}',
+    '#wbs-token-stats-modal .wbs-usage-export-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 11px;border:1px solid var(--us-border);border-radius:8px;background:var(--us-card);color:var(--us-text-1);font:inherit;font-size:12px;font-weight:600;cursor:pointer;transition:background .15s,border-color .15s,color .15s}',
+    '#wbs-token-stats-modal .wbs-usage-export-btn:hover:not(:disabled){border-color:var(--us-accent);background:var(--us-accent-soft);color:var(--us-accent-ink)}',
+    '#wbs-token-stats-modal .wbs-usage-export-btn:focus-visible{outline:2px solid var(--us-accent);outline-offset:2px}',
+    '#wbs-token-stats-modal .wbs-usage-refresh{width:30px;height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--us-border);border-radius:8px;background:var(--us-card);color:var(--us-text-2);cursor:pointer;transition:background .15s,color .15s}',
+    '#wbs-token-stats-modal .wbs-usage-refresh:hover:not(:disabled){background:var(--us-hover-bg);color:var(--us-text-1);border-color:var(--us-border-strong)}',
+    '#wbs-token-stats-modal .wbs-usage-refresh:focus-visible{outline:2px solid var(--us-accent);outline-offset:2px}',
+    '#wbs-token-stats-modal .wbs-usage-refresh:disabled{opacity:.5;cursor:wait}',
+    '#wbs-token-stats-modal .wbs-usage-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 12px;margin-top:12px}',
+    '#wbs-token-stats-modal .wbs-usage-tabs{display:inline-flex;align-items:center;gap:2px;margin:0;padding:3px;border:1px solid var(--us-border);border-radius:10px;background:var(--us-segment-bg)}',
+    '#wbs-token-stats-modal .wbs-usage-tabs button{min-width:62px;height:26px;padding:0 14px;border:0;border-radius:7px;background:transparent;color:var(--us-text-2);font:inherit;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background .15s,color .15s}',
+    '#wbs-token-stats-modal .wbs-usage-tabs button:hover:not(.active){color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-usage-tabs button.active{background:var(--us-segment-active);color:var(--us-text-1);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.1)}',
+    '#wbs-token-stats-modal .wbs-usage-tabs button:focus-visible{outline:2px solid var(--us-accent);outline-offset:2px}',
+    '#wbs-token-stats-modal .wbs-usage-periods,#wbs-token-stats-modal .wbs-usage-period{max-width:100%;margin:0}',
+    '#wbs-token-stats-modal [data-usage-period-group][hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-usage-segment{display:inline-flex;align-items:center;gap:2px;max-width:100%;padding:3px;border:1px solid var(--us-border);border-radius:10px;background:var(--us-segment-bg);box-sizing:border-box}',
+    '#wbs-token-stats-modal .wbs-usage-segment button{min-width:0;height:26px;padding:0 9px;border:0;border-radius:7px;background:transparent;color:var(--us-text-2);font:inherit;font-size:11px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background .15s,color .15s}',
+    '#wbs-token-stats-modal .wbs-usage-segment button:hover:not(.active):not(:disabled){color:var(--us-text-1);background:var(--us-hover-bg)}',
+    '#wbs-token-stats-modal .wbs-usage-segment button.active{background:var(--us-segment-active);color:var(--us-text-1);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.1)}',
+    '#wbs-token-stats-modal .wbs-usage-segment button:disabled{opacity:.5;cursor:wait}',
+    '#wbs-token-stats-modal .wbs-usage-segment button:focus-visible,.wbs-trend-legend button:focus-visible{outline:2px solid var(--us-accent);outline-offset:2px}',
+    '#wbs-token-stats-modal .wbs-usage-period .wbs-usage-segment{max-width:100%;overflow-x:auto;scrollbar-width:none}',
+    '#wbs-token-stats-modal .wbs-usage-period .wbs-usage-segment::-webkit-scrollbar{display:none}',
+    '#wbs-token-stats-modal .wbs-trend-modes button{min-width:46px}',
+    '#wbs-token-stats-modal .wbs-stack-grains button{min-width:44px}',
+    '#wbs-token-stats-modal .wbs-heat-grains button{min-width:44px}',
+    '#wbs-token-stats-modal .wbs-heat-ranges button{min-width:50px}',
+    '#wbs-token-stats-modal .wbs-usage-scroll{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:18px 24px 26px;background:var(--us-bg);scrollbar-width:thin;scrollbar-color:var(--us-border-strong) transparent}',
+    '#wbs-token-stats-modal [data-usage-pane]{max-width:1360px;margin:0 auto}',
+    '#wbs-token-stats-modal [data-usage-pane][hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-token-stats-section{margin:0 0 16px;padding:16px 18px;border:1px solid var(--us-border);border-radius:12px;background:var(--us-card);box-shadow:var(--us-shadow)}',
+    '#wbs-token-stats-modal .wbs-us-card-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px;margin-bottom:12px}',
+    '#wbs-token-stats-modal .wbs-token-stats-section-title{margin:0;padding:0;font-size:13px;font-weight:600;line-height:1.4;color:var(--us-text-1);letter-spacing:0}',
+    '#wbs-token-stats-modal .wbs-token-stats-section-title::before{content:none}',
+    '#wbs-token-stats-modal .wbs-token-stats-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}',
+    '#wbs-token-stats-modal .wbs-token-stats-grid>div{min-width:0}',
+    '#wbs-token-stats-modal .wbs-us-kpi{position:relative;display:flex;flex-direction:column;min-width:0;padding:14px 16px 13px;border:1px solid var(--us-border);border-radius:12px;background:var(--us-card);box-shadow:var(--us-shadow);overflow:hidden;box-sizing:border-box}',
+    '#wbs-token-stats-modal .wbs-us-kpi-label{font-size:12px;font-weight:500;line-height:1.4;color:var(--us-text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '#wbs-token-stats-modal .wbs-us-kpi-body{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px;min-width:0}',
+    '#wbs-token-stats-modal .wbs-us-kpi-value{font-size:22px;font-weight:700;line-height:1.25;letter-spacing:-.01em;color:var(--us-text-1);font-variant-numeric:tabular-nums;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-kpi-value small{font-size:12px;font-weight:500;color:var(--us-text-3);margin-left:5px;letter-spacing:0;font-variant-numeric:tabular-nums}',
+    '#wbs-token-stats-modal .wbs-us-kpi-spark{flex:0 1 96px;min-width:52px;height:32px;display:flex;align-items:center}',
+    '#wbs-token-stats-modal .wbs-us-spark{display:block;width:100%;height:100%;overflow:visible}',
+    '#wbs-token-stats-modal .wbs-us-kpi-foot{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;margin-top:8px;font-size:12px;line-height:1.5;color:var(--us-text-3);min-width:0}',
+    '#wbs-token-stats-modal .wbs-us-kpi-foot-text{font-size:12px;line-height:1.5;color:var(--us-text-3);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '#wbs-token-stats-modal .wbs-us-delta{display:inline-flex;align-items:center;padding:1px 6px;border-radius:99px;background:var(--us-segment-bg);color:var(--us-text-2);font-size:11px;font-weight:600;line-height:1.4;font-variant-numeric:tabular-nums;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-delta.is-flat{font-weight:500;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-kpi-progress{height:4px;border-radius:99px;background:var(--us-track);overflow:hidden;margin-top:10px}',
+    '#wbs-token-stats-modal .wbs-us-kpi-progress i{display:block;height:100%;border-radius:99px;background:var(--us-accent)}',
+    '#wbs-token-stats-modal .wbs-us-stat-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px;padding:12px 0;border:1px solid var(--us-border);border-radius:12px;background:var(--us-card);box-shadow:var(--us-shadow)}',
+    '#wbs-token-stats-modal .wbs-us-strip-item{display:flex;flex-direction:column;gap:4px;min-width:0;padding:2px 16px}',
+    '#wbs-token-stats-modal .wbs-us-strip-item+.wbs-us-strip-item{border-left:1px solid var(--us-border)}',
+    '#wbs-token-stats-modal .wbs-us-strip-top{display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:20px}',
+    '#wbs-token-stats-modal .wbs-us-strip-label{font-size:12px;color:var(--us-text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '#wbs-token-stats-modal .wbs-us-strip-value{font-size:18px;font-weight:700;color:var(--us-text-1);font-variant-numeric:tabular-nums;line-height:1.3;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-strip-foot{display:flex;align-items:center;flex-wrap:wrap;gap:3px 6px;margin-top:2px;font-size:11px;line-height:1.5;color:var(--us-text-3);font-variant-numeric:tabular-nums;min-width:0}',
+    '#wbs-token-stats-modal .wbs-us-strip-foot .wbs-us-kpi-foot-text{font-size:11px;line-height:1.5;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-trend-controls{display:none;margin:-2px 0 10px}',
+    '#wbs-token-stats-modal .wbs-trend-controls.has-legend{display:block}',
+    '#wbs-token-stats-modal .wbs-trend-legend{display:flex;align-items:center;flex-wrap:wrap;gap:6px;max-height:68px;overflow-y:auto;scrollbar-width:thin}',
+    '#wbs-token-stats-modal .wbs-trend-legend button{display:inline-flex;align-items:center;gap:6px;max-width:180px;height:26px;padding:0 9px;border:1px solid var(--us-border);border-radius:99px;background:var(--us-card);color:var(--us-text-3);font:inherit;font-size:11px;cursor:pointer;opacity:.62;transition:background .12s,opacity .12s,border-color .12s}',
+    '#wbs-token-stats-modal .wbs-trend-legend button.active{opacity:1;color:var(--us-text-1);background:var(--us-segment-bg);border-color:var(--us-border-strong)}',
+    '#wbs-token-stats-modal .wbs-trend-legend button i{flex:none;width:7px;height:7px;border-radius:50%;background:var(--wbs-series-color);color:var(--wbs-series-color)}',
+    '#wbs-token-stats-modal .wbs-trend-legend button span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-trend-no-series{font-size:12px;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-token-stats-chart{position:relative;display:block;height:232px;padding:0;border:0;border-radius:0;background:transparent;overflow:hidden}',
+    '#wbs-token-stats-modal .wbs-credit-chart{height:232px}',
+    '#wbs-token-stats-modal .wbs-usage-trend-canvas{display:block;margin:0 auto;outline:none}',
+    '#wbs-token-stats-modal .wbs-usage-stack-canvas{display:block;margin:0 auto}',
+    '#wbs-token-stats-modal .wbs-usage-trend-canvas:focus-visible,#wbs-token-stats-modal .wbs-usage-stack-canvas:focus-visible{outline:1.5px solid var(--us-accent);outline-offset:-2px;border-radius:8px}',
+    '#wbs-token-stats-modal .wbs-usage-stack-canvas[hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-stack-head{display:flex;align-items:center;margin:-4px 0 10px}',
+    '#wbs-token-stats-modal .wbs-stack-head:has(.wbs-stack-legend:empty){display:none}',
+    '#wbs-token-stats-modal .wbs-stack-legend{display:flex;align-items:center;gap:6px;flex-wrap:wrap;max-height:56px;overflow-y:auto;scrollbar-width:thin}',
+    '#wbs-token-stats-modal .wbs-stack-chip{display:inline-flex;align-items:center;gap:6px;max-width:170px;padding:3px 8px;border-radius:6px;background:var(--us-segment-bg);color:var(--us-text-2);font-size:11px;line-height:1.35;cursor:default;transition:opacity .12s,background .12s}',
+    '#wbs-token-stats-modal .wbs-stack-chip.is-dimmed{opacity:.4}',
+    '#wbs-token-stats-modal .wbs-stack-chip:hover{background:var(--us-hover-bg);color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-stack-chip i{flex:none;width:8px;height:8px;border-radius:2px;background:var(--wbs-series-color);color:var(--wbs-series-color)}',
+    '#wbs-token-stats-modal .wbs-stack-chip span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-stack-empty{display:flex;align-items:center;justify-content:center;min-height:200px;font-size:12px;line-height:1.6;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-stack-empty[hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-usage-trend-tooltip{position:fixed;width:max-content;min-width:156px;max-width:min(300px,calc(100vw - 16px));box-sizing:border-box;padding:10px 12px;border:1px solid var(--us-border-strong);border-radius:10px;background:var(--us-tip-bg);color:var(--us-text-1);box-shadow:0 8px 28px rgba(15,18,24,.18);font-size:12px;line-height:1.5;pointer-events:none;white-space:normal;z-index:2147483647}',
+    '#wbs-token-stats-modal .wbs-usage-trend-tooltip[hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-usage-trend-tooltip .wbs-us-tip-title{display:flex;align-items:center;gap:6px;margin:0 0 6px;font-size:12px;font-weight:600;color:var(--us-text-1);font-variant-numeric:tabular-nums}',
+    '#wbs-token-stats-modal .wbs-us-tip-badge{font-size:10px;font-weight:600;padding:0 6px;border-radius:99px;background:var(--us-accent-soft);color:var(--us-accent-ink);line-height:16px}',
+    '#wbs-token-stats-modal .wbs-usage-trend-tooltip [data-trend-values]{display:flex;flex-direction:column;gap:4px;max-height:240px;overflow-y:auto}',
+    '#wbs-token-stats-modal .wbs-us-tip-row{display:flex;align-items:center;gap:7px;font-size:12px;line-height:1.4}',
+    '#wbs-token-stats-modal .wbs-us-tip-dot{flex:none;width:7px;height:7px;border-radius:50%}',
+    '#wbs-token-stats-modal .wbs-us-tip-name{flex:1 1 auto;min-width:0;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-us-tip-row strong{margin-left:auto;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--us-text-1);white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-tip-share{flex:none;width:44px;margin-left:0;text-align:right;font-style:normal;font-size:11px;color:var(--us-text-3);font-variant-numeric:tabular-nums}',
+    '#wbs-token-stats-modal .wbs-us-tip-total{padding-bottom:5px;margin-bottom:2px;border-bottom:1px solid var(--us-border)}',
+    '#wbs-token-stats-modal .wbs-us-tip-total .wbs-us-tip-name,#wbs-token-stats-modal .wbs-us-tip-total strong{color:var(--us-text-1);font-weight:700}',
+    '#wbs-token-stats-modal .wbs-us-tip-hero strong{font-size:14px;font-weight:700;color:var(--us-accent-ink)}',
+    '#wbs-token-stats-modal .wbs-us-tip-muted .wbs-us-tip-name,#wbs-token-stats-modal .wbs-us-tip-muted strong{font-size:11px;color:var(--us-text-3);font-weight:500}',
+    '#wbs-token-stats-modal .wbs-usage-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px;align-items:start}',
+    '#wbs-token-stats-modal .wbs-usage-columns>.wbs-usage-pie-section{margin-bottom:0}',
+    '#wbs-token-stats-modal .wbs-us-rank-total{display:flex;align-items:baseline;gap:5px}',
+    '#wbs-token-stats-modal .wbs-us-rank-total strong{font-size:14px;font-weight:700;color:var(--us-text-1);font-variant-numeric:tabular-nums}',
+    '#wbs-token-stats-modal .wbs-us-rank-total span{font-size:11px;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-rank-list{display:flex;flex-direction:column}',
+    '#wbs-token-stats-modal .wbs-us-rank-row{display:grid;grid-template-columns:minmax(0,1fr) auto 50px;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid var(--us-border)}',
+    '#wbs-token-stats-modal .wbs-us-rank-row:last-child{border-bottom:0}',
+    '#wbs-token-stats-modal .wbs-us-rank-row[hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-us-rank-main{min-width:0;display:flex;flex-direction:column;gap:5px}',
+    '#wbs-token-stats-modal .wbs-us-rank-top{display:flex;align-items:center;gap:7px;min-width:0}',
+    '.wbs-us-ico-slot{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;min-width:14px;flex:none;overflow:visible}',
+    '#wbs-token-stats-modal .wbs-trend-legend button .wbs-us-ico-slot,#wbs-token-stats-modal .wbs-stack-chip .wbs-us-ico-slot{flex:none;width:14px;height:14px;min-width:14px;overflow:visible;text-overflow:clip;display:inline-flex;align-items:center;justify-content:center}',
+    '.wbs-us-model-ico{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;color:var(--us-text-1);line-height:1}',
+    '.wbs-us-model-ico svg,.wbs-us-model-ico img{display:block;width:14px;height:14px;max-width:14px;max-height:14px;border-radius:3px}',
+    '.wbs-us-model-ico.is-letter{border-radius:4px;background:var(--us-segment-bg);color:var(--us-text-2);font-size:10px;font-weight:600;line-height:14px}',
+    '#wbs-token-stats-modal .wbs-us-tip-ico{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-us-mini-label{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden}',
+    '#wbs-token-stats-modal .wbs-us-rank-dot{flex:none;width:8px;height:8px;border-radius:50%}',
+    '#wbs-token-stats-modal .wbs-us-rank-name{font-size:12px;font-weight:600;color:var(--us-text-1);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-rank-calls{flex:none;margin-left:2px;font-style:normal;font-size:11px;color:var(--us-text-3);font-variant-numeric:tabular-nums;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-rank-track{height:5px;border-radius:99px;background:var(--us-track);overflow:hidden}',
+    '#wbs-token-stats-modal .wbs-us-rank-track i{display:block;height:100%;border-radius:99px;min-width:2px}',
+    '#wbs-token-stats-modal .wbs-us-rank-val{font-size:12px;font-weight:600;color:var(--us-text-1);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-pie-percent{text-align:right;font-size:12px;color:var(--us-text-2);font-variant-numeric:tabular-nums}',
+    '#wbs-token-stats-modal .wbs-us-rank-more{margin-top:10px;width:100%;height:28px;border:1px dashed var(--us-border-strong);border-radius:8px;background:transparent;color:var(--us-text-2);font:inherit;font-size:12px;cursor:pointer;transition:background .15s,color .15s}',
+    '#wbs-token-stats-modal .wbs-us-rank-more:hover{background:var(--us-hover-bg);color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-token-stats-empty{padding:18px 12px;font-size:12px;line-height:1.6;color:var(--us-text-3);text-align:center}',
+    '#wbs-token-stats-modal .wbs-heat-controls{display:flex;align-items:center;flex-wrap:wrap;gap:6px}',
+    '#wbs-token-stats-modal .wbs-heatmap-layout{display:flex;flex-direction:column;gap:10px;min-width:0}',
+    '#wbs-token-stats-modal .wbs-heatmap-scroll{width:100%;overflow-x:auto;overflow-y:hidden;padding:2px 0;scrollbar-width:none}',
+    '#wbs-token-stats-modal .wbs-heatmap-scroll::-webkit-scrollbar{display:none}',
+    '#wbs-token-stats-modal .wbs-heatmap-grid{display:grid;grid-template-columns:24px max-content;grid-template-rows:14px auto;column-gap:6px;row-gap:6px;width:max-content;margin:0 auto}',
+    '#wbs-token-stats-modal .wbs-heatmap-months{grid-column:2;grid-row:1;display:grid;grid-auto-flow:column;grid-template-rows:14px;grid-auto-columns:var(--us-heat-cell);column-gap:3px;width:max-content;margin:0;height:14px}',
+    '#wbs-token-stats-modal .wbs-heatmap-months span{display:block;font-size:10px;line-height:14px;color:var(--us-text-3);white-space:nowrap;overflow:visible}',
+    '#wbs-token-stats-modal .wbs-heatmap-days{grid-column:1;grid-row:2;width:24px;display:grid;grid-template-rows:repeat(7,var(--us-heat-cell));row-gap:3px;align-content:start}',
+    '#wbs-token-stats-modal .wbs-heatmap-days span{display:flex;align-items:center;height:var(--us-heat-cell);font-size:10px;line-height:1;color:var(--us-text-3);text-align:left;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-heatmap-weeks{grid-column:2;grid-row:2;display:grid;grid-auto-flow:column;column-gap:3px;row-gap:3px;width:max-content}',
+    '#wbs-token-stats-modal .wbs-heatmap-cell{display:block;width:var(--us-heat-cell);height:var(--us-heat-cell);box-sizing:border-box;border-radius:2.5px;background:var(--us-track)}',
+    '#wbs-token-stats-modal .wbs-heatmap-cell.is-blank{background:transparent!important}',
+    '#wbs-token-stats-modal .wbs-heatmap-cell[data-heat-level="0"],#wbs-token-stats-modal .wbs-heatmap-legend i[data-heat-level="0"]{background:var(--us-track)}',
+    '#wbs-token-stats-modal .wbs-heatmap-cell[data-heat-level="1"],#wbs-token-stats-modal .wbs-heatmap-legend i[data-heat-level="1"]{background:color-mix(in srgb,var(--us-accent) 28%,var(--us-card))}',
+    '#wbs-token-stats-modal .wbs-heatmap-cell[data-heat-level="2"],#wbs-token-stats-modal .wbs-heatmap-legend i[data-heat-level="2"]{background:color-mix(in srgb,var(--us-accent) 50%,var(--us-card))}',
+    '#wbs-token-stats-modal .wbs-heatmap-cell[data-heat-level="3"],#wbs-token-stats-modal .wbs-heatmap-legend i[data-heat-level="3"]{background:color-mix(in srgb,var(--us-accent) 76%,var(--us-card))}',
+    '#wbs-token-stats-modal .wbs-heatmap-cell[data-heat-level="4"],#wbs-token-stats-modal .wbs-heatmap-legend i[data-heat-level="4"]{background:var(--us-accent)}',
+    '#wbs-token-stats-modal .wbs-heatmap-cell[data-heat-level]:hover{outline:1.5px solid var(--us-text-1);outline-offset:1px}',
+    '#wbs-token-stats-modal .wbs-heatmap-weekcells{display:grid;column-gap:3px;width:max-content;margin:0 auto}',
+    '#wbs-token-stats-modal .wbs-heat-controls{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:8px}',
+    '#wbs-token-stats-modal .wbs-credit-heat-section.is-syncing .wbs-credit-heatmap-body{opacity:.78;transition:opacity .2s}',
+    '#wbs-token-stats-modal .wbs-heatmap-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 20px;padding-top:10px;border-top:1px solid var(--us-border)}',
+    '#wbs-token-stats-modal .wbs-heatmap-summary{display:flex;align-items:center;flex-wrap:wrap;gap:6px 20px;font-size:12px;line-height:1.5;color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-heatmap-summary>div{display:flex;align-items:baseline;gap:8px;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-heatmap-summary strong{font-weight:600;color:var(--us-text-1);font-variant-numeric:tabular-nums;text-align:left}',
+    '#wbs-token-stats-modal .wbs-heatmap-legend{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--us-text-3);margin-left:auto}',
+    '#wbs-token-stats-modal .wbs-heatmap-legend span{padding:0 2px}',
+    '#wbs-token-stats-modal .wbs-heatmap-legend i{display:block;width:10px;height:10px;border-radius:2px}',
+    '#wbs-token-stats-modal .wbs-heatmap-tooltip{position:fixed;width:max-content;max-width:min(380px,calc(100vw - 24px));box-sizing:border-box;padding:9px 11px;border:1px solid var(--us-border-strong);border-radius:9px;background:var(--us-tip-bg);color:var(--us-text-1);box-shadow:0 8px 24px rgba(15,18,24,.18);font-size:12px;line-height:1.5;pointer-events:none;z-index:2147483647}',
+    '#wbs-token-stats-modal .wbs-heatmap-tooltip[hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-heatmap-tooltip strong{display:block;font-weight:600;color:var(--us-text-1);font-variant-numeric:tabular-nums;margin-bottom:2px}',
+    '#wbs-token-stats-modal .wbs-heatmap-tooltip [data-heat-tip-value]{font-weight:600;color:var(--us-accent-ink);font-variant-numeric:tabular-nums}',
+    '#wbs-token-stats-modal .wbs-heatmap-tooltip [data-heat-tip-detail]{color:var(--us-text-2);white-space:pre-line;margin-top:2px}',
+    '#wbs-token-stats-modal .wbs-token-source-note{margin:0 0 14px;font-size:12px;line-height:1.6;color:var(--us-text-3);overflow-wrap:anywhere}',
+    '#wbs-token-stats-modal .wbs-credit-stats-note{margin:2px 0 14px;font-size:12px;line-height:1.6;color:var(--us-text-3);overflow-wrap:anywhere}',
+    '#wbs-token-stats-modal .wbs-credit-stats-note[hidden],#wbs-token-stats-modal [data-credit-result][hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-credit-query-content,#wbs-token-stats-modal .wbs-token-stats-content{position:relative;min-height:320px}',
+    '#wbs-token-stats-modal .wbs-credit-stats-body,#wbs-token-stats-modal .wbs-token-stats-body{min-height:0}',
+    '#wbs-token-stats-modal .wbs-token-stats-loading{min-height:360px;display:flex;align-items:center;justify-content:center;color:var(--us-text-3);font-size:12px;line-height:1.5}',
+    '#wbs-token-stats-modal .wbs-token-stats-overlay{position:absolute;inset:0;z-index:3;display:flex;align-items:center;justify-content:center;border-radius:12px;background:color-mix(in srgb,var(--us-bg) 78%,transparent);color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-token-stats-overlay[hidden],#wbs-token-stats-modal .wbs-token-stats-overlay span[hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-token-stats-spinner{display:flex;flex-direction:column;align-items:center;gap:10px;font-size:12px;line-height:1.5;color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-token-stats-spinner svg{width:26px;height:26px;animation:wbs-token-spin .8s linear infinite;color:var(--us-accent)}',
+    '#wbs-token-stats-modal .wbs-token-stats-spinner circle{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-dasharray:36 22}',
+    '@keyframes wbs-token-spin{to{transform:rotate(360deg)}}',
+    '#wbs-token-stats-modal .wbs-credit-sync-overlay{position:absolute;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:20px;background:color-mix(in srgb,var(--us-bg) 78%,transparent);border-radius:12px}',
+    '#wbs-token-stats-modal .wbs-credit-sync-overlay[hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-credit-sync-progress{display:flex;flex-direction:column;align-items:stretch;gap:10px;width:min(360px,100%);padding:20px 22px;border:1px solid var(--us-border);border-radius:14px;background:var(--us-card);box-shadow:0 12px 32px rgba(15,18,24,.12);box-sizing:border-box;font-size:12px;line-height:1.6;color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-credit-sync-progress strong{font-size:14px;font-weight:600}',
+    '#wbs-token-stats-modal .wbs-credit-sync-progress>span{color:var(--us-text-2);overflow-wrap:anywhere}',
+    '#wbs-token-stats-modal .wbs-credit-sync-progress progress{width:100%;height:6px;border:0;border-radius:99px;overflow:hidden;accent-color:var(--us-accent);background:var(--us-track)}',
+    '#wbs-token-stats-modal .wbs-credit-sync-progress progress::-webkit-progress-bar{background:var(--us-track);border-radius:99px}',
+    '#wbs-token-stats-modal .wbs-credit-sync-progress progress::-webkit-progress-value{background:var(--us-accent);border-radius:99px}',
+    '#wbs-token-stats-modal .wbs-usage-export-sheet{position:absolute;inset:0;z-index:30;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(15,18,24,.34);backdrop-filter:blur(4px);border-radius:inherit}',
+    '#wbs-token-stats-modal .wbs-usage-export-sheet[hidden]{display:none!important}',
+    '#wbs-token-stats-modal .wbs-usage-export-card{width:min(430px,100%);max-height:100%;overflow-y:auto;box-sizing:border-box;padding:22px 22px 20px;border:1px solid var(--us-border);border-radius:14px;background:var(--us-card);color:var(--us-text-1);box-shadow:0 24px 64px rgba(15,18,24,.28);display:flex;flex-direction:column;gap:14px}',
+    '#wbs-token-stats-modal .wbs-usage-export-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}',
+    '#wbs-token-stats-modal .wbs-usage-export-heading{display:flex;align-items:flex-start;gap:12px;min-width:0}',
+    '#wbs-token-stats-modal .wbs-usage-export-badge{flex:none;width:36px;height:36px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--us-accent-soft);color:var(--us-accent-ink)}',
+    '#wbs-token-stats-modal .wbs-usage-export-head .wbs-modal-title{font-size:14px;font-weight:700;line-height:1.4;color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-usage-export-sub{margin-top:4px;font-size:12px;line-height:1.6;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-usage-export-sub span{display:block}',
+    '#wbs-token-stats-modal .wbs-usage-export-close{flex:none;width:28px;height:28px;padding:0;display:flex;align-items:center;justify-content:center;border:0;border-radius:7px;background:transparent;color:var(--us-text-3);cursor:pointer}',
+    '#wbs-token-stats-modal .wbs-usage-export-close:hover{background:var(--us-hover-bg);color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-usage-export-field{display:flex;flex-direction:column;gap:6px}',
+    '#wbs-token-stats-modal .wbs-usage-export-label{font-size:12px;font-weight:500;color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-usage-export-periods{display:flex;width:100%}',
+    '#wbs-token-stats-modal .wbs-usage-export-periods button{flex:1;height:30px;font-size:12px}',
+    '#wbs-token-stats-modal .wbs-us-select{position:relative;display:flex;align-items:center}',
+    '#wbs-token-stats-modal .wbs-us-select select{width:100%;height:34px;padding:0 32px 0 11px;border:1px solid var(--us-border);border-radius:8px;background:var(--us-bg);color:var(--us-text-1);font:inherit;font-size:12px;appearance:none;-webkit-appearance:none;cursor:pointer;outline:none;box-sizing:border-box}',
+    '#wbs-token-stats-modal .wbs-us-select select:focus{border-color:var(--us-accent)}',
+    '#wbs-token-stats-modal .wbs-us-select svg{position:absolute;right:10px;pointer-events:none;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-usage-export-tags{display:flex;flex-wrap:wrap;gap:6px}',
+    '#wbs-token-stats-modal .wbs-usage-export-tags span{font-size:11px;line-height:1.4;padding:3px 8px;border-radius:6px;background:var(--us-segment-bg);color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-usage-export-check{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--us-border);border-radius:10px;background:var(--us-bg);cursor:pointer}',
+    '#wbs-token-stats-modal .wbs-usage-export-check input{width:15px;height:15px;margin:1px 0 0;accent-color:var(--us-accent);flex:none;cursor:pointer}',
+    '#wbs-token-stats-modal .wbs-usage-export-check-text{display:flex;flex-direction:column;gap:3px;min-width:0}',
+    '#wbs-token-stats-modal .wbs-usage-export-check-title{font-size:12px;font-weight:600;line-height:1.5;color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-usage-export-check-desc{font-size:12px;line-height:1.5;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-usage-export-status{font-size:12px;line-height:1.5;color:var(--us-text-2);overflow-wrap:anywhere;display:flex;align-items:center;gap:8px}',
+    '#wbs-token-stats-modal .wbs-usage-export-status:empty{display:none}',
+    '#wbs-token-stats-modal .wbs-usage-export-status.is-error{color:#c94a3c}',
+    '#wbs-token-stats-modal .wbs-usage-export-sheet.is-busy .wbs-usage-export-status::before{content:"";width:12px;height:12px;border-radius:50%;border:2px solid var(--us-accent-soft);border-top-color:var(--us-accent);animation:wbs-token-spin .7s linear infinite;flex:none}',
+    '#wbs-token-stats-modal .wbs-usage-export-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:2px}',
+    '#wbs-token-stats-modal .wbs-usage-export-actions button{height:32px;padding:0 14px;border-radius:8px;font:inherit;font-size:12px;cursor:pointer}',
+    '#wbs-token-stats-modal .wbs-us-btn-ghost{border:1px solid var(--us-border);background:var(--us-card);color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-us-btn-ghost:hover:not(:disabled){color:var(--us-text-1);background:var(--us-hover-bg)}',
+    '#wbs-token-stats-modal .wbs-usage-export-submit{border:1px solid var(--us-accent-btn-bg);background:var(--us-accent-btn-bg);color:var(--us-accent-btn-fg);font-weight:600}',
+    '#wbs-token-stats-modal .wbs-usage-export-submit:hover:not(:disabled){filter:brightness(.95)}',
+    '#wbs-token-stats-modal .wbs-usage-export-submit:disabled{opacity:.6;cursor:wait}',
+    '#wbs-token-stats-modal button:focus-visible,#wbs-token-stats-modal select:focus-visible{outline-color:var(--us-accent)}',
+    /* ===== 满足感洞察 / 巅峰单日 / 节律 / 会话与工作区 ===== */
+    '#wbs-token-stats-modal .wbs-us-duo-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:0 0 16px;align-items:stretch}',
+    '#wbs-token-stats-modal .wbs-us-duo-rank{grid-template-columns:1.12fr 1fr}',
+    '#wbs-token-stats-modal .wbs-us-duo-grid>.wbs-token-stats-section{margin-bottom:0;display:flex;flex-direction:column;min-width:0;box-sizing:border-box}',
+    '#wbs-token-stats-modal .wbs-us-duo-grid [data-us-peak-slot],#wbs-token-stats-modal .wbs-us-duo-grid [data-us-hour-slot]{min-width:0}',
+    '#wbs-token-stats-modal .wbs-us-hero{position:relative;overflow:hidden;margin:0 0 16px;padding:16px 18px;border:1px solid color-mix(in srgb,var(--us-accent) 24%,var(--us-border));border-radius:12px;background:radial-gradient(560px 220px at 0% 0%,color-mix(in srgb,var(--us-accent) 11%,transparent),transparent 68%),radial-gradient(420px 200px at 100% 100%,color-mix(in srgb,var(--us-series-5) 10%,transparent),transparent 70%),var(--us-card);box-shadow:var(--us-shadow);box-sizing:border-box}',
+    '#wbs-token-stats-modal .wbs-us-hero-top{display:flex;align-items:center;gap:18px}',
+    '#wbs-token-stats-modal .wbs-us-hero-ring-wrap{flex:none;width:88px;display:flex;flex-direction:column;align-items:center;gap:4px;padding-right:18px;border-right:1px solid var(--us-border)}',
+    '#wbs-token-stats-modal .wbs-us-hero-ring-box{position:relative;width:72px;height:72px}',
+    '#wbs-token-stats-modal .wbs-us-hero-ring-box svg{display:block;width:72px;height:72px;transform:rotate(-90deg)}',
+    '#wbs-token-stats-modal .wbs-us-hero-ring-num{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;color:var(--us-text-1);font-variant-numeric:tabular-nums;line-height:1}',
+    '#wbs-token-stats-modal .wbs-us-hero-ring-label{font-size:12px;line-height:1.4;color:var(--us-text-3);white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-hero-stats{flex:1;min-width:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}',
+    '#wbs-token-stats-modal .wbs-us-hero-stat{min-width:0;padding:2px 0}',
+    '#wbs-token-stats-modal .wbs-us-hero-stat+.wbs-us-hero-stat{border-left:1px solid var(--us-border);padding-left:14px}',
+    '#wbs-token-stats-modal .wbs-us-hero-label{font-size:12px;line-height:1.5;color:var(--us-text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '#wbs-token-stats-modal .wbs-us-hero-val{margin-top:4px;font-size:22px;font-weight:700;line-height:1.25;color:var(--us-text-1);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '#wbs-token-stats-modal .wbs-us-hero-val small{font-size:12px;font-weight:500;color:var(--us-text-3);margin-left:4px}',
+    '#wbs-token-stats-modal .wbs-us-hero-foot{margin-top:5px;font-size:12px;line-height:1.5;color:var(--us-text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '#wbs-token-stats-modal .wbs-us-hero-bottom{margin-top:14px;padding-top:12px;border-top:1px solid var(--us-border);display:flex;flex-direction:column;gap:10px}',
+    '#wbs-token-stats-modal .wbs-us-badges-head{display:flex;align-items:center;justify-content:space-between;gap:10px}',
+    '#wbs-token-stats-modal .wbs-us-badges-title{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-us-text-btn{border:0;background:transparent;color:var(--us-accent-ink);font:inherit;font-size:12px;font-weight:500;cursor:pointer;padding:2px 4px;border-radius:5px;line-height:1.5}',
+    '#wbs-token-stats-modal .wbs-us-text-btn:hover{background:var(--us-accent-soft)}',
+    '#wbs-token-stats-modal .wbs-us-next-row{display:flex;align-items:center;gap:12px;padding:9px 12px;border-radius:10px;background:var(--us-segment-bg)}',
+    '#wbs-token-stats-modal .wbs-us-badge-ico{flex:none;width:30px;height:30px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:var(--us-track);color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-badge-ico.is-on{background:var(--us-accent-soft);color:var(--us-accent-ink)}',
+    '#wbs-token-stats-modal .wbs-us-next-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:7px}',
+    '#wbs-token-stats-modal .wbs-us-next-title{font-size:12px;font-weight:600;color:var(--us-text-1);line-height:1.4}',
+    '#wbs-token-stats-modal .wbs-us-next-track{width:100%;height:6px;border-radius:99px;background:var(--us-track);overflow:hidden}',
+    '#wbs-token-stats-modal .wbs-us-next-track i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--us-accent),var(--us-series-5))}',
+    '#wbs-token-stats-modal .wbs-us-next-meta{flex:none;font-size:12px;line-height:1.5;color:var(--us-text-2);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}',
+    '#wbs-token-stats-modal .wbs-us-next-meta small{display:block;font-size:11px;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-badges-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}',
+    '#wbs-token-stats-modal .wbs-us-badge{display:flex;align-items:center;gap:9px;min-width:0;padding:9px 10px;border:1px solid var(--us-border);border-radius:10px;background:var(--us-card);box-sizing:border-box;opacity:.86;transition:opacity .15s,border-color .15s}',
+    '#wbs-token-stats-modal .wbs-us-badge:hover{opacity:1;border-color:var(--us-border-strong)}',
+    '#wbs-token-stats-modal .wbs-us-badge.is-on{opacity:1;border-color:color-mix(in srgb,var(--us-accent) 30%,var(--us-border));background:linear-gradient(145deg,color-mix(in srgb,var(--us-accent) 10%,transparent),var(--us-card))}',
+    '#wbs-token-stats-modal .wbs-us-badge .wbs-us-badge-ico{width:26px;height:26px;border-radius:7px}',
+    '#wbs-token-stats-modal .wbs-us-badge-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}',
+    '#wbs-token-stats-modal .wbs-us-badge-name{font-size:12px;font-weight:600;line-height:1.4;color:var(--us-text-1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '#wbs-token-stats-modal .wbs-us-badge-bar{height:4px;border-radius:99px;background:var(--us-track);overflow:hidden}',
+    '#wbs-token-stats-modal .wbs-us-badge-bar i{display:block;height:100%;border-radius:99px;background:var(--us-text-3);opacity:.4}',
+    '#wbs-token-stats-modal .wbs-us-badge.is-on .wbs-us-badge-bar i{background:var(--us-accent);opacity:1}',
+    '#wbs-token-stats-modal .wbs-us-head-left{display:flex;align-items:center;min-width:0}',
+    '#wbs-token-stats-modal .wbs-us-count-pill{font-size:11px;line-height:1.4;padding:2px 7px;border-radius:99px;background:var(--us-segment-bg);color:var(--us-text-3);font-weight:500;margin-left:8px;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-period-tag{font-size:11px;line-height:1.4;padding:3px 8px;border-radius:99px;background:var(--us-segment-bg);color:var(--us-text-3);white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-peak-top{display:flex;align-items:center;gap:12px;width:100%;box-sizing:border-box;text-align:left;padding:12px 13px;border:1px solid color-mix(in srgb,var(--us-series-5) 34%,var(--us-border));border-radius:11px;background:radial-gradient(320px 120px at 0% 0%,color-mix(in srgb,var(--us-series-5) 20%,transparent),transparent 80%),color-mix(in srgb,var(--us-series-5) 6%,var(--us-card));cursor:pointer;color:inherit;font:inherit;transition:border-color .15s,box-shadow .15s}',
+    '#wbs-token-stats-modal .wbs-us-peak-top:hover{border-color:var(--us-series-5)}',
+    '#wbs-token-stats-modal .wbs-us-peak-top.is-open{box-shadow:0 0 0 2px color-mix(in srgb,var(--us-series-5) 26%,transparent)}',
+    '#wbs-token-stats-modal .wbs-us-trophy-box{flex:none;width:44px;height:44px;border-radius:12px;display:flex;align-items:center;justify-content:center;background:color-mix(in srgb,var(--us-series-5) 20%,transparent);border:1px solid color-mix(in srgb,var(--us-series-5) 32%,transparent);color:var(--us-series-5)}',
+    '#wbs-token-stats-modal .wbs-us-peak-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}',
+    '#wbs-token-stats-modal .wbs-us-peak-date{display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:18px;font-weight:700;line-height:1.3;color:var(--us-text-1);font-variant-numeric:tabular-nums}',
+    '#wbs-token-stats-modal .wbs-us-week-tag{font-size:11px;font-weight:500;line-height:1.4;padding:1px 6px;border-radius:5px;background:color-mix(in srgb,var(--us-series-5) 18%,transparent);color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-us-top-pill{font-size:10px;font-weight:700;line-height:1.5;padding:0 6px;border-radius:5px;background:var(--us-series-5);color:#2d2107;letter-spacing:.04em}',
+    '#wbs-token-stats-modal .wbs-us-peak-meta{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;font-size:12px;line-height:1.5;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-mult-chip{display:inline-flex;padding:0 7px;border-radius:99px;background:color-mix(in srgb,var(--us-series-5) 18%,transparent);color:var(--us-text-1);font-size:11px;font-weight:600;line-height:1.6}',
+    '#wbs-token-stats-modal .wbs-us-peak-val{flex:none;text-align:right;display:flex;flex-direction:column;align-items:flex-end;gap:2px;font-variant-numeric:tabular-nums}',
+    '#wbs-token-stats-modal .wbs-us-peak-val strong{font-size:22px;font-weight:700;line-height:1.2;color:var(--us-text-1);white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-peak-val small{font-size:11px;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-peak-rest{margin-top:6px;display:flex;flex-direction:column;gap:2px}',
+    '#wbs-token-stats-modal .wbs-us-peak-alt{display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:center;gap:10px;width:100%;padding:7px 8px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--us-text-1);font:inherit;text-align:left;cursor:pointer;box-sizing:border-box}',
+    '#wbs-token-stats-modal .wbs-us-peak-alt:hover{background:var(--us-hover-bg)}',
+    '#wbs-token-stats-modal .wbs-us-peak-alt.is-open{border-color:var(--us-border-strong);background:var(--us-segment-bg)}',
+    '#wbs-token-stats-modal .wbs-us-peak-alt-main{min-width:0;display:flex;flex-direction:column;gap:4px}',
+    '#wbs-token-stats-modal .wbs-us-peak-alt-date{font-size:12px;font-weight:600;color:var(--us-text-1);display:flex;align-items:center;gap:7px}',
+    '#wbs-token-stats-modal .wbs-us-peak-alt-val{display:flex;flex-direction:column;align-items:flex-end;font-variant-numeric:tabular-nums;line-height:1.35;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-peak-alt-val b{font-size:12px;font-weight:700;color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-us-peak-alt-val span{font-size:11px;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-peak-tip{margin-top:9px;font-size:12px;line-height:1.5;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-peak-drawer{margin-top:10px;padding:12px;border:1px solid var(--us-border);border-radius:10px;background:var(--us-segment-bg)}',
+    '#wbs-token-stats-modal .wbs-us-drawer-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:12px;font-weight:600;color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-us-drawer-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}',
+    '#wbs-token-stats-modal .wbs-us-drawer-col{min-width:0}',
+    '#wbs-token-stats-modal .wbs-us-drawer-label{font-size:11px;font-weight:600;color:var(--us-text-3);line-height:1.5;margin-bottom:4px}',
+    '#wbs-token-stats-modal .wbs-us-mini-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 0;font-size:12px;line-height:1.5;border-bottom:1px dashed var(--us-border)}',
+    '#wbs-token-stats-modal .wbs-us-mini-row:last-child{border-bottom:0}',
+    '#wbs-token-stats-modal .wbs-us-mini-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-us-mini-row b{font-weight:600;color:var(--us-text-1);font-variant-numeric:tabular-nums;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-drawer-empty{font-size:12px;line-height:1.5;color:var(--us-text-3);padding:6px 0}',
+    '#wbs-token-stats-modal .wbs-us-persona{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:99px;background:var(--us-accent-soft);color:var(--us-accent-ink);font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-hour-bars{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:3px;height:104px;align-items:end;padding:10px 4px 6px;border-radius:8px;background-color:var(--us-bg);background-image:repeating-linear-gradient(to top,transparent 0,transparent 23px,var(--us-grid) 23px,var(--us-grid) 24px);box-sizing:border-box}',
+    '#wbs-token-stats-modal .wbs-us-hour-col{height:100%;display:flex;align-items:flex-end;border-radius:3px;cursor:pointer}',
+    '#wbs-token-stats-modal .wbs-us-hour-col i{display:block;width:100%;border-radius:3px 3px 1px 1px;background:color-mix(in srgb,var(--us-accent) 58%,transparent);transition:background .12s}',
+    '#wbs-token-stats-modal .wbs-us-hour-col:hover i{background:var(--us-accent)}',
+    '#wbs-token-stats-modal .wbs-us-hour-col.is-peak i{background:var(--us-accent)}',
+    '#wbs-token-stats-modal .wbs-us-hour-axis{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:3px;padding:5px 4px 0;font-size:10px;line-height:1.4;color:var(--us-text-3);font-variant-numeric:tabular-nums}',
+    '#wbs-token-stats-modal .wbs-us-hour-facts{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:10px;font-size:12px;line-height:1.5;color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-us-hour-spacer{flex:1}',
+    '#wbs-token-stats-modal .wbs-us-sync-strip{margin-top:auto;padding-top:12px}',
+    '#wbs-token-stats-modal .wbs-us-sync-box{padding:9px 11px;border:1px solid var(--us-border);border-radius:9px;background:var(--us-segment-bg);display:flex;flex-direction:column;gap:7px}',
+    '#wbs-token-stats-modal .wbs-us-sync-row{display:flex;align-items:center;justify-content:space-between;gap:8px 10px;flex-wrap:wrap;font-size:12px;line-height:1.5;color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-us-sync-btn{height:28px;padding:0 11px;border:1px solid color-mix(in srgb,var(--us-accent) 45%,transparent);border-radius:7px;background:var(--us-accent-soft);color:var(--us-accent-ink);font:inherit;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-sync-btn:hover:not(:disabled){filter:brightness(.97)}',
+    '#wbs-token-stats-modal .wbs-us-sync-btn:disabled{opacity:.68;cursor:wait}',
+    '#wbs-token-stats-modal .wbs-us-sync-track{height:4px;border-radius:99px;background:var(--us-track);overflow:hidden}',
+    '#wbs-token-stats-modal .wbs-us-sync-track i{display:block;height:100%;border-radius:99px;background:var(--us-accent)}',
+    '#wbs-token-stats-modal .wbs-us-sync-ok{display:flex;align-items:center;gap:7px;font-size:12px;line-height:1.5;color:var(--us-text-3);margin-top:auto;padding-top:12px}',
+    '#wbs-token-stats-modal .wbs-us-search-row{display:flex;align-items:center;gap:8px;margin-bottom:6px}',
+    '#wbs-token-stats-modal .wbs-us-search-box{flex:1;display:flex;align-items:center;gap:7px;height:32px;padding:0 10px;border:1px solid var(--us-border);border-radius:8px;background:var(--us-bg);box-sizing:border-box;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-search-box:focus-within{border-color:var(--us-accent);color:var(--us-accent)}',
+    '#wbs-token-stats-modal .wbs-us-search-input{flex:1;min-width:0;border:0;outline:none;background:transparent;color:var(--us-text-1);font:inherit;font-size:12px;line-height:1.5}',
+    '#wbs-token-stats-modal .wbs-us-search-input::placeholder{color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-search-clear{flex:none;width:18px;height:18px;border:0;border-radius:50%;background:var(--us-track);color:var(--us-text-2);cursor:pointer;padding:0;display:flex;align-items:center;justify-content:center}',
+    '#wbs-token-stats-modal .wbs-us-list{display:flex;flex-direction:column}',
+    '#wbs-token-stats-modal .wbs-us-item{display:grid;grid-template-columns:24px minmax(0,1fr) auto;gap:10px;padding:9px 0;border-bottom:1px solid var(--us-border);align-items:start}',
+    '#wbs-token-stats-modal .wbs-us-item:last-child{border-bottom:0}',
+    '#wbs-token-stats-modal .wbs-us-no{width:24px;height:24px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:var(--us-text-3);background:var(--us-segment-bg);font-variant-numeric:tabular-nums;box-sizing:border-box}',
+    '#wbs-token-stats-modal .wbs-us-no.is-r1{background:color-mix(in srgb,var(--us-series-5) 26%,transparent);color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-us-no.is-r2{background:color-mix(in srgb,var(--us-series-2) 22%,transparent);color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-us-no.is-r3{background:color-mix(in srgb,var(--us-series-10) 24%,transparent);color:var(--us-text-1)}',
+    '#wbs-token-stats-modal .wbs-us-item-main{min-width:0;display:flex;flex-direction:column;gap:4px}',
+    '#wbs-token-stats-modal .wbs-us-item-top{display:flex;align-items:center;gap:7px;min-width:0}',
+    '#wbs-token-stats-modal .wbs-us-item-name{font-size:12px;font-weight:600;color:var(--us-text-1);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}',
+    '#wbs-token-stats-modal .wbs-us-item-name.is-fallback{color:var(--us-text-3);font-weight:500}',
+    '#wbs-token-stats-modal .wbs-us-ws-chip{flex:0 1 auto;max-width:44%;font-size:10px;font-weight:500;padding:0 6px;border-radius:5px;background:var(--us-segment-bg);color:var(--us-text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.6}',
+    '#wbs-token-stats-modal .wbs-us-ws-ico{flex:none;display:inline-flex;align-items:center;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-ws-ico.is-space{color:var(--us-accent)}',
+    '#wbs-token-stats-modal .wbs-us-item-meta{display:flex;flex-wrap:wrap;gap:2px 10px;font-size:11px;line-height:1.5;color:var(--us-text-3);font-variant-numeric:tabular-nums}',
+    '#wbs-token-stats-modal .wbs-us-item-track{height:4px;border-radius:99px;background:var(--us-track);overflow:hidden;margin-top:1px}',
+    '#wbs-token-stats-modal .wbs-us-item-track i{display:block;height:100%;border-radius:99px;background:color-mix(in srgb,var(--us-accent) 52%,transparent)}',
+    '#wbs-token-stats-modal .wbs-us-item-track i.is-lead{background:var(--us-accent)}',
+    '#wbs-token-stats-modal .wbs-us-item-val{display:flex;flex-direction:column;align-items:flex-end;gap:2px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-item-val strong{font-size:13px;font-weight:700;color:var(--us-text-1);line-height:1.3}',
+    '#wbs-token-stats-modal .wbs-us-item-val span{font-size:11px;color:var(--us-text-3);line-height:1.4}',
+    '#wbs-token-stats-modal .wbs-us-item-val strong small{font-size:11px;font-weight:500;color:var(--us-text-3);margin-left:3px}',
+    '#wbs-token-stats-modal .wbs-us-sync-status{font-size:12px;color:var(--us-text-3);line-height:1.5}',
+    '#wbs-token-stats-modal .wbs-us-path{display:block;font-size:11px;line-height:1.5;color:var(--us-text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-ws-tag{flex:0 0 auto;font-size:10px;font-weight:500;padding:0 5px;border-radius:5px;background:var(--us-segment-bg);color:var(--us-text-3);line-height:1.6;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-card-foot{margin-top:10px;display:flex;flex-direction:column;gap:7px;font-size:12px;line-height:1.5;color:var(--us-text-3)}',
+    '#wbs-token-stats-modal .wbs-us-unattr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;background:var(--us-segment-bg);font-size:12px;line-height:1.5;color:var(--us-text-2)}',
+    '#wbs-token-stats-modal .wbs-us-unattr b{font-weight:600;color:var(--us-text-1);font-variant-numeric:tabular-nums;white-space:nowrap}',
+    '#wbs-token-stats-modal .wbs-us-insight-tip{min-width:150px;max-width:min(300px,calc(100vw - 24px))}',
+    '#wbs-token-stats-modal .wbs-us-insight-tip .wbs-us-itip-val{font-size:14px;font-weight:700;color:var(--us-accent-ink);font-variant-numeric:tabular-nums;line-height:1.4;margin:2px 0 4px}',
+    '#wbs-token-stats-modal .wbs-us-insight-tip .wbs-us-itip-meta{font-size:11px;line-height:1.5;color:var(--us-text-3);white-space:normal;overflow-wrap:anywhere}',
+    '@media(max-width:1020px){#wbs-token-stats-modal .wbs-us-duo-grid,#wbs-token-stats-modal .wbs-us-duo-rank{grid-template-columns:1fr}#wbs-token-stats-modal .wbs-us-badges-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}',
+    '@media(max-width:760px){#wbs-token-stats-modal .wbs-us-hero-top{flex-wrap:wrap;gap:14px}#wbs-token-stats-modal .wbs-us-hero-ring-wrap{width:100%;border-right:0;padding-right:0;padding-bottom:10px;border-bottom:1px solid var(--us-border);flex-direction:row;justify-content:flex-start;align-items:center;gap:12px}#wbs-token-stats-modal .wbs-us-hero-ring-box,#wbs-token-stats-modal .wbs-us-hero-ring-box svg{width:56px;height:56px}#wbs-token-stats-modal .wbs-us-hero-stats{flex-basis:100%;grid-template-columns:repeat(2,minmax(0,1fr));row-gap:12px}#wbs-token-stats-modal .wbs-us-hero-stat:nth-child(3){border-left:0;padding-left:0}#wbs-token-stats-modal .wbs-us-next-row{flex-wrap:wrap}#wbs-token-stats-modal .wbs-us-next-meta{text-align:right;margin-left:auto}}',
+    '@media(max-width:620px){#wbs-token-stats-modal .wbs-us-hero{padding:14px 12px}#wbs-token-stats-modal .wbs-us-hero-stat+.wbs-us-hero-stat{padding-left:10px}#wbs-token-stats-modal .wbs-us-drawer-grid{grid-template-columns:1fr}#wbs-token-stats-modal .wbs-us-peak-top{padding:11px;gap:10px}#wbs-token-stats-modal .wbs-us-peak-val strong{font-size:18px}#wbs-token-stats-modal .wbs-us-peak-date{font-size:14px}#wbs-token-stats-modal .wbs-us-badges-grid{grid-template-columns:repeat(2,minmax(0,1fr))}#wbs-token-stats-modal .wbs-us-hour-bars{gap:2px}}',
+    '@media(max-width:1020px){#wbs-token-stats-modal .wbs-token-stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}#wbs-token-stats-modal .wbs-us-stat-strip{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:12px}#wbs-token-stats-modal .wbs-us-strip-item:nth-child(3){border-left:0}#wbs-token-stats-modal .wbs-us-strip-item:nth-child(n+3){border-top:1px solid var(--us-border);padding-top:10px}}',
+    '@media(max-width:860px){#wbs-token-stats-modal .wbs-usage-columns{grid-template-columns:1fr}}',
+    '@media(max-width:700px){.wbs-modal-mask.wbs-usage-modal-mask{padding:12px}#wbs-token-stats-modal .wbs-token-stats-modal{width:calc(100vw - 24px);max-width:calc(100vw - 24px);height:calc(100vh - 24px);max-height:calc(100vh - 24px)}}',
+    '@media(max-width:620px){#wbs-token-stats-modal .wbs-usage-header-inner{padding:12px 14px 10px}#wbs-token-stats-modal .wbs-usage-scroll{padding:14px 12px 20px}#wbs-token-stats-modal .wbs-usage-toolbar{gap:8px}#wbs-token-stats-modal .wbs-usage-segment button{padding:0 8px}#wbs-token-stats-modal .wbs-token-stats-section{padding:14px 12px;margin-bottom:12px}#wbs-token-stats-modal .wbs-token-stats-grid{gap:10px;margin-bottom:12px}#wbs-token-stats-modal .wbs-us-kpi{padding:12px}#wbs-token-stats-modal .wbs-us-kpi-spark{flex-basis:64px;min-width:44px}#wbs-token-stats-modal .wbs-us-stat-strip{margin-bottom:12px}#wbs-token-stats-modal .wbs-us-strip-item{padding:2px 12px}#wbs-token-stats-modal .wbs-us-rank-row{grid-template-columns:minmax(0,1fr) auto 46px;gap:8px}#wbs-token-stats-modal .wbs-usage-export-sheet{padding:12px}#wbs-token-stats-modal .wbs-usage-export-card{padding:18px 16px}}',
     '.wbs-modal.wbs-auto-discovery-modal{display:flex;flex-direction:column;width:min(980px,calc(100vw - 48px));max-width:calc(100vw - 48px);height:min(84vh,800px);max-height:calc(100vh - 48px);gap:0;padding:0;border:1px solid var(--wb-border-default,rgba(20,24,32,.14));border-radius:16px;box-shadow:0 24px 80px rgba(15,18,24,.22)}.wbs-auto-discovery-header{padding-bottom:14px}.wbs-auto-discovery-header .wbs-auto-modal-head{align-items:center;flex-wrap:wrap}.wbs-auto-discovery-head-actions{display:flex;align-items:center;gap:10px}.wbs-auto-discovery-header .wbs-auto-textbtn{white-space:normal;text-align:right}.wbs-auto-discovery-list{flex:1;gap:8px;padding-top:14px;scrollbar-width:thin;overscroll-behavior:contain}.wbs-auto-discovery-item{padding:13px 14px}.wbs-auto-discovery-footer{display:flex;align-items:center;margin:0}.wbs-auto-discovery-total{margin-right:auto;font-size:11px;color:var(--wb-color-text-secondary,#666)}.wbs-auto-discovery-header button:focus-visible{outline:2px solid var(--wb-button-primary-bg,#1f1f1f);outline-offset:2px}',
     '.wbs-auto-discovery-head-actions [data-auto-discovery-guide]{display:inline-flex;align-items:center;justify-content:center;min-height:30px;padding:6px 11px;border:1px solid var(--wb-button-primary-bg,#1f1f1f);border-radius:7px;background:var(--wb-button-primary-bg,#1f1f1f);color:var(--wb-button-primary-fg,#fff);font:inherit;font-size:11px;font-weight:600;text-decoration:none;white-space:nowrap;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.12)}.wbs-auto-discovery-head-actions [data-auto-discovery-guide]:hover{background:var(--wb-button-primary-bg-hover,var(--wb-button-primary-bg,#1f1f1f));color:var(--wb-button-primary-fg,#fff)}.wbs-auto-discovery-head-actions [data-auto-discovery-guide]:focus-visible{outline:2px solid var(--wb-button-primary-bg,#1f1f1f);outline-offset:2px}',
     '.wbs-modal.wbs-auto-guide-modal{box-sizing:border-box;width:min(520px,calc(100vw - 32px));max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);overflow:auto;padding:18px 20px}.wbs-auto-guide-body{font-size:12px;line-height:1.65;color:var(--wb-color-text-secondary,#666);overflow-wrap:anywhere}.wbs-auto-guide-body p{margin:0 0 10px}.wbs-auto-guide-body .wbs-auto-textbtn{padding:0;color:var(--wb-color-text-primary,#1f1f1f);text-decoration:underline;overflow-wrap:anywhere;text-align:left}.wbs-auto-guide-modal .wbs-modal-actions{margin-top:12px}.wbs-auto-guide-body .wbs-auto-textbtn:focus-visible{outline:2px solid var(--wb-button-primary-bg,#1f1f1f);outline-offset:2px}',

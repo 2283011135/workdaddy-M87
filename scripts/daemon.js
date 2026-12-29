@@ -57,7 +57,7 @@ const {
   restoreQuarantinedFiles,
 } = require('./session-quarantine.js');
 const sessionOps = require('./session-ops.js');
-const { createSessionDeleteCleanupQueue, cleanupOrphanEditorSdkDirs } = require('./session-delete-cleanup.js');
+const { createSessionDeleteCleanupQueue, createSessionSoftDeleteQueue, cleanupOrphanEditorSdkDirs } = require('./session-delete-cleanup.js');
 const { snapshotSessionDbBeforeDelete } = require('./session-db-snapshot.js');
 const { isAllowedApiHost } = require('./api-host.js');
 const {
@@ -92,6 +92,7 @@ const { inspectPersona, copyPersona, readPersonaSettings, listPersonaSources, co
 let sessionSync = require('./session-sync.js');
 const { createSessionPinSync } = require('./session-pin-sync');
 const {createCodeBuddyFiles} = require('./codebuddy-files.js');
+const {currentMigration, withMigration} = require('./codebuddy-migration.js');
 const { createAccountCreditCache } = require('./account-credit-cache.js');
 const { spawn, spawnSync, execFile } = require('child_process');
 const { createWallpaperRotation, pickWallpaperDirectory } = require('./wallpaper-rotation');
@@ -234,8 +235,11 @@ let AUTH_FILE = INITIAL_AUTH_FILE;
 const { extractCreditSegments, sortCreditSegments, mergeCreditSegments, parseEnterpriseUsage, ENTERPRISE_EDITIONS } = require('./credit-segments.js');
 const { buildCreditResourceBody } = require('./credit-resource-queries.js');
 const { fetchUsageSinceAnchor, startOfLocalDay } = require('./credit-request-usage.js');
-const { createCreditHistorySync, historyRange } = require('./credit-history-sync.js');
+const { createCreditHistorySync, historyRange, rangeFromDates } = require('./credit-history-sync.js');
 const { createCreditUsageStore } = require('./credit-usage-store.js');
+const { mergeCreditDaily, attributeCreditsToSessions, buildSessionDirectory, buildSpaceArchive } = require('./usage-insights.js');
+const { getUsageExportPack } = require('./usage-export-pack.js');
+const { createModelIconService } = require('./model-icons.js');
 const { createCodeBuddyRateLimitLogWatcher, RATE_LIMIT_REASON_CODE } = require('./codebuddy-rate-limit-log.js');
 const { scanTokenStatsCached, scanTokenWindow, tokenStatsCacheReady, readSessionSubagentUsage, readSessionRequestUsage, MAX_CACHE_DAYS: TOKEN_STATS_MAX_DAYS } = require('./token-stats.js');
 const { planBackupPeriods } = require('./session-owner-ledger.js');
@@ -289,7 +293,7 @@ const { forkedTitle, planForkAtMessage } = require('./session-fork.js');
 const { pipeline: transferPipeline } = require('node:stream/promises');
 const { replaceFileWithRetry, WINDOWS_TRANSIENT_CODES } = require('./atomic-file-write.js');
 const { parseUiPortState, profileUiPortCandidates } = require('./ui-port.js');
-const { renderStandaloneApp, HOST_DARK_COLORS, HOST_LIGHT_COLORS } = require('./standalone-app.js');
+const { renderStandaloneApp, renderStandaloneRobot, HOST_DARK_COLORS, HOST_LIGHT_COLORS } = require('./standalone-app.js');
 const {
   CAPABILITIES: AUTOMATION_CAPABILITIES,
   SCHEMA_VERSION: AUTOMATION_SCHEMA_VERSION,
@@ -455,7 +459,8 @@ if (DETECTED_WORKBUDDY_ROOT && DETECTED_WORKBUDDY_ROOT !== PROFILE.dataRoot) {
   pendingSessionRootNotice = '[sessions] 会话库位于数据目录的嵌套位置 已切换: ' + PROFILE.sessionDb + ' 原配置: ' + path.join(configuredRoot, 'workbuddy.db');
 }
 const DATA_DIR = defaultDataDir();
-// 删除会话时被占用的消息文件延迟清理队列：数据库行先删掉，残留文件定时重试清理。
+// 删除会话时被占用的消息文件延迟清理队列：数据库行先按官方语义软删（deleted_at），
+// 残留文件先快重试一次，仍被占用再按退避定时重试；清干净后立刻刷新存储占用统计。
 const sessionDeleteCleanup = createSessionDeleteCleanupQueue({
   dataDir: DATA_DIR,
   removeFiles: (id) => {
@@ -471,9 +476,12 @@ const sessionDeleteCleanup = createSessionDeleteCleanupQueue({
     }
   },
   isAlive: async (id) => {
-    const rows = await sqliteQuery('SELECT id FROM sessions WHERE id = ? LIMIT 1;', [id]);
+    // 软删宽限期内行仍在库里，但会话已经删除：此时仍要清理残留正文文件；
+    // 只有官方回收站恢复（deleted_at 被清空）或同名导入才视为复活，放弃清理。
+    const rows = await sqliteQuery('SELECT id FROM sessions WHERE id = ? AND deleted_at IS NULL LIMIT 1;', [id]);
     return Array.isArray(rows) && rows.length > 0;
   },
+  onCleaned: () => { try { if (typeof storageUsage !== 'undefined' && storageUsage) storageUsage.refresh('clientData'); } catch (_) {} },
   log: (message) => log('[sessions-delete-cleanup] ' + message),
 });
 function queueSessionDeleteCleanup(id, reason) {
@@ -486,6 +494,55 @@ function queueSessionDeleteCleanup(id, reason) {
   } catch (error) {
     log('[sessions-delete] 登记延迟清理失败 ' + value + ': ' + (error && error.message || error));
   }
+}
+// 会话列表版本号：任何删除/恢复都递增，面板在 2 秒一次的 /api/current 轮询里
+// 比对版本号，即使静默刷新被弹窗/批量模式/其它页签挡住也会强制重拉，避免列表里
+// 残留「看得见、点开却是新对话」的幽灵会话行。
+let sessionListRevision = 0;
+function bumpSessionListRevision() {
+  sessionListRevision += 1;
+}
+// 官方客户端的侧边栏只认 sessions.deleted_at：删除先写软删标，宽限期后再硬删行。
+// 期间若用户在官方回收站恢复，finalize 只处理仍处于 deleted_at 状态的行。
+const SOFT_DELETE_FINALIZE_DELAY_MS = Number(process.env.WORKDADDY_SOFT_DELETE_FINALIZE_MS) > 0
+  ? Number(process.env.WORKDADDY_SOFT_DELETE_FINALIZE_MS) : 5 * 60 * 1000;
+const sessionSoftDelete = createSessionSoftDeleteQueue({
+  dataDir: DATA_DIR,
+  delayMs: SOFT_DELETE_FINALIZE_DELAY_MS,
+  finalize: async (ids) => {
+    const rows = await sqliteQuery(
+      'SELECT id FROM sessions WHERE deleted_at IS NOT NULL AND id IN (' + sqlPlaceholders(ids) + ');', ids
+    );
+    const live = rows.map((row) => String(row.id || '')).filter(Boolean);
+    if (!live.length) return 0;
+    await sqliteTransaction([
+      { sql: 'DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(live) + ');', params: live },
+    ]);
+    for (const id of live) {
+      try { invalidateSessionSize(id); } catch (_) {}
+      try { if (SESSION_SEARCH) SESSION_SEARCH.removeSession(id); } catch (_) {}
+    }
+    bumpSessionListRevision();
+    log('[sessions-soft-delete] 延迟硬删 ' + live.length + ' 个已删会话行');
+    return live.length;
+  },
+  log: (message) => log('[sessions-soft-delete] ' + message),
+});
+// 删除完成后统一收口缓存与统计：会话体积、搜索索引、存储占用、残留文件与列表刷新。
+// 所有调用都是尽力而为，任何一项失败都不能把已经成功的删除变成失败响应。
+function refreshAfterSessionDeletion(ids = [], reason = 'sessions-delete', options = {}) {
+  bumpSessionListRevision();
+  const list = Array.from(new Set((Array.isArray(ids) ? ids : [ids]).map((id) => String(id || '').trim()).filter(Boolean)));
+  for (const id of list) {
+    try { if (typeof invalidateSessionSize === 'function') invalidateSessionSize(id); } catch (_) {}
+    try { if (typeof SESSION_SEARCH !== 'undefined' && SESSION_SEARCH && typeof SESSION_SEARCH.removeSession === 'function') SESSION_SEARCH.removeSession(id); } catch (_) {}
+  }
+  try { if (typeof storageUsage !== 'undefined' && storageUsage) storageUsage.refresh('clientData'); } catch (_) {}
+  try { if (typeof sessionDeleteCleanup !== 'undefined' && sessionDeleteCleanup) sessionDeleteCleanup.flush().catch(() => {}); } catch (_) {}
+  if (options.refreshHost === false) return Promise.resolve(false);
+  try { if (typeof reloadIdeWorkbenchWindows === 'function') reloadIdeWorkbenchWindows(reason); } catch (_) {}
+  const uid = String((((typeof currentAccount === 'function' ? currentAccount() : null) || {}).uid || '')).trim();
+  return refreshWorkBuddySessionList(uid, reason).catch(() => false);
 }
 // 回收官方内嵌编辑器遗留的 editor-sdk-* 孤立工作区目录：先读取会话库现有 id，
 // 查不到会话库时本次跳过（宁可不删），只清理名称匹配、不在库且超过保留天数的目录。
@@ -969,8 +1026,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
 // 模型页额度：宿主不下发 freeQuota 时按官方 rate-limit progress 代查。
-const DAEMON_VERSION = '5.2.0.23';
-const DAEMON_BUILD_ID = 'release-5.2.0.23-local.4';
+const DAEMON_VERSION = '5.2.0.24';
+const DAEMON_BUILD_ID = 'release-5.2.0.24-local.1';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -982,24 +1039,23 @@ const usageAnalytics = createUsageAnalytics({
   mode: STANDALONE_WINDOW ? 'standalone' : 'host',
   legacyIdFiles: [path.join(sharedDataDir(), 'installation-id')],
 });
-// 首启统计告知：每个版本第一次启动提示一次，确认后把版本号写进数据目录。
+// 首启统计告知：仅全新安装提示一次，确认后写进数据目录；更新版本不再重复提示。
 // 存服务端而不是 localStorage，覆盖安装或换窗口后不会重复提示。
 const TELEMETRY_NOTICE_FILE = path.join(DATA_DIR, 'telemetry-notice.json');
-function readTelemetryNoticeVersion() {
+const FIRST_INSTALL_NOTICE = usageAnalytics.firstInstall();
+function readTelemetryNoticeAcknowledged() {
   try {
     const raw = JSON.parse(fs.readFileSync(TELEMETRY_NOTICE_FILE, 'utf8'));
-    return String((raw && raw.version) || '');
+    return !!(raw && (raw.version || raw.acknowledgedAt));
   } catch (_) {
-    return '';
+    return false;
   }
 }
-function writeTelemetryNoticeVersion(version) {
-  const value = String(version || '').trim();
-  if (!value) return false;
-  try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
+function writeTelemetryNoticeAcknowledged() {
   const tmp = TELEMETRY_NOTICE_FILE + '.tmp';
   try {
-    fs.writeFileSync(tmp, JSON.stringify({ version: value, acknowledgedAt: Date.now() }) + '\n', { encoding: 'utf8', mode: 0o600 });
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify({ version: DAEMON_VERSION, acknowledgedAt: Date.now() }) + '\n', { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmp, TELEMETRY_NOTICE_FILE);
     return true;
   } catch (_) {
@@ -1008,6 +1064,7 @@ function writeTelemetryNoticeVersion(version) {
   }
 }
 // 成功的功能接口 → 统计功能名（白名单在 usage-analytics.js）。自动轮询与刷新类接口不登记，避免噪音。
+// 只按「用户完成一次主动操作」计 1 次：多步流程合并到完成点（更新只在应用成功时计），页签点击不再记录。
 const USAGE_ROUTE_FEATURES = Object.freeze({
   'POST api/switch': 'account_switch',
   'POST api/oauth/start': 'account_login',
@@ -1021,23 +1078,27 @@ const USAGE_ROUTE_FEATURES = Object.freeze({
   'POST api/sessions/shared-pool': 'session_pool',
   'POST api/sessions/sync-settings': 'session_sync',
   'POST api/sessions/auto-copy-all': 'session_sync',
-  'GET api/search': 'session_search',
+  'POST api/sessions/restore': 'session_restore',
+  'POST api/sessions/cleanup-empty': 'session_cleanup',
+  'POST api/sessions/purge-deleted': 'session_cleanup',
   'POST api/automations': 'automation_save',
   'POST api/automations/run': 'automation_run',
   'POST api/automations/discovery/import': 'automation_import',
   'POST api/automations/export': 'automation_export',
   'POST api/official-automations/run-now': 'automation_run',
   'POST api/theme-apply': 'theme_apply',
-  'POST api/theme-save': 'theme_apply',
+  'POST api/theme-save': 'theme_save',
   'POST api/theme-bg': 'wallpaper_set',
   'POST api/theme-image': 'wallpaper_set',
+  'POST api/wallpaper-rotation': 'wallpaper_rotation',
+  'POST api/wallpaper-rotation/next': 'wallpaper_rotation',
   'POST api/storage/logs/cleanup': 'storage_cleanup',
   'POST api/storage/backups/cleanup': 'storage_cleanup',
   'POST api/storage/client-temp/cleanup': 'storage_cleanup',
-  'POST api/update-download': 'update_install',
   'POST api/update-apply': 'update_install',
   'POST api/sleep-mode': 'sleep_mode',
   'POST api/growth/streak/claim': 'growth_claim',
+  'POST api/token-keepalive': 'auto_renew',
 });
 function noteUsageRouteSuccess(method, route, payload) {
   try {
@@ -1125,6 +1186,15 @@ const themeTextShadow = require('./theme-text-shadow.js').createThemeTextShadow(
 const MAX_BACKGROUND_BLUR_PX = 32;
 const CREDIT_USAGE_DB_FILE = path.join(DATA_DIR, 'credit-usage.db');
 const CREDIT_USAGE_STORE = createCreditUsageStore({ dbPath: CREDIT_USAGE_DB_FILE, profileId: PROFILE.id });
+// credit_history_days 已完成同步的自然日键（uid:YYYY-MM-DD）内存索引：供 credit-history-sync 同步判断缓存命中，
+// 持久数据仍以 SQLite credit_history_days 为准，重启或同步前会从库中重新加载。
+const creditDetailDayKeys = new Set();
+async function loadCreditDetailDayKeys(uids, fromDate, toDate) {
+  try {
+    const keys = await CREDIT_USAGE_STORE.listSyncedDayKeys(uids, fromDate, toDate);
+    for (const k of keys) creditDetailDayKeys.add(k);
+  } catch (_) { /* 库暂不可读时按未命中处理，允许重新拉取 */ }
+}
 const creditHistorySync = createCreditHistorySync({
   cacheFile: path.join(DATA_DIR, 'credit-stats-cache.json'),
   // 每个账号的 token 签发域可能不同（workbuddy.cn 新链 / codebuddy.cn 旧链）：
@@ -1136,7 +1206,20 @@ const creditHistorySync = createCreditHistorySync({
     const auth = refreshed.root.auth || {};
     return wdCompatAuthToken(auth);
   },
+  // 每拉完一个分块立即把官方请求明细写入永久 SQLite（credit_usage_records 从不自动清理），
+  // 一年后仍可查看小时节律与会话明细，不再只依赖会滚动的 JSON 日汇总。
+  saveHistoryUsage: async (args) => {
+    await CREDIT_USAGE_STORE.saveHistoryUsage(args);
+    const yesterday = startOfLocalDay(new Date());
+    yesterday.setDate(yesterday.getDate() - 1);
+    const start = startOfLocalDay(new Date(String(args.from) + 'T00:00:00'));
+    for (let d = start; d.getTime() <= yesterday.getTime() && !Number.isNaN(d.getTime()); d.setDate(d.getDate() + 1)) {
+      creditDetailDayKeys.add(String(args.uid) + ':' + todayStr(d));
+    }
+  },
+  isDetailSynced: (uid, date) => creditDetailDayKeys.has(String(uid) + ':' + String(date)),
 });
+let usageInsightsCreditFileCache = null;
 const CREDIT_USAGE_REFRESH_MS = 15000;
 const creditUsageSyncInFlight = new Map();
 const WATCH_INTERVAL = 3000; // 文件监听兜底
@@ -5054,6 +5137,8 @@ function requestDaemonStop(reason, detail) {
   if (daemonStopRequested) return;
   daemonStopRequested = true;
   try { daemonExitIntent.writeIntent(DATA_DIR, reason, detail); } catch (_) {}
+  // 守护进程退出后不会再拉起宿主，占位文件必须清掉，避免挡住独立应用的宿主退出自动收尾。
+  try { daemonExitIntent.clearHostRestartHold(DATA_DIR); } catch (_) {}
   try { log('[lifecycle] 准备退出 reason=' + reason); } catch (_) {}
   try { releaseDaemonLock(); } catch (_) {}
   try { stopCaffeinate(); } catch (_) {}
@@ -6874,6 +6959,41 @@ function resolveWorkBuddyBinary() {
   return selected ? (wbBinaryCache = healForeignRecord(selected)) : null;
 }
 
+// 模型图标目录懒加载单例：等 DATA_DIR 与 PROFILE 路径完成运行时自愈后再初始化。
+// 只读宿主文件，持久化仅写 WorkDaddy 自己的 DATA_DIR/model-icon-catalog.json。
+let modelIconCatalogService = null;
+function getModelIconCatalogService() {
+  if (modelIconCatalogService) return modelIconCatalogService;
+  modelIconCatalogService = createModelIconService({
+    dataDir: DATA_DIR,
+    dataRoot: String(PROFILE.dataRoot || ''),
+    modelsFile: String(PROFILE.modelsFile || ''),
+    profileId: PROFILE.id,
+    getBinaryCandidates: () => {
+      const bins = [];
+      if (wbBinaryCache) bins.push(wbBinaryCache);
+      try {
+        const target = readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id, runningBinary: wbBinaryCache || '' });
+        if (target && target.binary) bins.push(target.binary);
+      } catch (_) {}
+      try {
+        const resolved = resolveWorkBuddyBinary();
+        if (resolved) bins.unshift(resolved);
+      } catch (_) {}
+      if (PROFILE.appPath) bins.push(PROFILE.appPath);
+      for (const p of PROFILE.appPaths || []) if (p) bins.push(p);
+      return bins;
+    },
+  });
+  return modelIconCatalogService;
+}
+if (process.env.WORKDADDY_MODEL_ICONS_PREWARM !== '0') {
+  const modelIconPrewarmTimer = setTimeout(() => {
+    try { getModelIconCatalogService(); } catch (_) {}
+  }, 3000);
+  if (typeof modelIconPrewarmTimer.unref === 'function') modelIconPrewarmTimer.unref();
+}
+
 function runCommand(command, args, options = {}) {
   return new Promise((resolve) => {
     const timeoutMs = Number(options.timeoutMs) || 0;
@@ -7146,12 +7266,16 @@ async function quitWorkBuddyInternal() {
  * 继续压 120 秒会让 daemon 在用户关掉客户端后还赖两分钟，因此失败即撤销豁免。
  */
 async function quitWorkBuddy() {
+  // 主动退出宿主前先写占位：独立应用在宿主消失期间暂停自动退出，重新拉起宿主后清除。
+  try { daemonExitIntent.writeHostRestartHold(DATA_DIR, 120000); } catch (_) {}
   const previousSuppressedUntil = clientExitSuppressedUntil;
   clientExitSuppressedUntil = Date.now() + 120000;
   try {
     return await quitWorkBuddyInternal();
   } catch (error) {
     clientExitSuppressedUntil = Math.min(previousSuppressedUntil, Date.now());
+    // 宿主没能退出时撤销占位，之后用户手动关闭宿主仍能自动收尾。
+    try { daemonExitIntent.clearHostRestartHold(DATA_DIR); } catch (_) {}
     throw error;
   }
 }
@@ -7246,6 +7370,8 @@ function relaunchWorkBuddy() {
         child.once('spawn', resolve);
       });
       child.unref();
+      // 宿主已重新拉起：清除主动重启占位，宿主之后真正退出时独立应用恢复自动收尾。
+      try { daemonExitIntent.clearHostRestartHold(DATA_DIR); } catch (_) {}
       if (!IS_WIN) return;
       for (let attempt = 0; attempt < 5; attempt++) {
         await sleep(1000);
@@ -7262,6 +7388,7 @@ function relaunchWorkBuddy() {
         child.once('spawn', resolve);
       });
       child.unref();
+      try { daemonExitIntent.clearHostRestartHold(DATA_DIR); } catch (_) {}
       return;
     }
     if (!fs.existsSync(WORKBUDDY_BINARY)) {
@@ -7277,6 +7404,7 @@ function relaunchWorkBuddy() {
       child.once('spawn', resolve);
     });
     child.unref();
+    try { daemonExitIntent.clearHostRestartHold(DATA_DIR); } catch (_) {}
   })();
 }
 
@@ -7629,7 +7757,8 @@ async function assertSessionSyncIdle(sessionIds = [], options = {}) {
     let remaining = Math.min(pollMs, Math.max(0, timeoutMs - (Date.now() - startedAt)));
     while (remaining > 0) {
       const step = Math.min(200, remaining);
-      await new Promise((resolve) => setTimeout(resolve, step));
+      if (options.migration) await options.migration.wait('session', step);
+      else await new Promise((resolve) => setTimeout(resolve, step));
       if (isCancelled && isCancelled()) throw new Error('任务已停止');
       remaining -= step;
     }
@@ -8159,7 +8288,15 @@ function startAutomationRun(task, event = null) {
   run.completion = executeTask(task, { ...runDeps, profileId: PROFILE.id })
     .then(async (result) => {
       if (isCancelled()) throw new Error('任务已停止');
-      if (run.status === 'running') { run.status = 'success'; run.result = result; run.finishedAt = Date.now(); }
+      if (run.status === 'running') {
+        run.status = 'success';
+        run.result = result;
+        run.finishedAt = Date.now();
+        // 独立应用下手动运行接口已禁用，定时调度才是自动化的主要使用方式：成功完成一次计 1 次。
+        if (event && event.type === 'schedule') {
+          try { usageAnalytics.track('feature', 'automation_run', 1); } catch (_) {}
+        }
+      }
       log('[automation] finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error }));
     })
     .catch(async (error) => {
@@ -10495,15 +10632,17 @@ const CODEBUDDY_SESSIONS = PROFILE.kind === 'codebuddy' ? createCodeBuddySession
     return hideCodeBuddyDraftSessions(items, parsed);
   },
   writeChanges: async changes => {
-    await assertSessionSyncIdle(changes.map(change=>change.id));
+    await assertSessionSyncIdle(changes.map(change=>change.id), {migration:currentMigration()});
     return codeBuddyFiles.commit(changes, () => codeBuddyNative.writeSessions(changes), {
+      preserveConflicts: sharedSessionPoolEnabled(),
+      onArchive: dir => log('[shared-pool] 目标端同名目录已保留在 ' + path.join(PROFILE.historyRoot, dir)),
       // 原生服务在写入后掉线时，靠真实归属核对提交结果；否则一条已提交的
       // 迁移会被误判为未知，journal 永久阻塞后续切回账号。
       reconcile: async records => {
         const outcomes = await codeBuddyNative.reconcileMigrations(records.map(record => ({
           id: record.id,
-          userId: record.after && record.after.userId,
-          fromUserId: record.before && record.before.userId,
+          userId: record.after ? record.after.userId : record.userId,
+          fromUserId: record.before ? record.before.userId : record.fromUserId,
         })));
         log('[shared-pool] 归属核对: ' + JSON.stringify((outcomes || []).map(item => ({
           id: String(item.id || '').slice(0, 8),
@@ -13335,7 +13474,7 @@ async function reconcileOfficialSessionDeletions() {
   } catch (error) {
     // 会话库被占用或结构不一致时不能影响计划本身：跳过本次核对，下次切换再试。
     log('[sessions-auto-copy] 官方删除核对跳过: ' + error.message);
-    return { deleted: 0, cleared: 0 };
+    return { deleted: 0, cleared: 0, skipped: true };
   }
   if (deleted || cleared) {
     log(`[sessions-auto-copy] 官方删除核对 deleted=${deleted} cleared=${cleared}`);
@@ -13358,13 +13497,11 @@ async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = [])
     (deletionSync && (deletionSync.deleted || deletionSync.cleared)
       ? ' deletionSync=' + deletionSync.deleted + '/' + deletionSync.cleared
       : ''));
-  // 级联删除没有走过复制流程，官方列表不会自己感知：等任务结束后补一次刷新。
-  if (deletionSync && deletionSync.deleted > 0) {
-    const uid = String((currentAccount() || {}).uid || '').trim();
-    const refresh = setTimeout(() => {
-      refreshWorkBuddySessionList(uid, 'sessions-delete-sync').catch(() => {});
-    }, 3000);
-    if (refresh.unref) refresh.unref();
+  // 级联删除没有走过面板删除接口：立刻失效体积/存储统计、搜索索引与宿主列表，
+  // 不让已删会话和占用数字滞留到下一次切号或 5 分钟统计周期。
+  if (deletionSync && (deletionSync.deleted > 0 || deletionSync.cleared > 0)) {
+    refreshAfterSessionDeletion([], 'sessions-delete-sync');
+    try { SESSION_SEARCH.initialize().catch(() => {}); } catch (_) {}
   }
   return plan;
 }
@@ -13706,6 +13843,9 @@ async function sharedPoolOwnershipSummary() {
   }
 }
 
+// 归属迁移由 runOwnershipMigrationExclusive 串行执行。进度接口只读内存，
+// 不排在正在等待文件的 store.run 后面，也不泄露路径、账号或会话内容。
+let activePoolMigration = null;
 function sharedPoolPublicStatus() {
   const settings = readSharedSessionPool(DATA_DIR);
   // 能力开关而不是客户端类型：CodeDaddy 与 WorkDaddy 共用同一套会话池语义，
@@ -13718,12 +13858,13 @@ function sharedPoolPublicStatus() {
   // catalog 提交结果是否确认，必须同样暴露给面板，否则用户只会看到一条泛化告警。
   let codeBuddyMigration = { recoveryRequired: false, outcomes: [], reason: '' };
   try {
-    if (codeBuddyFiles) codeBuddyMigration = codeBuddyFiles.inspectMigration();
+    if (codeBuddyFiles && !activePoolMigration) codeBuddyMigration = codeBuddyFiles.inspectMigration();
   } catch (_) {}
   const codeBuddyRecoveryRequired = supported && PROFILE.kind === 'codebuddy'
     && codeBuddyMigration.recoveryRequired === true;
   return Object.assign({}, settings, {
     supported,
+    migrating: !!activePoolMigration,
     recoveryRequired: supported && (inspection.recoveryRequired === true || codeBuddyRecoveryRequired),
     recoveryReason: inspection.reason
       || (codeBuddyRecoveryRequired ? (codeBuddyMigration.reason || '会话迁移结果未确认 等待恢复') : ''),
@@ -14058,7 +14199,7 @@ function migrationCommitOutcomes(error) {
 // <uid>/CodeBuddyIDE/<uid>/history/<workspaceHash>/<conversationId>/ 存放。
 // 改 user_id 的同时必须搬移目录，否则新账号看得到行却读不到正文。
 // CODEBUDDY_SESSIONS.run 会把 SQL diff 交给 codeBuddyFiles.commit：
-// 先 rename 各账号目录、再改 catalog，任一步失败整批回滚。
+// 先保留目标端同名目录并搬移旧版正文，再改 catalog，按实际提交结果回滚。
 async function migrateCodeBuddyPoolOwnership(target, reason = 'shared-pool') {
   // 已核对完成但尚未删除的 journal 也会让后续 commit 拒绝执行；这里先按
   // 已记录的结果结算并清掉，保证「切回当前账号」不会被一条陈旧记录卡住。
@@ -14107,6 +14248,8 @@ async function migrateCodeBuddyPoolOwnership(target, reason = 'shared-pool') {
       log(`[${reason}] 检索索引归属同步失败 不影响本次迁移 : ${String(error && error.message || error).slice(0, 160)}`);
     }
   };
+  const migration = currentMigration();
+  migration?.setProgress(0, ids.length);
   if (!ids.length) {
     await syncOwnership(alreadyTargetIds);
     return { sessions: 0, spaces: 0, events: 0, spaceDedupe: null };
@@ -14172,7 +14315,16 @@ async function migrateCodeBuddyPoolOwnership(target, reason = 'shared-pool') {
       clearPendingOwnershipAccounting(pendingFile);
       moved += chunk.length;
       movedRows.push(...chunkRows);
+      migration?.setProgress(moved, ids.length);
+      // 让进度轮询有机会在两批之间返回。
+      if (migration && moved < ids.length) await new Promise(resolve => setImmediate(resolve));
     }
+    // 每批都会重新加载宿主视图。批次之间归属可能变化，不能仅凭计划条数报成功。
+    const after = await sqliteQuery(
+      'SELECT id, user_id FROM sessions WHERE deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0;'
+    );
+    const remaining = after.filter(row => row.id && row.user_id && row.user_id !== target).length;
+    if (remaining) throw new Error('共享池仍有 ' + remaining + ' 个会话归属其他账号，请在会话页切回当前账号');
   } finally {
     if (moved) log(`[${reason}] 会话归属迁移 -> ${target.slice(0, 8)} sessions=${moved}`);
     // lineage 与检索索引必须跟着已提交的批换归属，即使后续批失败或账本失败；
@@ -14203,8 +14355,24 @@ async function migrateSharedPoolOwnershipExclusive(targetUid, reason = 'shared-p
   const target = assertSessionAccountIdentity(targetUid);
   // 先把上次崩溃留下的待记账意图结算掉，再开始本次迁移：新旧意图混在一起时
   // 无法判断哪一段该由谁补记。
+  if (PROFILE.kind === 'codebuddy') {
+    return withMigration(async migration => {
+      activePoolMigration = migration;
+      try {
+        if (reason === 'shared-pool-reclaim' && codeBuddyFiles.inspectMigration().recoveryRequired) {
+          await codeBuddyFiles.recoverMigrations(records => codeBuddyNative.reconcileMigrations(records));
+          if (codeBuddyFiles.inspectMigration().recoveryRequired) {
+            throw Object.assign(new Error('上次迁移结果仍无法确认 请稍后重试'), {code:'CODEBUDDY_MIGRATION_RECOVERY_REQUIRED'});
+          }
+        }
+        await settlePendingOwnershipAccounting(reason);
+        return await migrateCodeBuddyPoolOwnership(target, reason);
+      } finally {
+        activePoolMigration = null;
+      }
+    });
+  }
   await settlePendingOwnershipAccounting(reason);
-  if (PROFILE.kind === 'codebuddy') return migrateCodeBuddyPoolOwnership(target, reason);
   const before = await sqliteQuery('SELECT id, user_id FROM sessions;');
   const ids = before.map((row) => String(row.id || '')).filter(isValidSessionId);
   const sessionMoves = before.filter((row) => String(row.user_id || '') !== target).length;
@@ -14313,7 +14481,7 @@ async function enableCodeBuddySharedPool(options = {}) {
     let warning = '';
     let recoveryRequired = false;
     try {
-      migrated = await migrateCodeBuddyPoolOwnership(uid, 'shared-pool-enable');
+      migrated = await migrateSharedPoolOwnership(uid, 'shared-pool-enable');
     } catch (error) {
       recoveryRequired = error && error.code === 'CODEBUDDY_MIGRATION_RECOVERY_REQUIRED';
       warning = recoveryRequired
@@ -14321,7 +14489,7 @@ async function enableCodeBuddySharedPool(options = {}) {
         : '归属迁移失败 将在下次账号切换时自动重试 ' + error.message;
       log('[shared-pool] ' + warning);
     }
-    log('[shared-pool] 已开启 CodeDaddy 会话按账号目录迁移 磁盘只保留一份');
+    log('[shared-pool] 已开启 CodeDaddy 共享池 ' + (warning ? '归属迁移未完成' : '归属已对齐'));
     return { settings, alreadyEnabled: false, deduped, migrated, backupDir: backup.dir, warning, recoveryRequired };
   } finally {
     if (release) { try { release(); } catch (_) {} }
@@ -14761,6 +14929,7 @@ const SHARED_POOL_OPERATION_LABELS = {
 };
 
 function sharedPoolBusyError() {
+  if (activePoolMigration) return Object.assign(new Error('会话归属正在迁移 请稍后重试'), {status:409, code:'SHARED_POOL_BUSY'});
   if (!sharedPoolOperationInFlight && !sharedPoolRestoreInProgress && !sharedPoolRowRepairInFlight) return null;
   const key = sharedPoolOperationInFlight || (sharedPoolRestoreInProgress ? 'restore' : 'repair');
   const running = SHARED_POOL_OPERATION_LABELS[key] || key;
@@ -18816,6 +18985,29 @@ function tokenLineageOwners() {
   }
 }
 
+// 按任意日期区间汇总 Token 用量（供用量报告导出使用）：与 /api/token-stats 共用同一份 366 天缓存与归属证据。
+function tokenStatsForRange(options = {}) {
+  const accounts = listAccounts(DATA_DIR);
+  const historyOptions = codeBuddyFiles ? codeBuddyFiles.tokenOptions({
+    refresh: options.refresh === true,
+    excludeOwners: codeBuddyForeignOwnerIds(),
+  }) : null;
+  const owners = historyOptions ? Promise.resolve(historyOptions.sessionAccounts)
+    : sqliteQuery('SELECT id, user_id FROM sessions WHERE deleted_at IS NULL;')
+      .then((rows) => Object.fromEntries(rows.map((row) => [String(row.id || ''), String(row.user_id || '')]).filter((item) => item[0] && item[1])));
+  return Promise.all([owners, tokenOwnerPeriods(), tokenRequestOwners()])
+    .then(([sessionAccounts, ownerPeriods, requestOwners]) => scanTokenStatsCached(PROFILE.dataRoot, {
+      ...(historyOptions || {}),
+      ...(codeBuddyFiles ? { cacheFile: path.join(DATA_DIR, 'token-stats-cache.json') } : {}),
+      ...options,
+      accountOptions: accounts,
+      sessionAccounts,
+      ownerPeriods,
+      requestOwners,
+      lineageOwners: tokenLineageOwners(),
+    }));
+}
+
 async function syncCurrentCreditUsage(uid, accessToken) {
   const existing = creditUsageSyncInFlight.get(uid);
   if (existing) return existing;
@@ -19196,13 +19388,19 @@ async function deleteSessionCopiesTransactional(rows) {
     const rulesRemoved = recordSessionDeletion(DATA_DIR, list, { preserveMembers: true, excludeLineageMembers: true });
     const deleteStatements = [];
     if (eventsTable) deleteStatements.push({ sql: 'DELETE FROM session_model_switch_events WHERE session_id IN (' + placeholders + ');', params: ids });
-    deleteStatements.push({ sql: 'DELETE FROM sessions WHERE id IN (' + placeholders + ');', params: ids });
+    // 先按官方删除语义写 deleted_at（保留行），让官方客户端侧边栏通过自己的
+    // 已删检测及时移除；正文已隔离清理，面板/搜索按 deleted_at 过滤。
+    // 行本身由延迟队列在宽限期后硬删，期间官方回收站恢复则不会硬删。
+    const stamp = Date.now();
+    deleteStatements.push({ sql: 'UPDATE sessions SET deleted_at = ?, updated_at = ? WHERE id IN (' + placeholders + ');', params: [stamp, stamp, ...ids] });
     await sqliteTransaction(deleteStatements);
+    sessionSoftDelete.enqueue(ids);
     recordSessionDeletion(DATA_DIR, list);
     ids.forEach((id) => {
       invalidateSessionSize(id);
       try { SESSION_SEARCH.removeSession(id); } catch (_) {}
     });
+    bumpSessionListRevision();
     const committed = op.commit();
     if (committed && committed.journalPending) {
       log('[sessions-delete] 提交日志写入未完成 操作=' + String(committed.id || '')
@@ -19271,7 +19469,8 @@ async function deleteSessionCopies(memberIds, matchedRows, options = {}) {
     );
     filesRemoved = await codeBuddyFiles.deleteSessions(ids, removeRecords);
     if (record) recordSessionDeletion(DATA_DIR, rows);
-    ids.forEach((id) => invalidateSessionSize(id));
+    if (typeof refreshAfterSessionDeletion === 'function') refreshAfterSessionDeletion(ids, 'sessions-delete-copies', { refreshHost: false });
+    else ids.forEach((id) => invalidateSessionSize(id));
     try {
       if (typeof deleteInspirationsForConversations === 'function') deleteInspirationsForConversations(ids);
     } catch (error) {
@@ -19281,16 +19480,203 @@ async function deleteSessionCopies(memberIds, matchedRows, options = {}) {
   }
   for (const id of ids) filesRemoved += deleteSessionFiles(wbHome, id);
   const rulesRemoved = record ? recordSessionDeletion(DATA_DIR, rows, deletionOptions) : 0;
-  await sqliteRun('DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(ids) + ');', ids);
+  const stamp = Date.now();
+  await sqliteRun('UPDATE sessions SET deleted_at = ?, updated_at = ? WHERE id IN (' + sqlPlaceholders(ids) + ');', [stamp, stamp, ...ids]);
+  sessionSoftDelete.enqueue(ids);
   // 清理并记录家族关系后才能让后续同步看到完整的「已删除」语义。
   if (record) recordSessionDeletion(DATA_DIR, rows);
-  ids.forEach((id) => invalidateSessionSize(id));
+  if (typeof refreshAfterSessionDeletion === 'function') refreshAfterSessionDeletion(ids, 'sessions-delete-copies');
+  else ids.forEach((id) => invalidateSessionSize(id));
   try {
     if (typeof deleteInspirationsForConversations === 'function') deleteInspirationsForConversations(ids);
   } catch (error) {
     log('[inspiration] 清理已删除会话灵感失败: ' + String(error && error.message || error));
   }
   return { deleted: ids.length, filesRemoved, rulesRemoved };
+}
+
+// ---- 用量洞察只读缓存：官方 changes-index 与 space-history（绝不读取 470MB 级的 file-tree-manifests，绝不写盘）----
+const USAGE_DIR_BATCH = 32;
+const USAGE_CHANGES_MAX_FILE_BYTES = 8 * 1024 * 1024;
+const USAGE_CHANGES_MAX_FILES = 10000;
+const USAGE_HISTORY_TTL_MS = 30 * 1000;
+let usageChangesIndexCache = { dir: '', sig: '', at: 0, value: null, pending: null };
+let usageSpaceHistoryCache = { at: 0, value: null, pending: null };
+const usageArchiveWarned = new Set();
+function usageInsightsDebugOnce(key) {
+  if (usageArchiveWarned.has(key)) return false;
+  usageArchiveWarned.add(key);
+  return true;
+}
+
+async function readJsonFilesInBatches(files, onDoc, label) {
+  for (let i = 0; i < files.length; i += USAGE_DIR_BATCH) {
+    const batch = files.slice(i, i + USAGE_DIR_BATCH);
+    await Promise.all(batch.map(async (item) => {
+      try {
+        const text = await fs.promises.readFile(item.full, 'utf8');
+        onDoc(JSON.parse(text), item.name);
+      } catch (error) {
+        // 单文件损坏或正在被官方覆写时跳过该文件，不影响其他会话归属
+        if (usageInsightsDebugOnce(label)) log('[usage-insights] 跳过损坏档案 ' + label + ': ' + String(error && error.message || error));
+      }
+    }));
+  }
+}
+
+async function listJsonFilesWithStat(dir, cap) {
+  let names;
+  try { names = await fs.promises.readdir(dir); } catch (_) { return []; }
+  names = names.filter(name => name.endsWith('.json')).slice(0, cap + 500);
+  const items = [];
+  for (let i = 0; i < names.length; i += 64) {
+    const batch = names.slice(i, i + 64);
+    const stats = await Promise.all(batch.map(async (name) => {
+      const full = path.join(dir, name);
+      try {
+        const st = await fs.promises.stat(full);
+        if (!st.isFile()) return null;
+        return { name, full, size: st.size, mtimeMs: st.mtimeMs };
+      } catch (_) { return null; }
+    }));
+    for (const st of stats) if (st) items.push(st);
+  }
+  items.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return items.slice(0, cap);
+}
+
+function directorySignature(items, maxFileBytes) {
+  let count = 0, bytes = 0, maxMtime = 0;
+  for (const item of items) {
+    if (item.size > maxFileBytes) continue;
+    count++;
+    bytes += item.size;
+    if (item.mtimeMs > maxMtime) maxMtime = item.mtimeMs;
+  }
+  return count + ':' + bytes + ':' + Math.round(maxMtime);
+}
+
+function readUsageChangesIndexMap() {
+  const dataRoot = String((PROFILE && PROFILE.dataRoot) || '').trim();
+  const dir = dataRoot ? path.join(dataRoot, 'changes-index') : '';
+  const now = Date.now();
+  if (usageChangesIndexCache.value && usageChangesIndexCache.dir === dir && now - usageChangesIndexCache.at < USAGE_HISTORY_TTL_MS) {
+    return Promise.resolve(usageChangesIndexCache.value);
+  }
+  if (usageChangesIndexCache.pending && usageChangesIndexCache.dir === dir) return usageChangesIndexCache.pending;
+  const task = (async () => {
+    const empty = { requestToSession: Object.create(null), filePathsBySession: Object.create(null) };
+    if (!dir) return { sig: '', value: empty };
+    const listed = await listJsonFilesWithStat(dir, USAGE_CHANGES_MAX_FILES);
+    const sig = directorySignature(listed, USAGE_CHANGES_MAX_FILE_BYTES);
+    if (usageChangesIndexCache.value && usageChangesIndexCache.dir === dir && usageChangesIndexCache.sig === sig) {
+      return { sig, value: usageChangesIndexCache.value, reused: true };
+    }
+    const requestToSession = Object.create(null);
+    const fileSets = new Map();
+    const files = listed.filter(item => item.size <= USAGE_CHANGES_MAX_FILE_BYTES);
+    await readJsonFilesInBatches(files, (doc, fileName) => {
+      const sid = String(fileName || '').replace(/\.json$/i, '').trim();
+      if (!sid || !doc || typeof doc !== 'object' || !Array.isArray(doc.changes)) return;
+      let set = fileSets.get(sid);
+      for (const ch of doc.changes) {
+        if (!ch || typeof ch !== 'object') continue;
+        const rid = String(ch.requestId || '').trim();
+        const convId = String(ch.conversationId || '').trim() || sid;
+        if (rid && convId && !Object.prototype.hasOwnProperty.call(requestToSession, rid)) requestToSession[rid] = convId;
+        if (!set) { set = new Set(); fileSets.set(sid, set); }
+        if (set.size < 200 && Array.isArray(ch.files)) {
+          for (const f of ch.files) {
+            const fp = String((f && f.filePath) || '').trim();
+            if (fp) set.add(fp);
+            if (set.size >= 200) break;
+          }
+        }
+      }
+    }, 'changes-index');
+    const filePathsBySession = Object.create(null);
+    for (const [sid, set] of fileSets.entries()) filePathsBySession[sid] = Array.from(set);
+    return { sig, value: { requestToSession, filePathsBySession } };
+  })();
+  usageChangesIndexCache.dir = dir;
+  usageChangesIndexCache.pending = task.then((out) => out.value, (error) => { throw error; });
+  return task.then((out) => {
+    usageChangesIndexCache = { dir, sig: out.sig, at: Date.now(), value: out.value, pending: null };
+    return out.value;
+  }, (error) => {
+    usageChangesIndexCache.pending = null;
+    throw error;
+  });
+}
+
+function readSpaceHistoryArchives() {
+  const now = Date.now();
+  if (usageSpaceHistoryCache.value && now - usageSpaceHistoryCache.at < USAGE_HISTORY_TTL_MS) {
+    return Promise.resolve(usageSpaceHistoryCache.value);
+  }
+  if (usageSpaceHistoryCache.pending) return usageSpaceHistoryCache.pending;
+  const dataRoot = String((PROFILE && PROFILE.dataRoot) || '').trim();
+  const task = (async () => {
+    const spaceSnapshots = Object.create(null);
+    const conversationHistory = Object.create(null);
+    if (dataRoot) {
+      const base = path.join(dataRoot, 'space-history');
+      const [spaceFiles, convFiles] = await Promise.all([
+        listJsonFilesWithStat(path.join(base, 'spaces'), 20000),
+        listJsonFilesWithStat(path.join(base, 'conversations'), 20000),
+      ]);
+      await Promise.all([
+        readJsonFilesInBatches(spaceFiles, (doc, fileName) => {
+          const id = String(fileName || '').replace(/\.json$/i, '').trim();
+          if (id && doc && Array.isArray(doc.snapshots)) spaceSnapshots[id] = doc.snapshots;
+        }, 'space-history/spaces'),
+        readJsonFilesInBatches(convFiles, (doc, fileName) => {
+          const id = String(fileName || '').replace(/\.json$/i, '').trim();
+          if (id && doc && Array.isArray(doc.spaceIdHistory)) conversationHistory[id] = doc.spaceIdHistory;
+        }, 'space-history/conversations'),
+      ]);
+    }
+    return { spaceSnapshots, conversationHistory };
+  })();
+  usageSpaceHistoryCache.pending = task;
+  return task.then((value) => {
+    usageSpaceHistoryCache = { at: Date.now(), value, pending: null };
+    return value;
+  }, (error) => {
+    usageSpaceHistoryCache.pending = null;
+    throw error;
+  });
+}
+
+async function readSessionUsageCreditMaps(neededRids) {
+  const map = Object.create(null);
+  const store = CODEBUDDY_SESSIONS || SESSION_DB;
+  if (!store || typeof store.all !== 'function') return map;
+  const wanted = (rid) => rid && (!neededRids || neededRids.has(rid));
+  try {
+    const rows = await store.all('SELECT session_id, request_id FROM session_usage_credit;', []);
+    for (const r of rows || []) {
+      const sid = String((r && r.session_id) || '').trim();
+      const rid = String((r && r.request_id) || '').trim();
+      if (sid && wanted(rid)) map[rid] = sid;
+    }
+  } catch (_) {}
+  try {
+    const rows = await store.all('SELECT session_id, credit_json FROM session_usage;', []);
+    for (const r of rows || []) {
+      const sid = String((r && r.session_id) || '').trim();
+      const raw = r && r.credit_json;
+      if (!sid || !raw || typeof raw !== 'string') continue;
+      try {
+        const obj = JSON.parse(raw);
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+        for (const rid of Object.keys(obj).slice(0, 50000)) {
+          if (wanted(rid) && !Object.prototype.hasOwnProperty.call(map, rid)) map[rid] = sid;
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return map;
 }
 
 // 本仓库 Release 查询：列出 2283011135 的 local 修订版，供关于页「下载本仓库最新版」按钮使用。
@@ -20518,23 +20904,19 @@ function handleApi(req, res) {
     return json(res, 200, { ok: true });
   }
 
-  // 面板侧匿名统计入口：页签点击与面板打开活跃；只接受白名单名字，不接收任何账号或会话内容。
+  // 面板侧匿名统计入口：只接受功能白名单名字，不接收页签点击、账号或会话内容。
   if (req.method === 'POST' && p === '/api/usage/track') {
     return readBody(req).then((body) => {
-      const kind = body && (body.kind === 'tab' || body.kind === 'feature') ? body.kind : '';
+      const kind = body && body.kind === 'feature' ? 'feature' : '';
       const recorded = usageAnalytics.track(kind, String((body && body.name) || ''), 1);
       return json(res, 200, { ok: true, recorded });
     }).catch(() => json(res, 400, { ok: false, error: '统计事件无效' }));
   }
 
   if (req.method === 'POST' && p === '/api/usage/active') {
-    return readBody(req).then((body) => {
-      const recorded = usageAnalytics.active({
-        locale: body && body.locale === 'en' ? 'en' : 'zh',
-        theme: body && body.theme,
-      });
-      return json(res, 200, { ok: true, recorded });
-    }).catch(() => json(res, 400, { ok: false, error: '统计事件无效' }));
+    req.resume();
+    const recorded = usageAnalytics.active();
+    return json(res, 200, { ok: true, recorded });
   }
 
   if (req.method === 'GET' && p === '/api/telemetry-settings') {
@@ -20544,25 +20926,17 @@ function handleApi(req, res) {
       managed: telemetryEnvironmentOverride() === null,
       available: !!usageAnalytics.endpoint(),
       appVersion: DAEMON_VERSION,
-      noticeVersion: readTelemetryNoticeVersion(),
+      noticePending: FIRST_INSTALL_NOTICE && !readTelemetryNoticeAcknowledged(),
     });
   }
 
-  // 首启统计告知的确认：只接受当前版本号，旧页面残留的请求不会把新版本标成已读。
+  // 首次安装统计告知的确认：只写一次确认标记，之后更新版本不再提示。
   if (req.method === 'POST' && p === '/api/telemetry-notice') {
-    return readBody(req).then((body) => {
-      const version = String((body && body.version) || '').trim();
-      if (!version || version.length > 64) {
-        return json(res, 400, { ok: false, error: '统计告知版本号无效' });
-      }
-      if (version !== DAEMON_VERSION) {
-        return json(res, 409, { ok: false, error: '版本已变化 请刷新面板' });
-      }
-      if (!writeTelemetryNoticeVersion(version)) {
-        return json(res, 500, { ok: false, error: '保存统计告知状态失败' });
-      }
-      return json(res, 200, { ok: true, version });
-    });
+    req.resume();
+    if (!writeTelemetryNoticeAcknowledged()) {
+      return json(res, 500, { ok: false, error: '保存统计告知状态失败' });
+    }
+    return json(res, 200, { ok: true });
   }
 
   if (req.method === 'POST' && p === '/api/telemetry-settings') {
@@ -21289,15 +21663,21 @@ function handleApi(req, res) {
           ...(historyOptions || {}),
           ...(codeBuddyFiles ? {cacheFile:path.join(DATA_DIR,'token-stats-cache.json')} : {}),
           days,
+          ...(url.searchParams.get('from') ? { from: url.searchParams.get('from') } : {}),
+          ...(url.searchParams.get('until') ? { until: url.searchParams.get('until') } : {}),
           account: url.searchParams.get('account') || '',
           model: url.searchParams.get('model') || '',
+          includeDimensions: url.searchParams.get('dimensions') === '1',
           accountOptions: accounts,
           sessionAccounts,
           ownerPeriods,
           requestOwners,
           lineageOwners: tokenLineageOwners(),
         });
-        return json(res, 200, { ok: true, stats, accounts: accounts.map((a) => ({ uid: a.uid, nickname: a.nickname || '', phone: a.phone || '' })) });
+        // requestSessions / minuteTimeline / sessionCwds 只供 daemon 内部归属计算，HTTP 响应只带会话与日小时聚合
+        const publicStats = Object.fromEntries(Object.entries(stats).filter(([key]) =>
+          key !== 'requestSessions' && key !== 'minuteTimeline' && key !== 'sessionCwds'));
+        return json(res, 200, { ok: true, stats: publicStats, accounts: accounts.map((a) => ({ uid: a.uid, nickname: a.nickname || '', phone: a.phone || '' })) });
       })
       .catch((e) => {
       log('[token-stats] 统计失败: ' + e.message);
@@ -21332,16 +21712,25 @@ function handleApi(req, res) {
     }
   }
 
+  // 积分历史查询：支持近 N 天（1–365）或任意 from/to 自然日区间；上一周期只读缓存不额外请求。
+  function creditStatsRange(source) {
+    if (source && source.from && source.to) return rangeFromDates(source.from, source.to);
+    return historyRange(source && source.days !== undefined ? source.days : 7);
+  }
   if (req.method === 'GET' && p === '/api/credit-stats') {
         try {
-      const range = historyRange(url.searchParams.get('days') || 7);
+      const range = creditStatsRange({
+        days: url.searchParams.get('days') || 7,
+        from: url.searchParams.get('from') || '',
+        to: url.searchParams.get('to') || '',
+      });
       const accounts = listAccountsWithRuntimeTokenCache();
       const activeAccounts = accounts.filter(account => !isAccountIdentityExpired(account) && account.authRejected !== true);
       const uid = url.searchParams.get('account') || '';
       const selected = uid ? activeAccounts.filter(a => a.uid === uid) : activeAccounts;
       if (uid && !selected.length) return json(res, 400, { ok: false, error: '账号选择无效' });
       if (!selected.length) return json(res, 400, { ok: false, error: '没有可查询积分的有效账号' });
-      creditHistorySync.start({ accounts: selected, days: range.days });
+      creditHistorySync.start({ accounts: selected, days: range.days, from: range.from, to: range.to });
       return creditHistorySync.wait().then(result => json(res, 200, { ok: true, ...result,
         accounts: activeAccounts.map(a => ({ uid: a.uid, nickname: a.nickname || '' })) }));
     } catch (error) { return json(res, error.status || 400, { ok: false, error: error.message }); }
@@ -21350,8 +21739,9 @@ function handleApi(req, res) {
     return json(res, 200, { ok: true, job: creditHistorySync.status() });
   }
   if (req.method === 'POST' && p === '/api/credit-stats') {
-        return readBody(req).then((body) => {
-      const range = historyRange(body && body.days !== undefined ? body.days : 7);
+        return readBody(req).then(async (body) => {
+      const range = creditStatsRange(body || {});
+      const detail = !!(body && body.detail === true);
       const requested = body && body.uids;
       const accounts = listAccountsWithRuntimeTokenCache();
       if (requested !== undefined && (!Array.isArray(requested) || requested.some(uid =>
@@ -21361,10 +21751,428 @@ function handleApi(req, res) {
       const activeAccounts = accounts.filter(account => !isAccountIdentityExpired(account) && account.authRejected !== true);
       const selected = requested === undefined ? activeAccounts : activeAccounts.filter(account => requested.includes(account.uid));
       if (!selected.length) return json(res, 400, { ok: false, error: '请先选择账号' });
-      return json(res, 202, { ok: true, job: creditHistorySync.start({ accounts: selected, days: range.days }),
+      if (detail) await loadCreditDetailDayKeys(selected.map(a => a.uid), range.from, range.to);
+      return json(res, 202, { ok: true, job: creditHistorySync.start({ accounts: selected, days: range.days, from: range.from, to: range.to, detail }),
         accounts: activeAccounts.map(a => ({ uid: a.uid, nickname: a.nickname || '' })) });
     }).catch(error => json(res, error.status || 400, { ok: false,
-      error: error.status === 409 ? '另一个积分查询正在进行 请稍后重试' : '查询参数无效 请选择近 7 30 或 90 天' }));
+      error: error.status === 409 ? '另一个积分查询正在进行 请稍后重试' : '查询参数无效 请选择 1 至 365 天或有效的日期区间' }));
+  }
+
+  // 用量洞察本地只读聚合：积分日汇总（JSON 缓存与永久 SQLite 并集）、小时分布、积分会话归属与会话/工作区目录。
+  // 绝不触发上游请求或启动同步任务；已删会话仍从 sessions 表取标题；空间名严格走官方 spaces.name。
+  if (req.method === 'GET' && p === '/api/usage-insights') {
+    return (async () => {
+      try {
+        const now = Date.now();
+        const fromDate = startOfLocalDay(new Date(now));
+        fromDate.setDate(fromDate.getDate() - 364);
+        const fromKey = todayStr(fromDate), toKey = todayStr(new Date(now));
+        const fromTime = fromDate.getTime(), toTime = now + 1;
+        const accountFilter = String(url.searchParams.get('account') || '').trim();
+        const allAccounts = listAccounts(DATA_DIR);
+        const uids = Array.from(new Set(allAccounts.map(a => String(a.uid || '')).filter(Boolean)));
+        const creditUids = accountFilter ? uids.filter(u => u === accountFilter) : uids;
+
+        // 1) Token 维度（含 requestSessions 与分钟活跃时间线，仅内存用于积分归属，不回传给 HTTP）
+        let tokenDims = { sessionBreakdown: [], hourlyBreakdown: [], requestSessions: {}, sessionCwds: {}, minuteTimeline: [] };
+        try {
+          const full = await tokenStatsForRange({ days: 365, includeDimensions: true });
+          tokenDims = {
+            sessionBreakdown: full.sessionBreakdown || [],
+            hourlyBreakdown: full.hourlyBreakdown || [],
+            requestSessions: full.requestSessions || {},
+            sessionCwds: full.sessionCwds || {},
+            minuteTimeline: full.minuteTimeline || [],
+          };
+        } catch (err) {
+          log('[usage-insights] Token 维度读取失败 仅返回积分与目录: ' + err.message);
+        }
+
+        // 2) 积分日汇总合并与请求明细（SQLite 永久存储）
+        let jsonRows = [];
+        try {
+          const cacheFile = path.join(DATA_DIR, 'credit-stats-cache.json');
+          const st = fs.statSync(cacheFile);
+          if (!usageInsightsCreditFileCache || usageInsightsCreditFileCache.mtimeMs !== st.mtimeMs || usageInsightsCreditFileCache.size !== st.size) {
+            const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+            usageInsightsCreditFileCache = { mtimeMs: st.mtimeMs, size: st.size, rows: parsed && Array.isArray(parsed.daily) ? parsed.daily : [] };
+          }
+          jsonRows = usageInsightsCreditFileCache.rows;
+        } catch (_) {}
+        const [sqliteDaily, requestRows] = await Promise.all([
+          creditUids.length ? CREDIT_USAGE_STORE.listDailyUsageRange(creditUids, fromKey, toKey).catch(() => []) : Promise.resolve([]),
+          creditUids.length ? CREDIT_USAGE_STORE.listRequestRows(creditUids, fromTime, toTime).catch(() => []) : Promise.resolve([]),
+        ]);
+        const creditDaily = mergeCreditDaily(jsonRows, sqliteDaily, { uids: creditUids, from: fromKey, to: toKey });
+        await loadCreditDetailDayKeys(creditUids, fromKey, toKey);
+        const syncedDayCount = Array.from(creditDetailDayKeys).filter(k => {
+          const sep = k.lastIndexOf(':');
+          const day = sep >= 0 ? k.slice(sep + 1) : '';
+          const uid = sep >= 0 ? k.slice(0, sep) : '';
+          return day >= fromKey && day <= toKey && (!accountFilter || uid === accountFilter) && (!uid || creditUids.includes(uid));
+        }).length;
+
+        const hourlyMap = new Map();
+        for (const row of requestRows) {
+          const ts = Number(row.requestTime);
+          if (!Number.isFinite(ts)) continue;
+          const date = new Date(ts);
+          const day = todayStr(date);
+          if (day < fromKey || day > toKey) continue;
+          const hour = date.getHours();
+          const key = day + ':' + hour + ':' + row.uid;
+          const cell = hourlyMap.get(key) || { day, hour, account: String(row.uid || ''), total: 0, calls: 0 };
+          cell.total += Number(row.credit) || 0;
+          cell.calls += 1;
+          hourlyMap.set(key, cell);
+        }
+        const creditHourlyBreakdown = Array.from(hourlyMap.values()).map(row => ({
+          ...row, total: Math.round(row.total * 100) / 100,
+        }));
+
+        // 官方精确请求账本补充映射：session_usage / session_usage_credit 与 changes-index（均为一一对应的官方 requestId 记录，不按比例摊派）
+        const neededRids = new Set();
+        for (const row of requestRows) {
+          const rid = String((row && row.requestId) || '');
+          if (rid && !tokenDims.requestSessions[rid]) neededRids.add(rid);
+        }
+        const [changesIdxRaw, spaceHistoryRaw] = await Promise.all([
+          readUsageChangesIndexMap().catch(() => ({ requestToSession: {}, filePathsBySession: {} })),
+          readSpaceHistoryArchives().catch(() => ({ spaceSnapshots: {}, conversationHistory: {} })),
+        ]);
+        const changesIdx = changesIdxRaw || { requestToSession: {}, filePathsBySession: {} };
+        const spaceHistory = spaceHistoryRaw || { spaceSnapshots: {}, conversationHistory: {} };
+        const suMaps = await readSessionUsageCreditMaps(neededRids).catch(() => Object.create(null));
+        const requestSessionFallbacks = Object.create(null);
+        for (const rid of neededRids) {
+          const fromChanges = changesIdx.requestToSession && changesIdx.requestToSession[rid];
+          if (fromChanges) requestSessionFallbacks[rid] = fromChanges;
+        }
+        for (const [rid, sid] of Object.entries(suMaps)) {
+          if (sid && neededRids.has(rid)) requestSessionFallbacks[rid] = sid;
+        }
+
+        const attributed = attributeCreditsToSessions(requestRows, {
+          requestSessions: tokenDims.requestSessions,
+          requestSessionFallbacks,
+          minuteTimeline: tokenDims.minuteTimeline,
+          fromKey,
+          toKey,
+        });
+
+        // 3) 会话目录：只为近一年确有 Token 或积分消耗的会话建目录，查询不过滤 deleted_at 以保留已删会话标题
+        // 非工作区（is_playground=1）归并到「未在工作区」；已删除/已清除记录的工作区在一年内有用量时仍完整计入。
+        const wantedIds = new Set();
+        const fallbacks = Object.create(null);
+        const usageDaySets = new Map();
+        const noteUsageDay = (sid, day) => {
+          if (!sid || !/^\d{4}-\d{2}-\d{2}$/.test(String(day || ''))) return;
+          let set = usageDaySets.get(sid);
+          if (!set) { set = new Set(); usageDaySets.set(sid, set); }
+          set.add(String(day));
+        };
+        for (const row of tokenDims.sessionBreakdown) {
+          const sid = String(row.sessionId);
+          wantedIds.add(sid);
+          noteUsageDay(sid, row.day);
+          const fb = fallbacks[sid] || (fallbacks[sid] = { cwd: '', account: '', lastAt: 0 });
+          if (!fb.account && row.account) fb.account = String(row.account);
+          if (Number(row.lastAt) > fb.lastAt) fb.lastAt = Number(row.lastAt);
+        }
+        for (const [sid, cwd] of Object.entries(tokenDims.sessionCwds || {})) {
+          wantedIds.add(sid);
+          const fb = fallbacks[sid] || (fallbacks[sid] = { cwd: '', account: '', lastAt: 0 });
+          if (!fb.cwd && cwd) fb.cwd = String(cwd);
+        }
+        for (const row of attributed.sessionBreakdown) {
+          const sid = String(row.sessionId);
+          wantedIds.add(sid);
+          noteUsageDay(sid, row.day);
+          if (!fallbacks[sid]) fallbacks[sid] = { cwd: '', account: '', lastAt: 0 };
+        }
+        const creditLastAtBySession = new Map();
+        for (const row of requestRows) {
+          const ts = Number(row && row.requestTime) || 0;
+          if (ts <= 0) continue;
+          const rid = String((row && row.requestId) || '');
+          const sid = (tokenDims.requestSessions && tokenDims.requestSessions[rid]) || requestSessionFallbacks[rid] || '';
+          if (!sid) continue;
+          if (ts > (creditLastAtBySession.get(sid) || 0)) creditLastAtBySession.set(sid, ts);
+        }
+        const usageDaysBySession = Object.create(null);
+        for (const sid of wantedIds) {
+          const fb = fallbacks[sid] || (fallbacks[sid] = { cwd: '', account: '', lastAt: 0 });
+          const creditLast = creditLastAtBySession.get(sid) || 0;
+          if (creditLast > fb.lastAt) fb.lastAt = creditLast;
+          const files = changesIdx.filePathsBySession && changesIdx.filePathsBySession[sid];
+          if (Array.isArray(files) && files.length) fb.filePaths = files;
+          usageDaysBySession[sid] = Array.from(usageDaySets.get(sid) || []).sort();
+        }
+
+        let sessionRows = [];
+        let spaceRowsAll = [], spaceFolderRows = [];
+        try {
+          const store = CODEBUDDY_SESSIONS || SESSION_DB;
+          const cols = await store.all('PRAGMA table_info(sessions);', []);
+          const hasSpaceId = cols.some(c => String(c.name || '') === 'space_id');
+          const hasIsPlayground = cols.some(c => String(c.name || '') === 'is_playground');
+          sessionRows = await store.all(
+            'SELECT id, cwd, user_id, title, custom_title, created_at, updated_at, last_activity_at, deleted_at' +
+            (hasSpaceId ? ', space_id' : '') + (hasIsPlayground ? ', is_playground' : '') + ' FROM sessions;', []
+          );
+        } catch (err) {
+          log('[usage-insights] 会话表读取失败 使用 Token 路径兜底: ' + err.message);
+        }
+        try {
+          const store = CODEBUDDY_SESSIONS || SESSION_DB;
+          spaceRowsAll = await store.all('SELECT id, user_id, name, primary_folder_path, create_folder_path, deleted_at, created_at, updated_at FROM spaces;', []) || [];
+        } catch (_) {
+          try {
+            const store = CODEBUDDY_SESSIONS || SESSION_DB;
+            spaceRowsAll = await store.all('SELECT id, user_id, name, primary_folder_path, create_folder_path FROM spaces;', []) || [];
+          } catch (__) { spaceRowsAll = []; }
+        }
+        try {
+          const store = CODEBUDDY_SESSIONS || SESSION_DB;
+          spaceFolderRows = await store.all('SELECT space_id, path FROM space_folders;', []) || [];
+        } catch (_) { spaceFolderRows = []; }
+        const resolver = sessionAccountResolver();
+        const mappedSessionRows = sessionRows.filter(r => r && wantedIds.has(String(r.id || ''))).map(r => ({
+          ...r,
+          id: String(r.id || ''),
+          user_id: r.user_id ? resolver.identity(String(r.user_id).trim()) : '',
+        }));
+        const spaceArchive = buildSpaceArchive({
+          spaces: spaceRowsAll,
+          folders: spaceFolderRows,
+          spaceSnapshots: spaceHistory.spaceSnapshots || {},
+          conversationHistory: spaceHistory.conversationHistory || {},
+          canonicalWorkspace,
+        });
+        const workspaceMeta = Object.create(null);
+        const sessionDirectory = buildSessionDirectory(mappedSessionRows, {
+          canonicalWorkspace,
+          spaceArchive,
+          usageDaysBySession,
+          workspaceMeta,
+          fallbacks,
+          wantedIds,
+        });
+
+        const expectedDays = Math.max(1, 365 * Math.max(1, creditUids.length));
+        return json(res, 200, {
+          ok: true,
+          generatedAt: now,
+          from: fromKey,
+          to: toKey,
+          creditDaily,
+          creditHourlyBreakdown,
+          creditSessionBreakdown: attributed.sessionBreakdown,
+          creditUnattributedDaily: attributed.unattributedDaily,
+          creditAttribution: attributed.summary,
+          creditDetail: {
+            syncedDays: Math.min(expectedDays, syncedDayCount),
+            expectedDays,
+            ratio: Math.min(1, Math.round((syncedDayCount / expectedDays) * 1000) / 1000),
+            requestRows: requestRows.length,
+          },
+          sessionDirectory,
+          workspaceMeta,
+          accounts: allAccounts.map(a => ({ uid: a.uid, nickname: a.nickname || '', phone: a.phone || '' })),
+        });
+      } catch (e) {
+        log('[usage-insights] 读取失败: ' + e.message);
+        return json(res, 500, { ok: false, error: e.message || '读取用量洞察失败' });
+      }
+    })();
+  }
+
+  // 宿主模型图标目录：图标清洗为内联 SVG 或 data: 图片，使用过的下架模型永久保留。
+  // 被动展示与自动轮询不登记 USAGE_ROUTE_FEATURES；默认走 API 鉴权（不进 PUBLIC_API_PATHS）。
+  if (req.method === 'GET' && p === '/api/model-icons') {
+    try {
+      const sinceRaw = url.searchParams.get('v');
+      const payload = getModelIconCatalogService().getCatalog({
+        sinceVersion: sinceRaw == null || sinceRaw === '' ? undefined : Number(sinceRaw),
+        force: url.searchParams.get('force') === '1',
+      });
+      return json(res, 200, payload);
+    } catch (error) {
+      log('[model-icons] 读取图标目录失败: ' + String(error && error.message || error));
+      return json(res, 500, { ok: false, error: '模型图标读取失败' });
+    }
+  }
+  if (req.method === 'POST' && p === '/api/model-icons') {
+    return readBody(req).then((body) => {
+      const result = getModelIconCatalogService().mergeClientPayload(body);
+      return json(res, 200, result);
+    }).catch((error) => {
+      if (res.writableEnded || res.destroyed) return undefined;
+      log('[model-icons] 合并客户端模型记录失败: ' + String(error && error.message || error));
+      return json(res, 400, { ok: false, error: '模型图标更新请求无效' });
+    });
+  }
+
+  // 交互式用量看板离线打包：只返回从当前 inject.js 原样提取的样式、运行时与 HTML 前后缀。
+  // 用量数据快照由前端在本地组装拼入，避免大体积快照回传后端，也不使用任何第二套静态报表模板。
+  if (req.method === 'GET' && p === '/api/usage-export-pack') {
+    try {
+      const pack = getUsageExportPack();
+      return json(res, 200, { ok: true, version: pack.version, beforeSnapshot: pack.beforeSnapshot, afterSnapshot: pack.afterSnapshot });
+    } catch (error) {
+      log('[usage-export] 生成离线看板运行时失败: ' + String(error && error.message || error));
+      return json(res, 500, { ok: false, error: '导出运行时生成失败' });
+    }
+  }
+
+  // 用量月报 / 年报数据：积分（官方缓存）+ Token（本机会话记录）合并，供面板生成自包含 HTML 报告。
+  if (req.method === 'GET' && p === '/api/usage-report') {
+    return (async () => {
+    try {
+      const now = new Date();
+      const pad2 = (value) => String(value).padStart(2, '0');
+      const dayText = (date) => `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+      const fail = (message, status) => { const error = new Error(message); error.status = status || 400; throw error; };
+      const period = url.searchParams.get('period') === 'year' ? 'year' : 'month';
+      let fromDate, toDate, periodKey, periodLabel;
+      if (period === 'year') {
+        const year = Number(url.searchParams.get('year'));
+        if (!Number.isInteger(year) || year < 2000 || year > 2100) fail('年份无效');
+        fromDate = new Date(year, 0, 1);
+        toDate = new Date(year, 11, 31, 23, 59, 59, 999);
+        periodKey = String(year);
+        periodLabel = year + ' 年';
+      } else {
+        const match = /^(\d{4})-(\d{2})$/.exec(String(url.searchParams.get('month') || ''));
+        if (!match) fail('月份无效');
+        const year = Number(match[1]), month = Number(match[2]);
+        if (month < 1 || month > 12) fail('月份无效');
+        fromDate = new Date(year, month - 1, 1);
+        toDate = new Date(year, month, 0, 23, 59, 59, 999);
+        periodKey = `${year}-${pad2(month)}`;
+        periodLabel = `${year} 年 ${month} 月`;
+      }
+      if (fromDate.getTime() > now.getTime()) fail('所选周期尚未开始');
+      const cappedEnd = new Date(Math.min(toDate.getTime(), now.getTime()));
+      if (now.getTime() - fromDate.getTime() > 365 * 86400000) fail('仅保留近 365 天数据 请选择更近的周期');
+      const from = dayText(fromDate), to = dayText(cappedEnd);
+      const partial = cappedEnd.getTime() < toDate.getTime();
+      const allAccounts = listAccounts(DATA_DIR);
+      const accountUid = String(url.searchParams.get('account') || '').trim();
+      if (accountUid && !allAccounts.some(a => String(a.uid) === accountUid)) fail('账号选择无效');
+      const labels = new Map(accountLabels().map(item => [item.uid, item.name]));
+      const labelOf = (uid, fallback) => labels.get(String(uid || '')) || fallback || String(uid || '');
+
+      // ---- 积分：复用积分历史缓存；若缓存不足会返回 202 running，由前端先走 /api/credit-stats 同步 ----
+      const activeCreditAccounts = listAccountsWithRuntimeTokenCache()
+        .filter(account => !isAccountIdentityExpired(account) && account.authRejected !== true);
+      const creditSelected = accountUid ? activeCreditAccounts.filter(a => a.uid === accountUid) : activeCreditAccounts;
+      const round2 = (value) => Math.round((Number(value) || 0) * 100) / 100;
+      let credit = { available: false, totals: { used: 0, calls: 0, activeDays: 0 }, previous: null, daily: [], accounts: [], models: [], failures: [] };
+      if (creditSelected.length) {
+        const job = creditHistorySync.start({ accounts: creditSelected, from, to });
+        if (job.running) {
+          return json(res, 202, { ok: true, running: true, job: {
+            id: job.id, running: job.running, percent: job.percent, completed: job.completed, total: job.total, current: job.current || '',
+          } });
+        }
+        const creditDaily = new Map(), creditAccounts = new Map(), creditModels = new Map();
+        let creditUsed = 0, creditCalls = 0;
+        for (const row of (job.daily || [])) {
+          if (!row || row.date < from || row.date > to) continue;
+          const used = Number(row.used) || 0, count = Number(row.count) || 0;
+          const day = creditDaily.get(row.date) || { day: row.date, used: 0, calls: 0 };
+          day.used += used; day.calls += count; creditDaily.set(row.date, day);
+          const acc = creditAccounts.get(row.uid) || { uid: row.uid, label: labelOf(row.uid), used: 0, calls: 0 };
+          acc.used += used; acc.calls += count; creditAccounts.set(row.uid, acc);
+          for (const [model, detail] of Object.entries(row.models || {})) {
+            const usedM = Number(detail && detail.used) || 0, callsM = Number(detail && detail.count) || 0;
+            if (!usedM && !callsM) continue;
+            const item = creditModels.get(model) || { model, used: 0, calls: 0 };
+            item.used += usedM; item.calls += callsM; creditModels.set(model, item);
+          }
+          creditUsed += used; creditCalls += count;
+        }
+        credit = {
+          available: true,
+          totals: {
+            used: round2(creditUsed), calls: creditCalls,
+            activeDays: Array.from(creditDaily.values()).filter(d => d.used > 0 || d.calls > 0).length,
+          },
+          previous: job.previous && job.previous.complete ? { used: round2(job.previous.used), calls: Number(job.previous.calls) || 0 } : null,
+          daily: Array.from(creditDaily.values()).map(d => ({ ...d, used: round2(d.used) })).sort((a, b) => a.day.localeCompare(b.day)),
+          accounts: Array.from(creditAccounts.values()).map(a => ({ ...a, used: round2(a.used) })).sort((a, b) => b.used - a.used),
+          models: Array.from(creditModels.values()).map(m => ({ ...m, used: round2(m.used) })).sort((a, b) => b.used - a.used),
+          failures: (job.failures || []).map(f => ({ label: labelOf(f.uid, f.nickname), error: f.error })),
+        };
+      }
+
+      // ---- Token：本机 366 天缓存按区间汇总 ----
+      const tokenStats = await tokenStatsForRange({ from, until: to, account: accountUid });
+      const tokenTotals = tokenStats.totals || {};
+      const tokenDaily = (tokenStats.daily || []).map(d => ({
+        day: d.day, calls: Number(d.calls) || 0, input: Number(d.input) || 0, output: Number(d.output) || 0,
+        cacheRead: Number(d.cacheRead) || 0, cacheWrite: Number(d.cacheWrite) || 0, total: Number(d.total) || 0,
+      }));
+      const dailyModelsMap = new Map();
+      for (const row of (tokenStats.dailyBreakdown || [])) {
+        const total = Number(row.total) || 0;
+        if (!total) continue;
+        const model = row.model || '未识别模型';
+        const key = row.day + '\u0000' + model;
+        const item = dailyModelsMap.get(key) || { day: row.day, model, total: 0, calls: 0 };
+        item.total += total; item.calls += Number(row.calls) || 0; dailyModelsMap.set(key, item);
+      }
+      const tokenAccounts = (tokenStats.accounts || [])
+        .filter(a => (Number(a.total) || 0) > 0 || (Number(a.calls) || 0) > 0)
+        .map(a => ({ uid: String(a.account || a.uid || ''), label: labelOf(a.account || a.uid, a.nickname), total: Number(a.total) || 0, calls: Number(a.calls) || 0 }));
+      if (tokenStats.unattributed && Number(tokenStats.unattributed.total) > 0) {
+        tokenAccounts.push({ uid: '', label: '未归属', total: Number(tokenStats.unattributed.total) || 0, calls: Number(tokenStats.unattributed.calls) || 0 });
+      }
+      // 上一周期 Token 对比：仍在 366 天缓存窗口内才计算。
+      let tokenPrevious = null;
+      const midnight = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate());
+      const spanDays = Math.round((midnight(cappedEnd).getTime() - fromDate.getTime()) / 86400000) + 1;
+      const prevEndDate = new Date(fromDate); prevEndDate.setDate(prevEndDate.getDate() - 1); prevEndDate.setHours(0, 0, 0, 0);
+      const prevStartDate = new Date(fromDate); prevStartDate.setDate(prevStartDate.getDate() - spanDays);
+      if (prevStartDate.getTime() >= now.getTime() - 365 * 86400000) {
+        try {
+          const prevStats = await tokenStatsForRange({ from: dayText(prevStartDate), until: dayText(prevEndDate), account: accountUid });
+          const pt = prevStats.totals || {};
+          tokenPrevious = { total: Number(pt.total) || 0, calls: Number(pt.calls) || 0, input: Number(pt.input) || 0, output: Number(pt.output) || 0 };
+        } catch (_) { tokenPrevious = null; }
+      }
+
+      return json(res, 200, {
+        ok: true,
+        generatedAt: new Date().toISOString(),
+        product: { id: PROFILE.id, name: PROFILE.appName || PROFILE.id },
+        period: { type: period, key: periodKey, label: periodLabel, from, to, partial },
+        scope: { account: accountUid, label: accountUid ? labelOf(accountUid) : '全部账号' },
+        accounts: allAccounts.map(a => ({ uid: String(a.uid), label: labelOf(a.uid, a.nickname) })),
+        credit,
+        token: {
+          totals: {
+            calls: Number(tokenTotals.calls) || 0, input: Number(tokenTotals.input) || 0, output: Number(tokenTotals.output) || 0,
+            cacheRead: Number(tokenTotals.cacheRead) || 0, cacheWrite: Number(tokenTotals.cacheWrite) || 0,
+            total: Number(tokenTotals.total) || 0,
+            activeDays: tokenDaily.filter(d => d.total > 0 || d.calls > 0).length,
+          },
+          previous: tokenPrevious,
+          daily: tokenDaily,
+          dailyModels: Array.from(dailyModelsMap.values()).sort((a, b) => a.day.localeCompare(b.day) || a.model.localeCompare(b.model)),
+          models: (tokenStats.models || []).map(m => ({
+            model: m.model || '未识别模型', total: Number(m.total) || 0, calls: Number(m.calls) || 0,
+            input: Number(m.input) || 0, output: Number(m.output) || 0, cacheRead: Number(m.cacheRead) || 0, cacheWrite: Number(m.cacheWrite) || 0,
+          })),
+          accounts: tokenAccounts.sort((a, b) => b.total - a.total),
+        },
+      });
+    } catch (error) {
+      log('[usage-report] 生成用量报告数据失败: ' + String(error && error.message || error));
+      return json(res, error.status || 500, { ok: false, error: error.message || '读取用量报告失败' });
+    }
+    })();
   }
 
   // Read-only daily growth/reward/cat summary. Tokens and upstream payloads stay in the daemon.
@@ -22414,18 +23222,28 @@ function handleApi(req, res) {
     if (url.searchParams.get('refreshSpaces') === '1') spaceIndexCache.at = 0;
     const rangeMs = sessionRangeMs(range);
     const clauses = ["deleted_at IS NULL", "COALESCE(is_background_automation, 0) = 0"];
-    const params = [];
+    // 与列表共用同一份 CodeBuddy 内存视图，避免静默轮询重复读取整个宿主目录。
+    // 子查询不带用户选择的账号、时间或大小筛选。
+    const poolOwner = sharedPool.enabled && PROFILE.kind === 'codebuddy'
+      ? String((currentAccount() || {}).uid || '').trim() : '';
+    const ownerCount = poolOwner
+      ? ", (SELECT COUNT(*) FROM sessions WHERE " + clauses.join(' AND ') + " AND user_id <> '' AND NOT (user_id = ?)) AS pool_other_count"
+      : '';
+    const params = poolOwner ? [poolOwner] : [];
     if (uid) { clauses.push('user_id = ?'); params.push(uid); }
     // 时间筛选和排序按最近活动/修改时间；旧记录缺字段时回退到创建时间。
     // 官方空间（spaces）是分组标题的唯一来源：老库没有 space_id 列时仍按 cwd 兜底。
     return Promise.all([sessionHasSpaceColumn(), readOfficialSpaceIndex(), sessionHasColumn('session_settings')]).then(([hasSpaceColumn, spaceIndex, hasSettingsColumn]) => sqliteQuery(
       "SELECT id, cwd, user_id, title, custom_title, status, created_at, updated_at, last_activity_at, is_playground, project_id" +
+      ownerCount +
       (hasSpaceColumn ? ", space_id" : "") +
       (hasSettingsColumn ? ", session_settings" : "") +
       " FROM sessions WHERE " + clauses.join(' AND ') + " ORDER BY COALESCE(last_activity_at, updated_at, created_at) DESC, created_at DESC;",
       params
     )
       .then(async (rows) => {
+        const otherTotal = poolOwner && rows.length ? Number(rows[0].pool_other_count) : 0;
+        if (poolOwner) for (const row of rows) delete row.pool_other_count;
         // 分组元数据只用于展示：空间被删除或会话还没有 space_id 时保留 cwd 兜底。
         rows.forEach((row) => {
           const space = resolveSessionSpace(row, spaceIndex);
@@ -22516,16 +23334,16 @@ function handleApi(req, res) {
               return { allSessions: rules.allSessions, sessions: new Set(rules.sessionIds), workspaces: new Set(rules.workspaces.map(workspaceKeyOf)), lineages: rules.allLineages, branches: new Set(rules.branchSessionIds || []) };
             })())
           : null;
-        // 只有当前列表为空时才统计归属，避免每次会话刷新都做一次全表分组。
-        const ownership = sharedPool.enabled && sessions.length === 0
-          ? await sharedPoolOwnershipSummary()
-          : null;
+        const ownership = poolOwner && rows.length
+          ? { currentUid: poolOwner, otherTotal, mismatch: false }
+          : sharedPool.enabled && sessions.length === 0 ? await sharedPoolOwnershipSummary() : null;
         return json(res, 200, {
           ok: true,
           sessions,
           spaces,
           count: sessions.length,
           totalBytes,
+          sessionRevision: sessionListRevision,
           uid,
           range,
           autoCopyAll,
@@ -23063,6 +23881,9 @@ function handleApi(req, res) {
       return json(res, 400, { ok: false, error: '当前客户端不支持共享会话池' });
     }
     if (req.method === 'GET') {
+      if (url.searchParams.get('progress') === '1') {
+        return json(res, 200, {ok:true, progress:activePoolMigration?.snapshot() || null});
+      }
       return sharedPoolOwnershipSummary().then((ownership) => json(res, 200, {
         ok: true,
         supported: true,
@@ -23168,39 +23989,16 @@ function handleApi(req, res) {
           if (body && body.action === 'reclaim') {
             const busy = sharedPoolBusyError();
             if (busy) return json(res, 409, { ok: false, error: busy.message });
-            if (sharedPoolPublicStatus().recoveryRequired) {
-              // CodeDaddy 旧版本可能留下「catalog 提交结果未知」的 journal。
-              // 用户主动点击「切回当前账号」时先向原生服务核对真实结果：
-              // 已提交则补发布，未提交则回滚，核对完成后继续迁移。
-              // 无法核对时仍然失败关闭，引导使用「恢复备份」。
-              if (PROFILE.kind === 'codebuddy' && codeBuddyFiles) {
-                try {
-                  await codeBuddyFiles.recoverMigrations(records => codeBuddyNative.reconcileMigrations(records));
-                } catch (error) {
-                  return json(res, 409, {
-                    ok: false,
-                    recoveryRequired: true,
-                    error: '上次迁移结果无法确认 请先在会话页使用恢复备份 ' + (error.message || error),
-                  });
-                }
-                if (sharedPoolPublicStatus().recoveryRequired) {
-                  const pending = codeBuddyFiles.inspectMigration();
-                  log('[shared-pool] 迁移核对未确认: ' + JSON.stringify(pending.outcomes || []));
-                  return json(res, 409, {
-                    ok: false,
-                    recoveryRequired: true,
-                    error: '上次迁移结果仍无法确认 请先在会话页使用恢复备份',
-                  });
-                }
-                log('[shared-pool] 已核对并完成上次未确认的 CodeDaddy 会话迁移');
-              } else {
-                return json(res, 409, { ok: false, error: '上次共享池操作未完成 请先在会话页使用恢复备份完成恢复' });
-              }
+            // CodeDaddy 的核对和重迁共用迁移锁与等待预算。
+            if (inspectJournal(DATA_DIR).recoveryRequired) {
+              return json(res, 409, { ok:false, error:'上次共享池操作未完成 请先完成恢复' });
             }
             const account = currentAccount() || {};
             if (!account.uid) return json(res, 400, { ok: false, error: '当前没有可用的登录账号' });
             const releaseOperation = acquireSharedPoolOperation('reclaim');
+            let releaseSwitch;
             try {
+              releaseSwitch = await assertAccountSwitchIdle();
               const migrated = await migrateSharedPoolOwnership(account.uid, 'shared-pool-reclaim');
               log(`[shared-pool] 已按用户请求把会话归属切回当前账号 ${String(account.uid).slice(0, 8)}`);
               return json(res, 200, {
@@ -23213,13 +24011,16 @@ function handleApi(req, res) {
               // CodeDaddy 的原生会话服务依赖客户端调试连接；断开时不能谎称
               // 「没有会话」，要明确提示先恢复客户端连接。
               const unavailable = /调试请求失败|原生服务|未连接|调试端口|CDP/.test(error.message || '');
-              return json(res, unavailable ? 409 : 500, {
+              const recoveryRequired = error.code === 'CODEBUDDY_MIGRATION_RECOVERY_REQUIRED';
+              return json(res, unavailable || recoveryRequired ? 409 : 500, {
                 ok: false,
+                recoveryRequired,
                 error: unavailable
                   ? '客户端调试连接不可用 请稍后重试'
                   : (error.message || '归属切换失败'),
               });
             } finally {
+              if (releaseSwitch) releaseSwitch();
               releaseOperation();
             }
           }
@@ -23723,8 +24524,13 @@ function handleApi(req, res) {
         // 面板删除直接改会话库与消息文件，宿主自己的列表不会感知：WorkBuddy 走
         // 官方 collection 刷新，CodeDaddy 重载 IDE workbench（扩展宿主 indexCache
         // 不因外部写入 index.json 失效）。不刷新时删掉的会话仍留在宿主侧边栏里。
-        await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'sessions-delete').catch(() => {});
-        try { reloadIdeWorkbenchWindows('sessions-delete'); } catch (_) {}
+        // 同时立刻失效体积/存储统计缓存并催促残留文件清理，不等下一个 5 分钟统计周期。
+        if (typeof refreshAfterSessionDeletion === 'function') {
+          await refreshAfterSessionDeletion(scope.rows.map((row) => String(row.id || '')), 'sessions-delete');
+        } else {
+          await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'sessions-delete').catch(() => {});
+          try { reloadIdeWorkbenchWindows('sessions-delete'); } catch (_) {}
+        }
         await SESSION_SEARCH.initialize().catch(() => {});
         log(`[sessions-delete] 已删除 ${result.deleted} 个会话 DB + ${result.filesRemoved} 项文件 级联 ${cascaded} 保留断联副本 ${scope.kept.length}`);
         return json(res, 200, {
@@ -23821,7 +24627,11 @@ function handleApi(req, res) {
             try { automationSessionRetention.recordPruned(DATA_DIR, result.ids, Date.now()); }
             catch (error) { log('[sessions-cleanup-empty] 登记回收站账本失败: ' + error.message); }
           }
-          await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'sessions-cleanup-empty').catch(() => {});
+          if (typeof refreshAfterSessionDeletion === 'function') {
+            await refreshAfterSessionDeletion(result.ids, 'sessions-cleanup-empty');
+          } else {
+            await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'sessions-cleanup-empty').catch(() => {});
+          }
           await SESSION_SEARCH.initialize().catch(() => {});
         }
         log('[sessions-cleanup-empty] 已清理 ' + result.deleted + ' 个空壳会话 候选 ' + rows.length + ' hasMore=' + hasMore);
@@ -23993,8 +24803,12 @@ function handleApi(req, res) {
             log(`[sessions-purge] 清理失效同步记录失败: ${error.message}`);
           }
         }
-        deleteIds.forEach((id) => invalidateSessionSize(id));
-        await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'sessions-purge').catch(() => {});
+        if (typeof refreshAfterSessionDeletion === 'function') {
+          await refreshAfterSessionDeletion(deleteIds, 'sessions-purge');
+        } else {
+          deleteIds.forEach((id) => invalidateSessionSize(id));
+          await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'sessions-purge').catch(() => {});
+        }
         await SESSION_SEARCH.initialize().catch(() => {});
         deleteIds.forEach((id) => SESSION_SEARCH.removeSession(id));
         log(`[sessions-purge] 已永久清理 ${deleteIds.length} 个软删除会话 同源软删 ${Math.max(0, deleteIds.length - requestedIds.length)} 保留活副本 ${Math.max(0, members.length - memberIds.length)} 文件 ${filesRemoved} 项 skipped=${skipped} hasMore=${hasMore}`);
@@ -24218,9 +25032,9 @@ function handleApi(req, res) {
   if (req.method === 'GET' && (p === '/api/current' || p === '/api/current/')) {
     try {
       const c = currentAccount();
-      return json(res, 200, { ok: true, uid: c ? c.uid : null });
+      return json(res, 200, { ok: true, uid: c ? c.uid : null, sessionRevision: sessionListRevision });
     } catch (e) {
-      return json(res, 200, { ok: true, uid: null });
+      return json(res, 200, { ok: true, uid: null, sessionRevision: sessionListRevision });
     }
   }
 
@@ -24746,12 +25560,20 @@ function handleApi(req, res) {
 
   if (req.method === 'GET' && p === '/api/open-dir') {
     try {
+      let directory = DATA_DIR;
+      if (url.searchParams.get('kind') === 'pool-conflicts') {
+        if (activePoolMigration || codeBuddyFiles?.inspectMigration().recoveryRequired) {
+          return json(res, 409, {ok:false, error:'请先完成会话迁移'});
+        }
+        directory = codeBuddyFiles?.conflictArchivePath();
+        if (!directory) return json(res,404,{ok:false,error:'暂无会话冲突归档'});
+      }
       if (IS_WIN) {
-        require('child_process').execFile('explorer.exe', [DATA_DIR]);
+        require('child_process').execFile('explorer.exe', [directory]);
       } else if (IS_LINUX) {
-        require('child_process').execFile('xdg-open', [DATA_DIR]);
+        require('child_process').execFile('xdg-open', [directory]);
       } else {
-        require('child_process').execFile('/usr/bin/open', [DATA_DIR]);
+        require('child_process').execFile('/usr/bin/open', [directory]);
       }
       return json(res, 200, { ok: true });
     } catch (e) {
@@ -25495,6 +26317,40 @@ function startServer() {
         return res.end('internal error');
       }
     }
+    // 独立应用悬浮机器人小窗页面：只渲染机器人本身 与 /panel 同一票据校验。
+    if (req.method === 'GET' && (req.url === '/panel/robot' || req.url === '/panel/robot/' || String(req.url || '').startsWith('/panel/robot?'))) {
+      let robotParsed = null;
+      try { robotParsed = new URL(req.url, 'http://127.0.0.1'); } catch (_) {}
+      const robotTicket = (robotParsed && robotParsed.searchParams.get('ticket')) || '';
+      if (!panelTicketMatches(robotTicket)) {
+        res.writeHead(403, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer',
+        });
+        return res.end('forbidden');
+      }
+      try {
+        const html = renderStandaloneRobot({
+          appName: WORKDADDY_INSTALL_NAME,
+          profileName: PROFILE.name,
+        });
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer',
+        });
+        return res.end(html);
+      } catch (e) {
+        log('[panel] 悬浮机器人页面渲染失败: ' + ((e && e.message) || e));
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+        return res.end('internal error');
+      }
+    }
     // 独立应用：把注入到宿主里的同一份面板脚本原样加载到本页，样式 页签 功能与客户端内一致，
     // 不依赖调试端口与页面注入。页面内嵌 API token，只接受启动器带来的票据。
     if (req.method === 'GET' && (req.url === '/panel' || req.url === '/panel/' || String(req.url || '').startsWith('/panel?'))) {
@@ -25776,7 +26632,10 @@ try {
       if (result && result.cleaned) log('[sessions-delete-cleanup] 启动期已清理残留会话文件 ' + result.cleaned + ' 个');
       else if (result && result.remaining) log('[sessions-delete-cleanup] 仍有 ' + result.remaining + ' 个会话的残留文件待清理');
     })
-    .catch((error) => log('[sessions-delete-cleanup] 启动期清理残留文件失败: ' + ((error && error.message) || error)));
+    .catch((error) => log('[sessions-delete-cleanup] 启动期清理残留文件失败: ' + ((error && error.message) || error)))
+    // 重启后恢复上次未到期的软删行延迟硬删任务。
+    .then(() => sessionSoftDelete.start())
+    .catch((error) => log('[sessions-soft-delete] 启动期恢复失败: ' + ((error && error.message) || error)));
 } catch (_) {}
 // 单实例锁已获取，现在可以安全继续上次未完成的归属迁移。
 try {
@@ -25994,6 +26853,56 @@ const workspaceOrphanCleanupStartup = setTimeout(() => {
   cleanupOrphanWorkspaceSessions('启动清理').catch(() => {});
 }, 90 * 1000);
 workspaceOrphanCleanupStartup.unref && workspaceOrphanCleanupStartup.unref();
+// 官方侧边栏删除只写 sessions.deleted_at，不会走面板删除接口：此前要等切号或同步
+// 计划才级联删除其他账号副本。这里每 2 秒用一条轻量聚合探测软删集合是否变化，
+// 有变化才执行核对并立刻刷新列表/搜索/体积/存储统计，避免正常会话活动带来开销。
+const OFFICIAL_DELETION_WATCH_INTERVAL_MS = 2000;
+let officialDeletionWatchBusy = false;
+let officialDeletionWatchSignature = null;
+async function officialDeletionWatchTick(reason = 'timer') {
+  if (officialDeletionWatchBusy) return { skipped: 'busy' };
+  if (sharedSessionPoolEnabled()) return { skipped: 'shared-pool' };
+  if (accountSwitchInProgress || autoCopyWorkerRunning || autoCopyQueue.length || sessionCopyLocks.size) {
+    return { skipped: 'sync-busy' };
+  }
+  let config;
+  try { config = readAutoCopyConfig(DATA_DIR); } catch (_) { return { skipped: 'config' }; }
+  if (!Object.keys(config.sessions || {}).length) return { skipped: 'no-lineage' };
+  let signature;
+  try {
+    const rows = await sqliteQuery(
+      'SELECT COUNT(*) AS n, COALESCE(SUM(deleted_at), 0) AS total, COALESCE(MAX(deleted_at), 0) AS latest'
+      + ' FROM sessions WHERE deleted_at IS NOT NULL AND COALESCE(is_background_automation, 0) = 0;'
+    );
+    const row = rows && rows[0];
+    signature = row ? [row.n, row.total, row.latest].join('|') : '0|0|0';
+  } catch (_) { return { skipped: 'db' }; }
+  if (signature === officialDeletionWatchSignature) return { skipped: 'unchanged' };
+  officialDeletionWatchBusy = true;
+  try {
+    const previousSignature = officialDeletionWatchSignature;
+    const result = await reconcileOfficialSessionDeletions();
+    if (!result || !result.skipped) officialDeletionWatchSignature = signature;
+    // 没有同源 lineage 的官方删除不会级联副本，但 DB 行已经软删，面板仍要立刻
+    // 重拉列表，否则列表里会留下一行「看得见、点开是新对话」的幽灵会话。
+    const changed = previousSignature !== null && signature !== previousSignature;
+    if (result && !result.skipped && (result.deleted > 0 || result.cleared > 0 || changed)) {
+      await refreshAfterSessionDeletion([], 'official-deletion-' + reason);
+      if (result.deleted > 0 || result.cleared > 0) {
+        try { await SESSION_SEARCH.initialize(); } catch (_) {}
+      }
+      log('[official-deletion-watch] 级联刷新 deleted=' + result.deleted
+        + ' cleared=' + result.cleared + ' changed=' + changed + ' reason=' + reason);
+    }
+    return result;
+  } finally {
+    officialDeletionWatchBusy = false;
+  }
+}
+const officialDeletionWatchTimer = setInterval(() => {
+  officialDeletionWatchTick('timer').catch(() => {});
+}, OFFICIAL_DELETION_WATCH_INTERVAL_MS);
+officialDeletionWatchTimer.unref && officialDeletionWatchTimer.unref();
 // 启动日志必须能区分「文件冲突」和「取钥失败导致凭据未解密」：否则用户只看到
 // (未唯一确认)，会先怀疑登录文件本身坏了，而不是 5.12.x 的加密密钥取不到。
 function describeAuthResolution(auth = authResolutionSummary()) {

@@ -49,6 +49,42 @@ function menuSandbox() {
   return { trigger, menu, items, outsideClick: listeners.find((entry) => entry.type === 'pointerdown'), sandbox };
 }
 
+test('共享池部分迁移时提示剩余条数，不推荐覆盖数据库，完成后提示消失', () => {
+  const elements = {};
+  const get = id => elements[id] || (elements[id] = fakeElement(id));
+  const state = {sharedPool:{enabled:true}, ownership:{currentUid:'new',otherTotal:405,mismatch:false}};
+  const ctx = {sessionsPane:{querySelector:get}, sessionsState:state, sessTr:text=>text};
+  vm.runInNewContext(sliceSource('function updateSharedPoolNotice()', 'function updateRestoreBackupButton()', '共享池提示'),ctx);
+  const notice = get('#wbs-sess-pool-notice'), text = get('#wbs-sess-pool-notice-text');
+  notice.querySelector = get;
+  const restore = get('#wbs-sess-pool-notice-restore');
+  restore.hidden = false;
+  ctx.updateSharedPoolNotice();
+  assert.equal(notice.hidden,false);
+  assert.match(text.textContent,/405.*切回当前账号/);
+  assert.equal(restore.hidden,true);
+  state.sharedPool.recoveryRequired = true;
+  state.sharedPool.backup = {exists:true};
+  ctx.updateSharedPoolNotice();
+  assert.equal(restore.hidden,false);
+  state.sharedPool.migration = {recoveryRequired:true};
+  ctx.updateSharedPoolNotice();
+  assert.equal(restore.hidden,true);
+  assert.match(text.textContent,/核对.*覆盖/);
+  state.sharedPool.recoveryRequired = false;
+  state.sharedPool.migration.recoveryRequired = false;
+  ctx.updateSharedPoolNotice();
+  assert.equal(restore.hidden,true);
+  assert.match(text.textContent,/405.*重试/);
+  state.sharedPool.migrating = true;
+  ctx.updateSharedPoolNotice();
+  assert.equal(notice.hidden,true);
+  state.sharedPool.migrating = false;
+  state.ownership.otherTotal = 0;
+  ctx.updateSharedPoolNotice();
+  assert.equal(notice.hidden,true);
+});
+
 function fakeNode(id) {
   const node = { id, textContent: '', innerHTML: '', disabled: false, hidden: false, isConnected: true, focused: false, style: {}, attrs: {}, classes: {}, onclick: null };
   node.classList = {
@@ -62,6 +98,41 @@ function fakeNode(id) {
   node.focus = () => { node.focused = true; };
   return node;
 }
+
+test('切号轮询显示提交数和累计等待，完成后丢弃迟到的进度响应', async () => {
+  const timers = [];
+  let finish, reply, card;
+  const elements = {strong:fakeNode('label'),progress:fakeNode('progress'),div:fakeNode('detail')};
+  const ctx = {
+    CAPS:{poolDbName:'codebuddy.db'}, alive:true, sessTr:s=>s,
+    root:{appendChild:node=>{card=node;}},
+    el:()=>({setAttribute(){},querySelector:name=>elements[name],remove(){card=null;}}),
+    setBuildTimeout:callback=>timers.push(callback),
+    api:url=>new Promise(resolve=>{
+      if (url==='/api/switch') finish=resolve;
+      else if (url==='/api/sessions/shared-pool?progress=1') reply=resolve;
+      else assert.fail(url);
+    }),
+  };
+  vm.runInNewContext(sliceSource('var migrationRequests = 0;', 'function reclaimSharedPoolOwnership()', '共享池进度'),ctx);
+  const request = ctx.requestWithPoolProgress('/api/switch',{});
+  timers.shift()();
+  const progress = {completed:40,total:405,waitingFor:'file',waitedMs:3750};
+  reply({progress});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(card);
+  assert.equal(elements.progress.value,40);
+  assert.equal(elements.progress.max,405);
+  assert.match(elements.strong.textContent,/40 \/ 405/);
+  assert.match(elements.div.textContent,/自动重试.*3 \/ 30/);
+  timers.shift()();
+  finish({ok:true});
+  await request;
+  reply({progress});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(card,null);
+  assert.equal(timers.length,0);
+});
 
 function riskSource() {
   return sliceSource('    function confirmSessRisk(opts) {', '    function postSyncMode(mode, opts) {', 'confirmSessRisk');

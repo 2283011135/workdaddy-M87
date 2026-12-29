@@ -242,6 +242,116 @@ test('删除即同步调用链：计划前先核对官方删除，恢复按 line
   assert.match(daemon, /p === '\/api\/sessions\/restore'[\s\S]*?clearAutoCopyDeletionExclusions\(DATA_DIR, before, \{ lineageWide: true \}\)/, '恢复按 lineage 解除同步排除');
 });
 
+function postDeleteRefreshSandbox(overrides = {}) {
+  const start = daemon.indexOf('function refreshAfterSessionDeletion(');
+  const end = daemon.indexOf('\n}\n', start) + 3;
+  assert.ok(start > 0 && end > start, 'refreshAfterSessionDeletion 必须可定位');
+  const calls = { sizes: [], search: [], storage: [], cleanup: [], reloaded: [], refreshed: [], revisions: 0 };
+  const sandbox = {
+    calls, bumpSessionListRevision: () => { calls.revisions += 1; },
+    invalidateSessionSize: (id) => calls.sizes.push(id),
+    SESSION_SEARCH: { removeSession: (id) => calls.search.push(id) },
+    storageUsage: { refresh: (key) => calls.storage.push(key) },
+    sessionDeleteCleanup: { flush: async () => { calls.cleanup.push(true); return { cleaned: 0, remaining: 0 }; } },
+    reloadIdeWorkbenchWindows: (reason) => calls.reloaded.push(reason),
+    refreshWorkBuddySessionList: async (uid, reason) => { calls.refreshed.push({ uid, reason }); return true; },
+    currentAccount: () => ({ uid: 'uid-a' }), ...overrides,
+  };
+  vm.createContext(sandbox); vm.runInContext(daemon.slice(start, end) + '\nthis.refreshAfter = refreshAfterSessionDeletion;', sandbox);
+  return sandbox;
+}
+
+function officialDeletionWatchSandbox(overrides = {}) {
+  const start = daemon.indexOf('const OFFICIAL_DELETION_WATCH_INTERVAL_MS = 2000;');
+  const end = daemon.indexOf('\n// 启动日志必须能区分', start);
+  assert.ok(start > 0 && end > start, 'officialDeletionWatchTick 必须可定位');
+  const calls = { reconciles: 0, refreshed: [], searchInit: 0, logs: [] };
+  const sandbox = {
+    calls, DATA_DIR: 'sandbox-data', log: (line) => calls.logs.push(String(line)),
+    setInterval: () => ({ unref() {} }), sharedSessionPoolEnabled: () => false,
+    accountSwitchInProgress: false, autoCopyWorkerRunning: false, autoCopyQueue: [], sessionCopyLocks: new Map(),
+    readAutoCopyConfig: () => ({ sessions: { 'lineage-shared': { members: [] } } }),
+    sqliteQuery: async () => [{ n: 1, total: 12345, latest: 12345 }],
+    reconcileOfficialSessionDeletions: async () => { calls.reconciles += 1; return { deleted: 1, cleared: 0 }; },
+    refreshAfterSessionDeletion: async (ids, reason) => { calls.refreshed.push(reason); },
+    SESSION_SEARCH: { initialize: async () => { calls.searchInit += 1; } }, ...overrides,
+  };
+  vm.createContext(sandbox); vm.runInContext(daemon.slice(start, end) + '\nthis.tick = officialDeletionWatchTick;', sandbox);
+  return sandbox;
+}
+
+test('删除后统一刷新：体积、搜索、存储统计、残留文件与列表一次收口，失败不影响返回', async () => {
+  const s = postDeleteRefreshSandbox();
+  await s.refreshAfter(['sess-a', 'sess-b', 'sess-a'], 'sessions-delete');
+  assert.deepEqual(s.calls.sizes, ['sess-a', 'sess-b']); assert.deepEqual(s.calls.search, ['sess-a', 'sess-b']);
+  assert.deepEqual(s.calls.storage, ['clientData']); assert.deepEqual(s.calls.cleanup, [true]);
+  assert.deepEqual(s.calls.reloaded, ['sessions-delete']); assert.equal(s.calls.revisions, 1, '递增列表版本号');
+  assert.deepEqual(s.calls.refreshed, [{ uid: 'uid-a', reason: 'sessions-delete' }]);
+  const noHost = postDeleteRefreshSandbox();
+  await noHost.refreshAfter(['sess-c'], 'sessions-delete-copies', { refreshHost: false });
+  assert.equal(noHost.calls.refreshed.length, 0, '底层删除路径不重复刷宿主'); assert.deepEqual(noHost.calls.storage, ['clientData']);
+  const broken = () => { throw new Error('broken'); };
+  const failing = postDeleteRefreshSandbox({
+    invalidateSessionSize: broken, SESSION_SEARCH: { removeSession: broken },
+    storageUsage: { refresh: broken }, sessionDeleteCleanup: { flush: async () => broken() },
+    reloadIdeWorkbenchWindows: broken, refreshWorkBuddySessionList: async () => broken(),
+  });
+  await failing.refreshAfter(['sess-x']);
+});
+
+test('官方删除即时核对：软删集合变化才级联刷新，忙碌/失败不吞掉后续重试', async () => {
+  const s = officialDeletionWatchSandbox();
+  assert.equal((await s.tick('timer')).deleted, 1);
+  assert.deepEqual(s.calls.refreshed, ['official-deletion-timer']); assert.equal(s.calls.searchInit, 1);
+  assert.equal((await s.tick('timer')).skipped, 'unchanged'); assert.equal(s.calls.reconciles, 1, '无变化不重复核对');
+  const busy = officialDeletionWatchSandbox({ accountSwitchInProgress: true });
+  assert.equal((await busy.tick()).skipped, 'sync-busy'); assert.equal(busy.calls.reconciles, 0);
+  let failOnce = true;
+  const retry = officialDeletionWatchSandbox({
+    reconcileOfficialSessionDeletions: async () => (failOnce ? (failOnce = false, { deleted: 0, cleared: 0, skipped: true }) : { deleted: 2, cleared: 0 }),
+  });
+  assert.equal((await retry.tick()).skipped, true);
+  assert.equal((await retry.tick()).deleted, 2, '核对跳过时下次仍重试');
+  assert.deepEqual(retry.calls.refreshed, ['official-deletion-timer']);
+});
+
+test('官方无 lineage 软删也递增版本；面板按版本号绕过门槛强制重拉', async () => {
+  const s = officialDeletionWatchSandbox({
+    reconcileOfficialSessionDeletions: async () => ({ deleted: 0, cleared: 0 }),
+    sqliteQuery: async () => [{ n: 0, total: 0, latest: 0 }],
+  });
+  assert.equal((await s.tick('timer')).deleted, 0); assert.equal(s.calls.refreshed.length, 0, '首次只记基线');
+  s.sqliteQuery = async () => [{ n: 1, total: 999, latest: 999 }];
+  await s.tick('timer');
+  assert.deepEqual(s.calls.refreshed, ['official-deletion-timer'], '无 lineage 的官方软删也刷新');
+  assert.match(daemon, /p === '\/api\/current'[\s\S]{0,300}sessionRevision: sessionListRevision/, '暴露列表版本号');
+
+  const start = inject.indexOf('    function refreshSessionsSilently(options) {');
+  const end = inject.indexOf('\n    function searchRangeFrom()', start);
+  assert.ok(start > 0 && end > start, '刷新函数切片必须可定位');
+  let revision = 0;
+  const calls = { api: [] };
+  const sandbox = {
+    alive: true, calls,
+    sessionsPane: { querySelector: () => ({ scrollTop: 0, innerHTML: '' }) },
+    sessionsState: { list: [{ id: 'sess-1' }, { id: 'sess-2' }], selected: {}, loading: false, listRevision: 0, sharedPool: { enabled: false } },
+    canRefreshSessions: () => false, sharedPoolUiStateKey: () => '',
+    api: (url) => { calls.api.push(url); revision += 1; return Promise.resolve({ ok: true, sessions: [{ id: 'sess-2' }], spaces: [], sessionRevision: 3 + revision }); },
+    renderSessions: () => {}, updateSessCount: () => {}, updateSharedPoolButton: () => {}, connGraphMaybeRefresh: () => {},
+    esc: (v) => String(v), toast: () => {}, root: {}, body: {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(inject.slice(start, end) + '\nthis.syncSessionsRevision = syncSessionsRevision; this.refreshSilently = refreshSessionsSilently; this.loadSessions = loadSessions;', sandbox);
+  assert.equal(sandbox.refreshSilently(), undefined, '门槛关闭时不请求');
+  sandbox.syncSessionsRevision(3);
+  await tick();
+  assert.equal(calls.api.length, 1, '版本号变化强制重拉'); assert.deepEqual(sandbox.sessionsState.list, [{ id: 'sess-2' }]);
+  sandbox.api = () => Promise.resolve({ ok: true, sessions: [{ id: 'sess-1' }, { id: 'sess-2' }], spaces: [], sessionRevision: 2 });
+  sandbox.loadSessions({ silent: true, force: true }); await tick();
+  assert.deepEqual(sandbox.sessionsState.list, [{ id: 'sess-2' }], '旧版本响应不写回幽灵行');
+  sandbox.syncSessionsRevision(3); assert.equal(calls.api.length, 1, '同版本号不重复请求');
+});
+
 test('删除弹窗真实作用域：先预览，第一次点击只进第二级，冷却后才提交', async () => {
   const block = inject.slice(inject.indexOf('    function openDeleteModal(ids) {'), inject.indexOf('    function selectedSessIds() {'));
   assert.ok(block, 'openDeleteModal 实现必须可定位');
@@ -253,7 +363,10 @@ test('删除弹窗真实作用域：先预览，第一次点击只进第二级�
     sessionsPane: { querySelector: (sel) => ({ '#wbs-sess-modal-title': els.title, '#wbs-sess-modal-body': els.body, '#wbs-sess-modal-ok': els.ok, '#wbs-sess-modal-cancel': els.cancel }[sel] || fakeEl()) },
     api: (apiPath, opts) => { const body = JSON.parse(opts.body); calls.push({ apiPath, body });
       return Promise.resolve(body.preview ? { total: 3, accounts: 2, bytes: 2048, keptDisconnected: 1, cascaded: 2, previewToken: 'tok' } : { deleted: 3, cascaded: 2 }); },
-    toast: (message) => calls.push({ toast: message }), root: {}, showSessModal: (show) => calls.push({ modal: show }), loadSessions: () => calls.push({ reload: true }),
+    toast: (message) => calls.push({ toast: message }), root: {}, showSessModal: (show) => calls.push({ modal: show }),
+    loadSessions: (opts) => calls.push({ reload: true, opts }),
+    sessionsState: { list: [{ id: 'sess-1' }, { id: 'sess-9' }], selected: { 'sess-1': true } },
+    renderSessions: () => calls.push({ render: true }), updateSessCount: () => {},
     wbsTranslateString: (value) => value, sessionCopySizeText: (bytes) => (Number(bytes) || 0) + ' B', WBS_LANGUAGE: 'zh', Date: { now: () => now },
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: () => {},
   };
@@ -276,4 +389,8 @@ test('删除弹窗真实作用域：先预览，第一次点击只进第二级�
   const deletes = calls.filter((call) => call.apiPath === '/api/sessions/delete' && !call.body.preview);
   assert.equal(deletes.length, 1, '第二次点击才提交删除'); assert.equal(deletes[0].body.previewToken, 'tok'); assert.equal(deletes[0].body.scope, 'connected', '删除范围按当前连接');
   assert.equal(calls.some((call) => /^已删除 3 个会话/.test(call.toast || '')), true, '成功后提示'); assert.equal(calls.some((call) => call.modal === false), true, '成功后关闭弹窗');
+  assert.deepEqual(sandbox.sessionsState.list, [{ id: 'sess-9' }], '成功后立刻从本地列表摘掉已删行');
+  assert.deepEqual(sandbox.sessionsState.selected, {}, '勾选态同步清理');
+  var reloadOpts = calls.find((call) => call.reload).opts;
+  assert.equal(reloadOpts.silent, true); assert.equal(reloadOpts.force, true, '随后强制重拉一次');
 });

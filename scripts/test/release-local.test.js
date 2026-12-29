@@ -113,6 +113,25 @@ test('合规说明文件被采用，validateReleaseNotes 校验标题与板块',
   assert.equal(invalid.ok, false);
   assert.ok(invalid.errors.some((e) => e.includes('标题')));
 });
+test('v5.2.0.24 起适配版本板块必填且位于更新之前', () => {
+  const valid = '# v5.2.0.24\n\n## 适配版本\n\n- WorkBuddy：5.13.x\n- WorkBuddy Code CN：5.1.0（IDE 1.122.1 / genie 5.1.0）\n\n## 更新\n\n- 新增能力\n\n## 修复\n\n- 修复问题\n';
+  assert.deepEqual(validateReleaseNotes(valid, '5.2.0.24'), { ok: true, errors: [] });
+  const legacy = '# v5.2.0.23\n\n## 更新\n\n- 内容\n\n## 修复\n\n- 内容\n';
+  assert.deepEqual(validateReleaseNotes(legacy, '5.2.0.23'), { ok: true, errors: [] }, '旧版本说明不强制补写适配版本');
+  const legacyWithAdapted = '# v5.2.0.23\n\n## 适配版本\n\n- WorkBuddy：5.13.x\n\n## 更新\n\n- 内容\n\n## 修复\n\n- 内容\n';
+  assert.deepEqual(validateReleaseNotes(legacyWithAdapted, '5.2.0.23'), { ok: true, errors: [] });
+  const cases = [
+    ['# v5.2.0.24\n\n## 更新\n\n- 内容\n\n## 修复\n\n- 内容\n', /板块/],
+    ['# v5.2.0.24\n\n## 更新\n\n- 内容\n\n## 适配版本\n\n- 5.13\n\n## 修复\n\n- 内容\n', /板块/],
+    ['# v5.2.0.24\n\n## 适配版本\n\n## 更新\n\n- 内容\n\n## 修复\n\n- 内容\n', /不能为空/],
+    ['# v5.2.0.24\n\n## 适配版本\n\n- 待确认\n\n## 更新\n\n- 内容\n\n## 修复\n\n- 内容\n', /版本号/],
+  ];
+  for (const [content, pattern] of cases) {
+    const result = validateReleaseNotes(content, '5.2.0.24');
+    assert.equal(result.ok, false);
+    assert.ok(result.errors.some((e) => pattern.test(e)), result.errors.join('；'));
+  }
+});
 test('安全警告可作为末尾二级板块附加在修复之后', () => {
   const withWarn = '# v5.2.0.12\n\n## 更新\n\n- 新增能力\n\n## 修复\n\n- 修复问题\n\n## 安全警告\n\n- 请勿运行来源不明的脚本\n';
   assert.deepEqual(validateReleaseNotes(withWarn, '5.2.0.12'), { ok: true, errors: [] });

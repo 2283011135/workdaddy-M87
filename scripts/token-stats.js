@@ -147,8 +147,19 @@ function dateBounds(now, options = {}) {
   const localStart = new Date(now); localStart.setHours(0, 0, 0, 0);
   localStart.setDate(localStart.getDate() - (days - 1));
   const defaultSince = localStart.getTime();
-  const parsedFrom = options.from ? Date.parse(options.from) : NaN;
-  const parsedUntil = options.until ? Date.parse(options.until) + DAY_MS - 1 : now;
+  // 纯日期按本机自然日解析：from 取当天 00:00，until 取当天 23:59:59.999，避免 UTC 解析在东八区多算一天。
+  const localDayMs = (value) => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
+    if (!match) return NaN;
+    const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 0, 0, 0, 0);
+    if (date.getFullYear() !== Number(match[1]) || date.getMonth() !== Number(match[2]) - 1 || date.getDate() !== Number(match[3])) return NaN;
+    return date.getTime();
+  };
+  const isDateOnly = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || ''));
+  const parsedFrom = options.from ? (isDateOnly(options.from) ? localDayMs(options.from) : Date.parse(options.from)) : NaN;
+  const parsedUntil = options.until
+    ? (isDateOnly(options.until) ? (Number.isFinite(localDayMs(options.until)) ? localDayMs(options.until) + DAY_MS - 1 : NaN) : Date.parse(options.until) + DAY_MS - 1)
+    : now;
   if (options.from && !Number.isFinite(parsedFrom)) throw new Error('开始日期无效');
   if (options.until && !Number.isFinite(parsedUntil)) throw new Error('结束日期无效');
   const from = Number.isFinite(parsedFrom) ? parsedFrom : defaultSince;
@@ -220,11 +231,13 @@ function parseRecords(root, options = {}) {
       const digest = createHash('sha256').update(JSON.stringify(record)).digest('hex');
       const occurrence = (occurrences.get(digest) || 0) + 1;
       occurrences.set(digest, occurrence);
+      const recordCwd = typeof record.cwd === 'string' && record.cwd.trim() ? record.cwd.trim().slice(0, 512) : '';
       records.push({
         key: digest + ':' + occurrence,
         file: relative,
         sourceSession: (subagentParent || ['sessionId', 'conversationId', 'session_id', 'conversation_id']
           .map(field => record[field]).find(value => typeof value === 'string' && value.trim()) || (options.sourceSession && options.sourceSession(file)) || '').trim(),
+        ...(recordCwd ? { cwd: recordCwd } : {}),
         timestamp,
         requestId,
         model: model || '',
@@ -510,6 +523,81 @@ function aggregateCachedBuckets(buckets, options = {}) {
   };
 }
 
+// 在已通过 distinctRecords 归属与去重的记录上，额外聚合「会话 × 天 × 模型」「小时」和请求 ID 映射，
+// 保证会话/工作区/时段分布相加后与同窗口 Token 总量严格一致（不重复计入跨文件副本）。
+function aggregateUsageDimensions(records, options = {}) {
+  const now = Number(options.now) || Date.now();
+  const bounds = dateBounds(now, options);
+  const firstDay = localDayString(bounds.from);
+  const lastDay = localDayString(bounds.until);
+  const accountFilter = String(options.account || '').trim();
+  const modelFilter = String(options.model || '').trim();
+  const sessionMap = new Map();
+  const hourMap = new Map();
+  const requestSessions = Object.create(null);
+  const sessionCwds = Object.create(null);
+  const minuteSessions = new Map(); // minuteKey -> Map<sessionId, weight>
+  for (const record of records || []) {
+    if (!record || !Number.isFinite(Number(record.timestamp))) continue;
+    const day = localDayString(record.timestamp);
+    if (!day || day < firstDay || day > lastDay) continue;
+    const account = String(record.account || '');
+    if (accountFilter && account !== accountFilter) continue;
+    if (modelFilter && String(record.model || '') !== modelFilter) continue;
+    let sessionId = String(record.sourceSession || '').trim().slice(0, 160);
+    if (!sessionId && /\.jsonl$/i.test(String(record.file || ''))) {
+      sessionId = path.posix.basename(String(record.file), '.jsonl').slice(0, 160);
+    }
+    if (!sessionId) continue; // 连会话文件都定位不到的记录只计入总量，不强塞进伪会话
+    if (record.cwd && !sessionCwds[sessionId]) sessionCwds[sessionId] = String(record.cwd).slice(0, 512);
+    const input = Number(record.input) || 0;
+    const output = Number(record.output) || 0;
+    const cacheRead = Number(record.cacheRead) || 0;
+    const cacheWrite = Number(record.cacheWrite) || 0;
+    const total = tokenTotal(input, output, cacheWrite);
+    const calls = Number(record.calls) || 1;
+    const model = String(record.model || '');
+    const key = sessionId + '\u0000' + day + '\u0000' + account + '\u0000' + model;
+    let row = sessionMap.get(key);
+    if (!row) {
+      row = { sessionId, day, account, model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0, lastAt: 0 };
+      sessionMap.set(key, row);
+    }
+    row.input += input; row.output += output; row.cacheRead += cacheRead;
+    row.cacheWrite += cacheWrite; row.total += total; row.calls += calls;
+    if (record.timestamp > row.lastAt) row.lastAt = record.timestamp;
+
+    const hour = new Date(record.timestamp).getHours();
+    const hourKey = day + '\u0000' + hour + '\u0000' + account;
+    const hourRow = hourMap.get(hourKey) || { day, hour, account, total: 0, calls: 0 };
+    hourRow.total += total; hourRow.calls += calls;
+    hourMap.set(hourKey, hourRow);
+
+    if (record.requestId) requestSessions[String(record.requestId)] = sessionId;
+    const minuteKey = Math.floor(record.timestamp / 60000);
+    let votes = minuteSessions.get(minuteKey);
+    if (!votes) { votes = new Map(); minuteSessions.set(minuteKey, votes); }
+    votes.set(sessionId, (votes.get(sessionId) || 0) + Math.max(1, total));
+  }
+  // 每活跃分钟选出用量最大的会话，供积分请求按时间邻近归属
+  const minuteTimeline = Array.from(minuteSessions.entries())
+    .map(([minute, votes]) => {
+      let bestSession = '', bestWeight = -1;
+      for (const [sid, weight] of votes) {
+        if (weight > bestWeight || (weight === bestWeight && sid < bestSession)) { bestSession = sid; bestWeight = weight; }
+      }
+      return [minute, bestSession];
+    })
+    .sort((a, b) => a[0] - b[0]);
+  return {
+    sessionBreakdown: Array.from(sessionMap.values()).sort((a, b) => a.day.localeCompare(b.day) || a.sessionId.localeCompare(b.sessionId)),
+    hourlyBreakdown: Array.from(hourMap.values()).sort((a, b) => a.day.localeCompare(b.day) || a.hour - b.hour),
+    requestSessions,
+    sessionCwds,
+    minuteTimeline,
+  };
+}
+
 function scanTokenStatsCached(root, options = {}) {
   const now = Number(options.now) || Date.now();
   // Always cache the complete retained range, independent of the UI filter.
@@ -555,13 +643,15 @@ function scanTokenStatsCached(root, options = {}) {
         previousKeys.some((key) => !todayFiles[key])) changed = true;
   }
   const records = Object.values(todayFiles).flatMap(item => item.entries);
-  const buckets = aggregateBuckets(distinctRecords(records, options));
+  const resolvedRecords = distinctRecords(records, options);
+  const buckets = aggregateBuckets(resolvedRecords);
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const cacheReady = !changed && cache.cutoff === cutoff && cache.timezone === timezone
     ? true : writeCache(file, { version: CACHE_VERSION, generatedAt: now, cutoff,
       timezone, historicalBuckets: [], todayFiles });
   const stats = aggregateCachedBuckets(buckets, { ...options, now });
-  return { ...stats, files: currentFiles.length, parsedLines, parseErrors,
+  const dimensions = options.includeDimensions ? aggregateUsageDimensions(resolvedRecords, { ...options, now }) : null;
+  return { ...stats, ...(dimensions || {}), files: currentFiles.length, parsedLines, parseErrors,
     parseErrorFiles: Array.from(parseErrorFiles), cached: hadValidCache, cacheHit: hadValidCache,
     cacheReady, cacheGeneratedAt: hadValidCache ? cache.generatedAt : now };
 }
@@ -877,7 +967,7 @@ function readSessionSubagentUsage(root, sessionId) {
   return { runs, total };
 }
 
-module.exports = { tokenStatsCacheReady, scanTokenStats, scanTokenStatsCached, scanTokenWindow, findUsage, walkJsonl, dateBounds, MAX_CACHE_DAYS, readSessionSubagentUsage, readSessionRequestUsage };
+module.exports = { tokenStatsCacheReady, scanTokenStats, scanTokenStatsCached, scanTokenWindow, findUsage, walkJsonl, dateBounds, MAX_CACHE_DAYS, readSessionSubagentUsage, readSessionRequestUsage, aggregateUsageDimensions };
 
 // ===== 会话请求级步骤汇总（消息卡 / 小窗用） =====
 // 宿主渲染层的 message.usage 只给了「最后一次输入 + 全部输出累加 + 积分」，

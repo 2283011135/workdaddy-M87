@@ -224,3 +224,31 @@ test('周期锚点只前移且按账号隔离；归属转移并发登记仍保�
     ['account-a', 0, T0], ['account-b', T0, T0 + 1000], ['account-c', T0 + 1000, null],
   ]);
 });
+test('一年期明细留存：markThrough 只标记昨日完整，今天明细入库但不封盘，跨年不裁剪', async t => {
+  const { store } = tempStore(t);
+  const dayStart = (y, m, d) => new Date(y, m - 1, d, 0, 0, 0).getTime();
+  const rec = (requestId, at, credit) => ({ requestId, requestTime: at, usageDate: '2026-12-29', credit, model: 'm1' });
+  const yesterdayAt = dayStart(2026, 12, 28) + 3600_000;
+  const todayAt = dayStart(2026, 12, 29) + 3600_000;
+  const oldAt = dayStart(2026, 1, 5) + 3600_000;
+  await store.saveHistoryUsage({
+    uid: 'account-a', from: '2026-12-28', to: '2026-12-29', markThrough: '2026-12-28', syncedAt: todayAt + 1000,
+    records: [
+      { requestId: 'ry', requestTime: yesterdayAt, usageDate: '2026-12-28', credit: 12, model: 'm1' },
+      rec('rt', todayAt, 3.5),
+    ],
+  });
+  await store.saveHistoryUsage({
+    uid: 'account-a', from: '2026-01-05', to: '2026-01-05', syncedAt: oldAt,
+    records: [{ requestId: 'rold', requestTime: oldAt, usageDate: '2026-01-05', credit: 8, model: 'm1' }],
+  });
+  const synced = await store.listSyncedDayKeys(['account-a'], '2026-01-01', '2026-12-31');
+  assert.ok(synced.has('account-a:2026-12-28'), '昨日完整拉取后标记完成');
+  assert.ok(!synced.has('account-a:2026-12-29'), '今天仍在进行不标记完成 后续同步还会刷新');
+  assert.ok(synced.has('account-a:2026-01-05'), '近一年历史日标记不因时间推进被清理');
+  const daily = await store.listDailyUsageRange(['account-a'], '2026-01-01', '2026-12-31');
+  const todayRow = daily.find((r) => r.date === '2026-12-29');
+  assert.deepEqual([todayRow.used, todayRow.complete], [3.5, false], '今天部分明细可读但 complete=false');
+  const rows = await store.listRequestRows(['account-a'], dayStart(2026, 1, 1), dayStart(2026, 12, 30));
+  assert.deepEqual(rows.map((r) => r.requestId), ['rold', 'ry', 'rt'], '请求明细按时间升序完整返回供会话归属');
+});

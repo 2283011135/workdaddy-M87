@@ -190,3 +190,118 @@ test('工作区半选状态随单条勾选实时更新', () => {
   sandbox.syncSessWsChecks();
   assert.deepEqual([check.checked, check.indeterminate], [false, false]);
 });
+
+test('非工作区判定：官方 is_playground 优先，未知标记不误伤显式工作区目录', () => {
+  const ui = require('../usage-insights.js');
+  const { canonicalWorkspace } = require('../lib.js');
+  const archive = ui.buildSpaceArchive({ spaces: [], canonicalWorkspace });
+  const meta = Object.create(null);
+  const dir = ui.buildSessionDirectory([
+    { id: 'pg1', title: 'issue 修复', is_playground: 1, space_id: null, cwd: 'C:/Users/me/WorkBuddy AI/2026-12-25-08-57-53', created_at: 1000, updated_at: 2000 },
+    { id: 'pg0', title: '建在日期目录的真实项目', is_playground: 0, space_id: null, cwd: 'E:/WorkBuddy/2026-12-25-08-57-53', created_at: 1000, updated_at: 2000 },
+    { id: 'unk1', title: '已清除行的时间戳兜底', cwd: 'C:/Users/me/WorkBuddy/2026-12-24-01-02-03' },
+    { id: 'unk2', title: '普通项目目录', cwd: 'D:/code/my-app' },
+  ], { canonicalWorkspace, spaceArchive: archive, workspaceMeta: meta, fallbacks: { pg0: { is_playground: 0 } }, usageDaysBySession: { pg1: ['2026-12-25'], unk1: ['2026-12-24'] } });
+  assert.equal(dir.pg1.workspaceKey, ui.NO_WORKSPACE_KEY);
+  assert.equal(dir.pg1.noWorkspace, true);
+  assert.equal(dir.pg1.workspaceName, '', '未在工作区名称由前端按语言本地化');
+  assert.equal(meta[ui.NO_WORKSPACE_KEY].noWorkspace, true);
+  assert.notEqual(dir.pg0.workspaceKey, ui.NO_WORKSPACE_KEY, 'is_playground=0 即使是时间戳目录也属于真实工作区');
+  assert.equal(dir.pg0.isSpace, false);
+  assert.equal(dir.unk1.workspaceKey, ui.NO_WORKSPACE_KEY, 'is_playground 未知时 WorkBuddy/时间戳 默认目录归未在工作区');
+  assert.equal(dir.unk2.workspaceName, 'code/my-app');
+  assert.equal(dir.unk2.noWorkspace, false);
+});
+
+test('已删除与历史代工作区归并：软删名称保留、同目录多代合并、历史代目录并入现行活跃空间', () => {
+  const ui = require('../usage-insights.js');
+  const { canonicalWorkspace } = require('../lib.js');
+  const t0 = Date.now() - 20 * 86400000;
+  const spaces = [
+    { id: 'act1', name: '课程学习', primary_folder_path: 'E:\\课程学习', create_folder_path: 'E:\\.workbuddy\\spaces\\2026_11_01_10-00-00', deleted_at: -1, updated_at: t0 },
+    { id: 'del1', name: '职业规划大赛', primary_folder_path: null, create_folder_path: 'E:\\比赛\\职业规划', deleted_at: t0 - 86400000, updated_at: t0 - 3600000 },
+    { id: 'del2', name: '职业规划大赛', primary_folder_path: 'E:\\比赛\\职业规划', create_folder_path: 'E:\\.workbuddy\\spaces\\2026_12_02_10-00-00', deleted_at: t0 - 43200000, updated_at: t0 - 1000 },
+  ];
+  const spaceSnapshots = {
+    oldAct: [{ at: t0 - 40 * 86400000, reason: 'create', primaryFolderPath: 'E:\\课程学习' }],
+    purgedDel: [{ at: t0 - 30 * 86400000, reason: 'create', primaryFolderPath: 'E:\\比赛\\职业规划' }, { at: t0 - 20 * 86400000, reason: 'softDelete' }],
+  };
+  const archive = ui.buildSpaceArchive({ spaces, spaceSnapshots, canonicalWorkspace });
+  const dir = ui.buildSessionDirectory([
+    { id: 'sAct', space_id: 'act1', is_playground: 0, cwd: 'E:\\课程学习\\sub' },
+    { id: 'sOldAct', space_id: 'oldAct', is_playground: 0, cwd: 'E:\\.workbuddy\\spaces\\2026_11_01_10-00-00' },
+    { id: 'sDel1', space_id: 'del1', is_playground: 0, cwd: 'E:\\比赛\\职业规划' },
+    { id: 'sDel2', space_id: 'del2', is_playground: 0, cwd: '' },
+    { id: 'sDelCwd', space_id: null, is_playground: 0, cwd: 'E:\\比赛\\职业规划\\docs' },
+  ], {
+    canonicalWorkspace, spaceArchive: archive,
+    fallbacks: { sFallbackDel: { filePaths: ['E:\\比赛\\职业规划\\src\\index.ts'], lastAt: t0 } },
+    wantedIds: new Set(['sAct', 'sOldAct', 'sDel1', 'sDel2', 'sDelCwd', 'sFallbackDel']),
+  });
+  assert.equal(dir.sAct.workspaceKey, 'space:act1');
+  assert.equal(dir.sOldAct.workspaceKey, 'space:act1', '已清除的旧 spaceId 目录与现行空间一致时并入现行空间，不残留 delid');
+  assert.equal(dir.sOldAct.spaceDeleted, false);
+  assert.equal(dir.sDel1.workspaceKey, dir.sDel2.workspaceKey, '同一已删目录的两代 spaceId 合并成一个工作区');
+  assert.equal(dir.sDel1.workspaceKey, dir.sDelCwd.workspaceKey, 'cwd 子目录落入同一已删工作区，不拆成额外 cwd 组');
+  assert.equal(dir.sFallbackDel.workspaceKey, dir.sDel1.workspaceKey, '无 sessions 行的会话按官方编辑文件路径归入已删工作区');
+  assert.equal(dir.sDel1.workspaceName, '职业规划大赛', '优先使用 spaces.name 而不是目录名');
+  assert.equal(dir.sDel1.path || dir.sDel1.workspacePath, 'E:/比赛/职业规划', 'primary_folder_path 为空时退回真实 create_folder_path');
+  assert.equal(dir.sDel1.spaceDeleted, true);
+  assert.equal(dir.sDel1.isSpace, true);
+});
+
+test('space-history 归属时间线：删空间自动脱离保留归属，跨空间迁移与移出按天拆分 wsSpans 且无空档', () => {
+  const ui = require('../usage-insights.js');
+  const { canonicalWorkspace } = require('../lib.js');
+  const dayMs = 86400000;
+  const base = new Date(2026, 11, 10, 12, 0, 0).getTime();
+  const spaces = [
+    { id: 'sd1', name: '安全渗透测试分析', primary_folder_path: 'D:\\proj\\pentest', create_folder_path: 'E:\\.workbuddy\\spaces\\x', deleted_at: base + dayMs, updated_at: base + dayMs },
+    { id: 'spA', name: '空间甲', primary_folder_path: 'E:\\alpha', deleted_at: -1, updated_at: base },
+    { id: 'spB', name: '空间乙', primary_folder_path: 'E:\\beta', deleted_at: -1, updated_at: base },
+  ];
+  const conversationHistory = {
+    sAuto: [{ spaceId: 'sd1', at: base, reason: 'create' }, { spaceId: '-1', at: base + dayMs + 22, reason: 'detached' }],
+    sMove: [{ spaceId: 'spA', at: base, reason: 'create' }, { spaceId: '-1', at: base + 2 * dayMs, reason: 'detached' }, { spaceId: 'spB', at: base + 2 * dayMs + 50, reason: 'create' }],
+    sOut: [{ spaceId: 'spA', at: base, reason: 'create' }, { spaceId: '-1', at: base + 2 * dayMs, reason: 'detached' }],
+  };
+  const archive = ui.buildSpaceArchive({ spaces, conversationHistory, canonicalWorkspace });
+  const meta = Object.create(null);
+  const dir = ui.buildSessionDirectory([
+    { id: 'sAuto', space_id: '', is_playground: 0, cwd: 'D:\\proj\\pentest' },
+    { id: 'sMove', space_id: 'spB', is_playground: 0, cwd: 'E:\\alpha' },
+  ], {
+    canonicalWorkspace, spaceArchive: archive, workspaceMeta: meta,
+    usageDaysBySession: {
+      sAuto: ['2026-12-10', '2026-12-11', '2026-12-13'],
+      sMove: ['2026-12-10', '2026-12-11', '2026-12-12', '2026-12-14'],
+      sOut: ['2026-12-10', '2026-12-11', '2026-12-13', '2026-12-14'],
+    },
+    fallbacks: { sOut: { lastAt: base + 4 * dayMs } },
+    wantedIds: new Set(['sAuto', 'sMove', 'sOut']),
+  });
+  const sAutoAfter = archive.resolve('sAuto', base + 3 * dayMs, { is_playground: 0, cwd: 'D:\\proj\\pentest' }, null);
+  assert.notEqual(sAutoAfter.key, ui.NO_WORKSPACE_KEY, 'softDelete 后 22ms 的 detached 是删空间连带事件而非手动移出');
+  assert.equal(sAutoAfter.spaceDeleted, true);
+  assert.equal(sAutoAfter.key, dir.sAuto.workspaceKey);
+
+  const keyOn = (entry, day) => {
+    for (const sp of (entry.wsSpans || [])) if (day >= sp[0] && day <= sp[1]) return sp[2];
+    return entry.workspaceKey;
+  };
+  assert.equal(keyOn(dir.sMove, '2026-12-10'), 'space:spA', '迁移前归空间甲');
+  assert.equal(keyOn(dir.sMove, '2026-12-11'), 'space:spA');
+  assert.equal(keyOn(dir.sMove, '2026-12-12'), 'space:spB', '迁移当天夜间用量归空间乙');
+  assert.equal(keyOn(dir.sMove, '2026-12-13'), 'space:spB', '相邻 span 间无用量日已并入前段，不留区间空洞');
+  assert.equal(keyOn(dir.sOut, '2026-12-11'), 'space:spA');
+  assert.equal(keyOn(dir.sOut, '2026-12-13'), ui.NO_WORKSPACE_KEY, '已清除 sessions 行的会话手动移出空间后归入未在工作区');
+  assert.ok(meta['space:spA'] && meta['space:spB'] && meta[ui.NO_WORKSPACE_KEY], 'workspaceMeta 收录全部历史区间的工作区描述');
+});
+
+test('is_playground 旧目录调用同样识别，零空间软删回退未关联工作区名称不虚构', () => {
+  const ui = require('../usage-insights.js');
+  const dir = ui.buildSessionDirectory([
+    { id: 'p', title: 't', is_playground: 1, cwd: 'C:/Users/a/WorkBuddy AI/2026-12-01-08-00-00' },
+  ], { wantedIds: new Set(['p']) });
+  assert.equal(dir.p.workspaceKey, ui.NO_WORKSPACE_KEY, '即使未传 spaceArchive，is_playground=1 也不当工作区');
+});

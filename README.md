@@ -2,14 +2,14 @@
 
 **给 WorkDaddy / CodeDaddy 的独立桌面面板**：多账号切换、会话同步、签到与自动化、主题外观和电脑管理都在一个窗口里。四个产品共用一套面板，分别适配 WorkBuddy、WorkBuddy AI、WorkBuddy Code CN（原 CodeBuddy CN）与 WorkBuddy Code（原 CodeBuddy）。
 
-![version](https://img.shields.io/badge/version-5.2.0.23-2f6feb) ![license](https://img.shields.io/badge/license-AGPL--3.0--or--later-3fb950) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
+![version](https://img.shields.io/badge/version-5.2.0.24-2f6feb) ![license](https://img.shields.io/badge/license-AGPL--3.0--or--later-3fb950) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
 > **非官方开源项目**：WorkDaddy-M87 是 WorkDaddy / CodeDaddy 桌面端增强工具的社区维护版，与 WorkBuddy、WorkBuddy Code 官方及其团队无隶属关系，也未经其背书或赞助。项目以独立桌面应用运行面板，不向官方客户端注入脚本，不修改官方安装包；账号、会话与配置全部保存在本机。WorkBuddy、CodeBuddy 及相关名称、标识与资源归其权利人所有。
 
 [**下载最新版**](https://github.com/2283011135/workdaddy-M87/releases) · [Gitee 发行版](https://gitee.com/M87monster/workdaddy-M87/releases) · [CLI 插件](#官方-codebuddy-cli-插件) · [常见问题](#常见问题) · [开发与构建](#开发与构建)
 
 - 仓库 [2283011135/workdaddy-M87](https://github.com/2283011135/workdaddy-M87) · 镜像 [M87monster/workdaddy-M87](https://gitee.com/M87monster/workdaddy-M87)
-- 当前版本：`5.2.0.23`（`DAEMON_BUILD_ID = release-5.2.0.23-local.4`；版本号跟随上游，本地修订号放在 Release tag，更新检查跟随上游仓库）
+- 当前版本：`5.2.0.24`（`DAEMON_BUILD_ID = release-5.2.0.24-local.1`；版本号跟随上游，本地修订号放在 Release tag，更新检查跟随上游仓库）
 - 支持平台：Windows 10/11、macOS 11+、Linux amd64 / arm64
 - 支持产品：Workbuddy、Workbuddy国际版、Workbuddy Code、Workbuddy Code国际版、Workbuddy Code CLI
 
@@ -29,9 +29,7 @@
 
 ## 独立应用
 
-5.2.0.22 起面板由本机守护进程直接提供，以独立应用窗口运行，启动器在后台拉起对应官方客户端
-
-Windows 使用原生启动器内嵌 WebView2，macOS 与 Linux 使用系统 Chromium 内核浏览器的应用窗口模式，没有可用浏览器时回退默认浏览器
+5.2.0.22 起面板由本机守护进程直接提供，以独立应用窗口运行，启动器在后台拉起对应官方客户端。悬浮形式与旧版注入宿主基本无区别，点击悬浮机器人展开面板窗口，切换账号更快。
 
 **覆盖升级**：安装目录、数据目录与资产命名保持不变，覆盖安装或解压覆盖后原有账号、备份、会话与配置继续沿用；凭据已被服务端判定失效的账号按提示重新登录即可。5.2.0.22 更换了启动器，只发布完整安装包，从更早版本升级请用 Setup 覆盖安装。
 
@@ -59,7 +57,7 @@ Windows 5.2.0.20 起支持轻量运行时更新：清单提供 `runtime` 包时�
 1. **安装并启动**：安装并启动 WorkDaddy，确保对应官方客户端已安装
 2. **登录账号**：首次使用在官方客户端内正常登录
 3. **添加账号**：在面板账号页点击`登录新账号`，按提示在客户端登录页扫码，完成后自动加入并切换
-4. **打开面板**：启动 WorkDaddy 即打开独立应用窗口，账号、主题、会话、自动化、电脑与关于页签在窗口中直接使用
+4. **打开面板**：启动 WorkDaddy 后在对应客户端前台时显示悬浮机器人，点击机器人展开独立应用窗口，账号、主题、会话、自动化、电脑与关于页签在窗口中直接使用
 
 ## 官方 CodeBuddy CLI 插件
 
@@ -103,7 +101,7 @@ GitHub 访问不畅时，可将地址中的 `raw.githubusercontent.com` 换成 `
 - **匿名使用统计**：默认开启，可在关于页关闭，关闭后立即停止上传并清空待发队列，详见[匿名使用统计](#匿名使用统计)
 
 ## 匿名使用统计
-统计匿名安装标识、产品、版本、系统、语言与主题、每日活跃、页签点击与功能使用次数
+统计匿名安装标识、产品、版本、系统与架构、每日活跃、功能使用次数（首次安装启动后立即上报，不含页签点击、语言与主题）
 
 不包含账号、会话、提示词、文件路径与内容；安装标识为随机生成，可在关于页随时关闭统计
 
@@ -116,7 +114,7 @@ GitHub 访问不畅时，可将地址中的 `raw.githubusercontent.com` 换成 `
 
 - **账号显示身份过期、凭据已吊销或 401 Authentication required 3004**：当前凭据已失效，请重新登录该账号；旧版无感登录签发的无设备绑定凭据会直接提示失效，重新登录换新链后自动恢复。同一账号在每个产品分别登录一次，两台设备不要共用同一份导出，否则可能整条登录链被吊销
 
-- **升级到独立应用后，以前的增强按钮和小窗去哪了**：不再提供免打扰、灵感暂存、消息索引、快捷短语、分支会话、悬浮机器人、daddy 小窗与会话指标，详见[独立应用](#独立应用)
+- **升级到独立应用后，以前的增强按钮和小窗去哪了**：不再提供免打扰、灵感暂存、消息索引、快捷短语、分支会话、daddy 小窗与会话指标，悬浮机器人改由独立应用自身提供，详见[独立应用](#独立应用)
 
 - **导出账号怎么选、换电脑如何迁移**：迁移导出包含登录凭据，用于换电脑或重装，导入后请在旧设备停用这些账号；导出设置不含登录凭据，可同步账号备注、排序、主账号、签到自动化开关、自动续期、语言与外观偏好到多台设备，并可附带本机自建自动化任务，导入后默认停用、相同 ID 跳过；导入前会显示变更预览并确认。换电脑也可退出客户端与 WorkDaddy 后复制对应产品数据目录
 
@@ -169,7 +167,7 @@ node --test --test-timeout=120000 scripts/test/*.test.js
 
 ```powershell
 powershell -File scripts/build-windows-native.ps1
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.23
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.24
 ```
 
 **单产品与其它平台构建**：
@@ -180,7 +178,7 @@ bash scripts/build-linux-deb.sh
 bash scripts/build-mac-dmg.sh
 ```
 
-发布说明写在 `docs/releases/v<版本>.md`，包含更新与修复两节
+发布说明写在 `docs/releases/v<版本>.md`，依次包含适配版本、更新与修复三节
 
 双击 `Publish-Gitee.cmd` 可本地构建并发布 Gitee 发行版。
 

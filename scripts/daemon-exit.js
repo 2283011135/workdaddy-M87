@@ -20,9 +20,16 @@ const path = require('path');
 
 const STOP_REASONS = new Set(['stop', 'client-exit', 'duplicate-lock']);
 const INTENT_MAX_AGE_MS = 30000;
+const HOST_RESTART_FILE = 'host-restart.json';
+const HOST_RESTART_DEFAULT_MS = 120000;
+const HOST_RESTART_MAX_MS = 10 * 60 * 1000;
 
 function intentFile(dataDir) {
   return path.join(String(dataDir || ''), 'daemon-exit.json');
+}
+
+function hostRestartFile(dataDir) {
+  return path.join(String(dataDir || ''), HOST_RESTART_FILE);
 }
 
 function writeIntent(dataDir, reason, extra) {
@@ -68,6 +75,53 @@ function readIntent(dataDir) {
 
 function clearIntent(dataDir) {
   try { fs.unlinkSync(intentFile(dataDir)); } catch (_) {}
+}
+
+/**
+ * 主动重启宿主的占位：退出登录、共享池恢复等流程会先退出宿主再重新拉起，
+ * 独立应用据此在这段时间暂停「宿主退出后自动退出」，避免把面板一起关掉。
+ * 占位到期自动失效，daemon 重新拉起宿主或退出时清除。
+ */
+function writeHostRestartHold(dataDir, holdMs, nowMs) {
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const duration = Number(holdMs) > 0 ? Math.min(Number(holdMs), HOST_RESTART_MAX_MS) : HOST_RESTART_DEFAULT_MS;
+  const payload = { pid: process.pid, until: now + duration };
+  const file = hostRestartFile(dataDir);
+  const body = JSON.stringify(payload);
+  const tmp = file + '.tmp.' + process.pid;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(tmp, body, 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (_) {
+    try { fs.writeFileSync(file, body, 'utf8'); } catch (_) {}
+    try { fs.unlinkSync(tmp); } catch (_) {}
+  }
+  return payload;
+}
+
+function clearHostRestartHold(dataDir) {
+  try { fs.unlinkSync(hostRestartFile(dataDir)); } catch (_) {}
+}
+
+function hostRestartHeld(dataDir, nowMs) {
+  let raw;
+  try {
+    raw = fs.readFileSync(hostRestartFile(dataDir), 'utf8');
+  } catch (_) {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (_) {
+    return false;
+  }
+  const until = Number(parsed && parsed.until);
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  if (!Number.isFinite(until) || until <= now) return false;
+  // 系统时钟回拨时不让一个陈旧占位把自动退出无限期挡住。
+  return until - now <= HOST_RESTART_MAX_MS;
 }
 
 /**
@@ -118,7 +172,11 @@ function shouldStopForClientExit(state, nowMs, graceMs) {
 module.exports = {
   STOP_REASONS,
   INTENT_MAX_AGE_MS,
+  HOST_RESTART_FILE,
+  HOST_RESTART_DEFAULT_MS,
+  HOST_RESTART_MAX_MS,
   intentFile,
+  hostRestartFile,
   writeIntent,
   writeIntentIfAbsent,
   readIntent,
@@ -126,4 +184,7 @@ module.exports = {
   shouldRestart,
   nextClientAbsence,
   shouldStopForClientExit,
+  writeHostRestartHold,
+  clearHostRestartHold,
+  hostRestartHeld,
 };

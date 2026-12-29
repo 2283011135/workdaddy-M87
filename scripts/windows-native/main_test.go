@@ -270,58 +270,107 @@ func TestLifecycleIgnoresRecycledReadablePID(t *testing.T) {
 	}
 }
 
-func TestStandaloneWindowPrefsRememberSizeAndMaximized(t *testing.T) {
+func TestStandaloneWindowPrefsRememberHeightAndPositions(t *testing.T) {
 	t.Setenv("APPDATA", t.TempDir())
-	if _, _, ok := loadStandaloneWindowSize(profileCN); ok {
-		t.Fatal("missing window-size.json should fall back to default size")
+	if w, h := savedStandaloneWindowSize(profileCN); w != standaloneWindowWidth || h != standaloneWindowHeight {
+		t.Fatalf("missing window-size.json should fall back to defaults: %dx%d", w, h)
 	}
 	if _, ok := loadStandaloneWindowPrefs(profileCN); ok {
 		t.Fatal("missing window-size.json should not report saved prefs")
 	}
 	updateStandaloneWindowPrefs(profileCN, func(prefs *standaloneWindowPrefs) {
-		prefs.Width, prefs.Height, prefs.Maximized = 980, 720, false
+		prefs.Height = 720
 	})
-	if w, h, ok := loadStandaloneWindowSize(profileCN); !ok || w != 980 || h != 720 {
-		t.Fatalf("saved size not loaded: %d x %d ok=%v", w, h, ok)
-	}
-	if prefs, ok := loadStandaloneWindowPrefs(profileCN); !ok || prefs.Maximized {
-		t.Fatalf("normal window should not be maximized: %+v ok=%v", prefs, ok)
-	}
-
-	// 只改最大化标记时保留上次的普通尺寸，最大化关闭后下次还原仍回到该尺寸
-	saveStandaloneWindowMaximized(profileCN, true)
 	prefs, ok := loadStandaloneWindowPrefs(profileCN)
-	if !ok || !prefs.Maximized || prefs.Width != 980 || prefs.Height != 720 {
-		t.Fatalf("maximized state lost normal size: %+v ok=%v", prefs, ok)
+	if !ok || prefs.Height != 720 {
+		t.Fatalf("saved height not loaded: %+v ok=%v", prefs, ok)
 	}
-	if w, h, ok := loadStandaloneWindowSize(profileCN); !ok || w != 980 || h != 720 {
-		t.Fatalf("normal size changed while maximizing: %d x %d ok=%v", w, h, ok)
+	// 默认宽度 720（旧版默认宽度） 高度按记住的 720 换算 工作区装不下时收窄/收矮 面板矩形不再包含机器人条 收矮到工作区高度
+	work := windowRect{Right: 1920, Bottom: 1040}
+	if w, h := standalonePanelSize(profileCN, 96, work); w != 720 || h != 720 {
+		t.Fatalf("panel size at 96dpi: %dx%d", w, h)
 	}
-
-	// 普通尺寸更新时清除最大化标记
+	if w, h := standalonePanelSize(profileCN, 144, windowRect{Right: 2560, Bottom: 1400}); w != 1080 || h != 1080 {
+		t.Fatalf("panel size at 144dpi: %dx%d", w, h)
+	}
+	if w, h := standalonePanelSize(profileCN, 144, work); w != 1080 || h != 1040 {
+		t.Fatalf("panel height should clamp to work area at 144dpi: %dx%d", w, h)
+	}
+	small := windowRect{Right: 600, Bottom: 600}
+	if w, h := standalonePanelSize(profileCN, 96, small); w != 600 || h != 600 {
+		t.Fatalf("panel size clamped to work area: %dx%d", w, h)
+	}
+	// 宽度可以拖大并记住
 	updateStandaloneWindowPrefs(profileCN, func(prefs *standaloneWindowPrefs) {
-		prefs.Width, prefs.Height, prefs.Maximized = 1040, 780, false
+		prefs.Width = 980
 	})
-	prefs, ok = loadStandaloneWindowPrefs(profileCN)
-	if !ok || prefs.Maximized || prefs.Width != 1040 || prefs.Height != 780 {
-		t.Fatalf("restore should clear maximized and persist new size: %+v ok=%v", prefs, ok)
+	if w, _ := standalonePanelSize(profileCN, 96, work); w != 980 {
+		t.Fatalf("remembered width should be used: %d", w)
 	}
-
-	// 各产品数据目录隔离，最大化状态不串号
+	// 宽度也可以拖窄到最小宽度 520 并和高度一起记住
+	updateStandaloneWindowPrefs(profileCN, func(prefs *standaloneWindowPrefs) {
+		prefs.Width = standaloneMinWidth
+		prefs.Height = 680
+	})
+	if w, h := standalonePanelSize(profileCN, 96, work); w != standaloneMinWidth || h != 680 {
+		t.Fatalf("narrow remembered width and height should be used: %dx%d", w, h)
+	}
+	if w, h := standalonePanelSize(profileCN, 144, windowRect{Right: 2560, Bottom: 1400}); w != 780 || h != 1020 {
+		t.Fatalf("narrow remembered size at 144dpi: %dx%d", w, h)
+	}
+	// 小于最小宽度按默认宽度处理
+	updateStandaloneWindowPrefs(profileCN, func(prefs *standaloneWindowPrefs) {
+		prefs.Width = standaloneMinWidth - 20
+	})
+	if w, _ := standalonePanelSize(profileCN, 96, work); w != standaloneWindowWidth {
+		t.Fatalf("width below minimum should fall back to default: %d", w)
+	}
+	// 机器人锚点与自动贴边开关按产品保存 自动贴边默认关闭。
+	saveStandaloneRobotAnchor(profileCN, robotAnchor{Side: standaloneRobotSideLeft, DX: 12, DY: 34, Placed: true})
+	if anchor := loadStandaloneRobotAnchor(profileCN); !anchor.Placed || anchor.Side != standaloneRobotSideLeft || anchor.DX != 12 || anchor.DY != 34 {
+		t.Fatalf("robot anchor not loaded: %+v", anchor)
+	}
+	if loadStandaloneRobotAutoDock(profileCN) {
+		t.Fatal("robot auto dock should default to off without saved switch state")
+	}
+	updateStandaloneWindowPrefs(profileCN, func(prefs *standaloneWindowPrefs) {
+		prefs.RobotAutoDock = true
+		prefs.RobotAutoDockSet = true
+	})
+	if !loadStandaloneRobotAutoDock(profileCN) {
+		t.Fatal("robot auto dock should be remembered when switched on")
+	}
+	if loadStandaloneRobotAutoDock(profileAI) {
+		t.Fatal("profile without saved switch state should default to auto dock off")
+	}
+	// 面板位置按产品保存 不覆盖已记住的高度
+	saveStandalonePanelPosition(profileCN, windowRect{Left: 120, Top: 160, Right: 982, Bottom: 880})
+	prefs, ok = loadStandaloneWindowPrefs(profileCN)
+	if !ok || !prefs.PanelPlaced || prefs.PanelX != 120 || prefs.PanelY != 160 || prefs.Height != 680 {
+		t.Fatalf("panel position not saved with height: %+v ok=%v", prefs, ok)
+	}
+	// 各产品数据目录隔离
 	if _, ok := loadStandaloneWindowPrefs(profileAI); ok {
 		t.Fatal("profile AI should not inherit CN window prefs")
 	}
-
-	// 损坏文件与非法尺寸不应把异常尺寸带入启动参数
+	// 用户手动关闭自动贴边后记住关闭状态
+	updateStandaloneWindowPrefs(profileAI, func(prefs *standaloneWindowPrefs) {
+		prefs.RobotAutoDock = false
+		prefs.RobotAutoDockSet = true
+	})
+	if loadStandaloneRobotAutoDock(profileAI) {
+		t.Fatal("profile AI manually disabled auto dock should stay off")
+	}
+	// 非法高度回退默认高度 但面板位置仍可用
 	file := standaloneWindowSizeFile(profileCN)
-	if err := os.WriteFile(file, []byte(`{"width":99999,"height":100,"maximized":true}`), 0600); err != nil {
+	if err := os.WriteFile(file, []byte(`{"width":980,"height":100,"panelX":40,"panelY":50,"panelPlaced":true}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := loadStandaloneWindowSize(profileCN); ok {
-		t.Fatal("invalid saved size should fall back to default")
+	if _, saved := savedStandaloneWindowSize(profileCN); saved != standaloneWindowHeight {
+		t.Fatalf("invalid saved height should fall back to default: %d", saved)
 	}
-	if prefs, ok := loadStandaloneWindowPrefs(profileCN); !ok || !prefs.Maximized {
-		t.Fatalf("maximized flag should survive invalid size: %+v ok=%v", prefs, ok)
+	if prefs, ok := loadStandaloneWindowPrefs(profileCN); !ok || !prefs.PanelPlaced || prefs.PanelX != 40 || prefs.Height != 0 {
+		t.Fatalf("panel position should survive invalid height: %+v ok=%v", prefs, ok)
 	}
 	if err := os.WriteFile(file, []byte(`not-json`), 0600); err != nil {
 		t.Fatal(err)
@@ -329,9 +378,40 @@ func TestStandaloneWindowPrefsRememberSizeAndMaximized(t *testing.T) {
 	if _, ok := loadStandaloneWindowPrefs(profileCN); ok {
 		t.Fatal("corrupt window-size.json should not report saved prefs")
 	}
-	saveStandaloneWindowMaximized(profileCN, true)
-	if prefs, ok := loadStandaloneWindowPrefs(profileCN); !ok || !prefs.Maximized || prefs.Width != 0 {
-		t.Fatalf("maximize-only write on corrupt file should recover with default size: %+v ok=%v", prefs, ok)
+	saveStandalonePanelPosition(profileCN, windowRect{Left: 10, Top: 20, Right: 500, Bottom: 400})
+	if prefs, ok := loadStandaloneWindowPrefs(profileCN); !ok || !prefs.PanelPlaced || prefs.PanelX != 10 || prefs.PanelY != 20 || prefs.Height != 0 {
+		t.Fatalf("panel position write on corrupt file should recover: %+v ok=%v", prefs, ok)
+	}
+}
+
+func TestWithinInstallRoot(t *testing.T) {
+	root := `C:\Users\Administrator\AppData\Local\Programs\WorkBuddy`
+	cases := []struct {
+		dir  string
+		want bool
+	}{
+		{root, true},
+		{root + `\`, true},
+		{root + `\versions\5.13.2`, true},
+		{root + `\versions\5.14.0`, true},
+		{`c:\users\administrator\appdata\local\programs\workbuddy\versions\5.13.2`, true},
+		{root + `-Other`, false},
+		{`C:\Users\Administrator\AppData\Local\Programs\WorkBuddyCN`, false},
+		{`C:\Other\versions\5.13.2`, false},
+	}
+	for _, item := range cases {
+		if got := withinInstallRoot(item.dir, root); got != item.want {
+			t.Errorf("withinInstallRoot(%q, %q) = %v, want %v", item.dir, root, got, item.want)
+		}
+	}
+	if withinInstallRoot(root, "") {
+		t.Fatal("empty install root must not match")
+	}
+	if got := installRootOf(`E:\WorkBuddy\versions\5.14.1\WorkBuddy-app.exe`); !samePath(got, `E:\WorkBuddy`) {
+		t.Fatalf("installRootOf versioned binary = %q", got)
+	}
+	if got := installRootOf(`E:\WorkBuddy\WorkBuddy.exe`); !samePath(got, `E:\WorkBuddy`) {
+		t.Fatalf("installRootOf stub binary = %q", got)
 	}
 }
 
