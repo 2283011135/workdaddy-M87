@@ -248,6 +248,53 @@ chmod 644 "$APP/Contents/Resources/scripts/session-db.js" \
   "$APP/Contents/Resources/scripts/theme-patches.js"
 echo "==> 前端代码已覆盖（权限按壳原样）"
 
+# 2.5) macOS 原生挂件：把 WorkDaddyHUD.app 编进应用包，面板贴 WorkBuddy 右上角滑出。
+HUD_SOURCE="$DIR/tools/macos-hud/HUD.swift"
+HUD_APP="$APP/Contents/Resources/WorkDaddyHUD.app"
+rm -rf "$HUD_APP"
+if [ -f "$HUD_SOURCE" ]; then
+  SWIFTC_BIN="$(xcrun --find swiftc 2>/dev/null || command -v swiftc 2>/dev/null || true)"
+  SDK_PATH="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+  if [ -n "$SWIFTC_BIN" ]; then
+    mkdir -p "$HUD_APP/Contents/MacOS"
+    HUD_SWIFTC_ARGS=(-O -framework AppKit -framework WebKit "$HUD_SOURCE" -o "$HUD_APP/Contents/MacOS/WorkDaddyHUD")
+    if [ -n "$SDK_PATH" ]; then
+      HUD_SWIFTC_ARGS=(-sdk "$SDK_PATH" "${HUD_SWIFTC_ARGS[@]}")
+    fi
+    if "$SWIFTC_BIN" "${HUD_SWIFTC_ARGS[@]}"; then
+      chmod 755 "$HUD_APP/Contents/MacOS/WorkDaddyHUD"
+      cat > "$HUD_APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>WorkDaddyHUD</string>
+  <key>CFBundleDisplayName</key><string>WorkDaddy 挂件</string>
+  <key>CFBundleIdentifier</key><string>${MAC_BUNDLE_ID}.hud</string>
+  <key>CFBundleExecutable</key><string>WorkDaddyHUD</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key><true/>
+  </dict>
+</dict>
+</plist>
+PLIST
+      echo "==> WorkDaddyHUD.app 已编译"
+    else
+      echo "警告：WorkDaddyHUD 编译失败，将回退浏览器应用窗口" >&2
+      rm -rf "$HUD_APP"
+    fi
+  else
+    echo "警告：未找到 swiftc，跳过 WorkDaddyHUD 编译，回退浏览器应用窗口" >&2
+  fi
+fi
+
 # 3) 打包：staging 放 WorkDaddy.app + Applications 软链，并写入固定 Finder 布局。
 STAGE="$(mktemp -d)"
 DMG_TEMP_DIR="$(mktemp -d)"

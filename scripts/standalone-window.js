@@ -159,6 +159,20 @@ function encodePowerShellCommand(script) {
   return Buffer.from(String(script || ''), 'utf16le').toString('base64');
 }
 
+// macOS 原生挂件：应用包内 WorkDaddyHUD.app 贴 WorkBuddy 窗口右上角滑出，无需独立浏览器窗口。
+function resolveHudExecutable(options = {}) {
+  const list = [];
+  if (options.hudPath) list.push(String(options.hudPath));
+  if (process.env.WORKDADDY_HUD_BIN) list.push(process.env.WORKDADDY_HUD_BIN);
+  list.push(path.join(__dirname, '..', 'WorkDaddyHUD.app', 'Contents', 'MacOS', 'WorkDaddyHUD'));
+  for (const file of list) {
+    try {
+      if (file && fs.existsSync(file)) return file;
+    } catch (_) {}
+  }
+  return '';
+}
+
 function openStandaloneWindow(options = {}) {
   const port = Number(options.port || 0);
   if (!port) return { ok: false, error: '缺少本地端口' };
@@ -169,6 +183,17 @@ function openStandaloneWindow(options = {}) {
   const iconPath = resolveIconPath(options);
   const ticket = readPanelTicket(baseDir);
   const url = standaloneWindowUrl(port, ticket);
+  // macOS 优先使用原生挂件浮窗，找不到 HUD 可执行文件时回退浏览器应用窗口。
+  if ((options.platform || process.platform) === 'darwin') {
+    const hud = resolveHudExecutable(options);
+    if (hud) {
+      try {
+        const child = spawn(hud, ['--url', url, '--profile', String(options.profileId || ''), '--data-dir', baseDir], { detached: true, stdio: 'ignore' });
+        child.unref();
+        return { ok: true, hud: true, executable: hud, url };
+      } catch (_) {}
+    }
+  }
   if (!exe) {
     // 没有 Chromium 内核浏览器时退回系统默认浏览器打开独立面板
     try {
@@ -229,6 +254,7 @@ module.exports = {
   browserCandidates,
   findBrowserExecutable,
   resolveIconPath,
+  resolveHudExecutable,
   readPanelTicket,
   standaloneWindowUrl,
   standaloneWindowWmClass,

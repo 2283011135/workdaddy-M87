@@ -391,6 +391,38 @@ insertWithGuard('scripts/daemon.js', "  const holder = liveAccountHolder(uid);\n
 insertWithGuard('scripts/daemon.js', "    const nextRoot = Object.assign({}, root, { auth: result.auth });", "\n    log(`[auth-trace] refresh-ok uid=${uid} old[${authTokenFingerprint(auth)}] new[${authTokenFingerprint(result.auth)}]`);", '[auth-trace] refresh-ok', 'auth-trace 刷新成功', false);
 insertWithGuard('scripts/daemon.js', "      log(`[token-refresh] 账号 ${uid} 刷新失败: ${redactDiagnosticText(result.error, 300)}`);", "\n      log(`[auth-trace] refresh-fail uid=${uid} ${authTokenFingerprint(auth)}`);", '[auth-trace] refresh-fail', 'auth-trace 刷新失败', false);
 
+// 11) macOS 原生挂件：独立窗口改为贴 WorkBuddy 右上角的悬浮面板，打包时编译 WorkDaddyHUD.app。
+insertWithGuard(
+  'scripts/standalone-window.js',
+  'function openStandaloneWindow(options = {}) {',
+  "// macOS 原生挂件：应用包内 WorkDaddyHUD.app 贴 WorkBuddy 窗口右上角滑出，无需独立浏览器窗口。\nfunction resolveHudExecutable(options = {}) {\n  const list = [];\n  if (options.hudPath) list.push(String(options.hudPath));\n  if (process.env.WORKDADDY_HUD_BIN) list.push(process.env.WORKDADDY_HUD_BIN);\n  list.push(path.join(__dirname, '..', 'WorkDaddyHUD.app', 'Contents', 'MacOS', 'WorkDaddyHUD'));\n  for (const file of list) {\n    try {\n      if (file && fs.existsSync(file)) return file;\n    } catch (_) {}\n  }\n  return '';\n}\n\n",
+  'function resolveHudExecutable(',
+  'macOS 挂件可执行文件查找',
+  true
+);
+insertWithGuard(
+  'scripts/standalone-window.js',
+  "  const url = standaloneWindowUrl(port, ticket);\n",
+  "  // macOS 优先使用原生挂件浮窗，找不到 HUD 可执行文件时回退浏览器应用窗口。\n  if ((options.platform || process.platform) === 'darwin') {\n    const hud = resolveHudExecutable(options);\n    if (hud) {\n      try {\n        const child = spawn(hud, ['--url', url, '--profile', String(options.profileId || ''), '--data-dir', baseDir], { detached: true, stdio: 'ignore' });\n        child.unref();\n        return { ok: true, hud: true, executable: hud, url };\n      } catch (_) {}\n    }\n  }\n",
+  'const hud = resolveHudExecutable(options);',
+  'macOS 挂件优先启动',
+  false
+);
+replaceOnce(
+  'scripts/standalone-window.js',
+  "  resolveIconPath,\n  readPanelTicket,",
+  "  resolveIconPath,\n  resolveHudExecutable,\n  readPanelTicket,",
+  'macOS 挂件导出'
+);
+insertWithGuard(
+  'scripts/build-mac-dmg.sh',
+  '# 3) 打包：staging 放 WorkDaddy.app + Applications 软链，并写入固定 Finder 布局。',
+  "# 2.5) macOS 原生挂件：把 WorkDaddyHUD.app 编进应用包，面板贴 WorkBuddy 右上角滑出。\nHUD_SOURCE=\"$DIR/tools/macos-hud/HUD.swift\"\nHUD_APP=\"$APP/Contents/Resources/WorkDaddyHUD.app\"\nrm -rf \"$HUD_APP\"\nif [ -f \"$HUD_SOURCE\" ]; then\n  SWIFTC_BIN=\"$(xcrun --find swiftc 2>/dev/null || command -v swiftc 2>/dev/null || true)\"\n  SDK_PATH=\"$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)\"\n  if [ -n \"$SWIFTC_BIN\" ]; then\n    mkdir -p \"$HUD_APP/Contents/MacOS\"\n    HUD_SWIFTC_ARGS=(-O -framework AppKit -framework WebKit \"$HUD_SOURCE\" -o \"$HUD_APP/Contents/MacOS/WorkDaddyHUD\")\n    if [ -n \"$SDK_PATH\" ]; then\n      HUD_SWIFTC_ARGS=(-sdk \"$SDK_PATH\" \"${HUD_SWIFTC_ARGS[@]}\")\n    fi\n    if \"$SWIFTC_BIN\" \"${HUD_SWIFTC_ARGS[@]}\"; then\n      chmod 755 \"$HUD_APP/Contents/MacOS/WorkDaddyHUD\"\n      cat > \"$HUD_APP/Contents/Info.plist\" <<PLIST\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>CFBundleName</key><string>WorkDaddyHUD</string>\n  <key>CFBundleDisplayName</key><string>WorkDaddy 挂件</string>\n  <key>CFBundleIdentifier</key><string>${MAC_BUNDLE_ID}.hud</string>\n  <key>CFBundleExecutable</key><string>WorkDaddyHUD</string>\n  <key>CFBundleVersion</key><string>${VERSION}</string>\n  <key>CFBundleShortVersionString</key><string>${VERSION}</string>\n  <key>CFBundlePackageType</key><string>APPL</string>\n  <key>LSMinimumSystemVersion</key><string>12.0</string>\n  <key>LSUIElement</key><true/>\n  <key>NSHighResolutionCapable</key><true/>\n  <key>NSAppTransportSecurity</key>\n  <dict>\n    <key>NSAllowsArbitraryLoads</key><true/>\n  </dict>\n</dict>\n</plist>\nPLIST\n      echo \"==> WorkDaddyHUD.app 已编译\"\n    else\n      echo \"警告：WorkDaddyHUD 编译失败，将回退浏览器应用窗口\" >&2\n      rm -rf \"$HUD_APP\"\n    fi\n  else\n    echo \"警告：未找到 swiftc，跳过 WorkDaddyHUD 编译，回退浏览器应用窗口\" >&2\n  fi\nfi\n\n",
+  'HUD_APP="$APP/Contents/Resources/WorkDaddyHUD.app"',
+  'macOS 挂件打包',
+  true
+);
+
 for (const line of applied) console.log('  apply  ' + line);
 for (const line of skipped) console.log('  skip   ' + line);
 if (failures.length) {
