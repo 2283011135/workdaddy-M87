@@ -34,8 +34,8 @@ let PANEL_TOP_GAP: CGFloat = 56
 let PANEL_SIDE_GAP: CGFloat = 8
 let PANEL_BOTTOM_GAP: CGFloat = 14
 let HOT_W: CGFloat = 30
-let HOT_TOP: CGFloat = 300
-let HOT_H: CGFloat = 240
+let HOT_BOTTOM: CGFloat = 24
+let HOT_H: CGFloat = 200
 let HIDE_DELAY: TimeInterval = 0.35
 let LAUNCH_SHOW_SECONDS: TimeInterval = 3.5
 let HUD_BUNDLE_ID = "local.workdaddy.hud"
@@ -288,9 +288,9 @@ final class HUDController: NSObject, NSApplicationDelegate, WKNavigationDelegate
     return best
   }
 
-  // 右侧热区：WorkBuddy 窗口右上边缘窄条。
+  // 右下角热区：WorkBuddy 窗口右下边缘窄条，避开右上角的 MemorySafe 挂件。
   func hotRect(_ win: CGRect) -> CGRect {
-    return CGRect(x: win.maxX - HOT_W, y: win.maxY - HOT_TOP - HOT_H, width: HOT_W, height: HOT_H)
+    return CGRect(x: win.maxX - HOT_W, y: win.minY + HOT_BOTTOM, width: HOT_W, height: HOT_H)
   }
 
   // 面板位置：贴 WorkBuddy 窗口右侧，最大化时居中铺开。
@@ -304,8 +304,7 @@ final class HUDController: NSObject, NSApplicationDelegate, WKNavigationDelegate
     let avail = max(320, win.height - PANEL_TOP_GAP - PANEL_BOTTOM_GAP)
     let h = min(760, avail)
     let x = win.maxX - w - PANEL_SIDE_GAP
-    let top = win.maxY - PANEL_TOP_GAP
-    return CGRect(x: x, y: top - h, width: w, height: h)
+    return CGRect(x: x, y: win.minY + PANEL_BOTTOM_GAP, width: w, height: h)
   }
 
   // 显示面板并同步位置，页面加载失败时重载。
@@ -329,7 +328,7 @@ final class HUDController: NSObject, NSApplicationDelegate, WKNavigationDelegate
   // 显示或隐藏右侧细边条提示，面板展开时让位。
   func syncHandle(_ wb: CGRect, visible: Bool, panelOpen: Bool) {
     if visible && !panelOpen {
-      let f = CGRect(x: wb.maxX - 8, y: wb.maxY - HOT_TOP - HOT_H / 2 - 32, width: 8, height: 64)
+      let f = CGRect(x: wb.maxX - 8, y: wb.minY + HOT_BOTTOM + HOT_H / 2 - 32, width: 8, height: 64)
       if handleWindow.frame != f { handleWindow.setFrame(f, display: true) }
       if !handleWindow.isVisible { handleWindow.orderFrontRegardless() }
     } else if handleWindow.isVisible {
