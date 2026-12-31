@@ -273,6 +273,7 @@ function watchSandbox(updateState, expired) {
   const timers = [], cleared = [];
   const sandbox = {
     updateState,
+    updatePlan: null,
     getUpdateAttemptTiming: () => ({ expired }),
     sanitizeUpdateReceipt: () => { throw new Error('到期分支不应解析回执'); },
     parseUpdateAttemptReceipts: () => { throw new Error('到期分支不应解析回执'); },

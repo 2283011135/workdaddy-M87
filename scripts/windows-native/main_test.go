@@ -433,3 +433,18 @@ func TestPanelNavigationURLCarriesTicket(t *testing.T) {
 		t.Fatalf("panelNavigationURL = %q", got)
 	}
 }
+
+func TestParseApplyReceiptUnmodifiedIsTerminalWithoutManualRecovery(t *testing.T) {
+	unmodified := parseApplyReceiptText("FINAL {\"attemptId\":\"a1\",\"kind\":\"final\",\"outcome\":\"unmodified\",\"manualRequired\":false}\n", "a1")
+	if unmodified.Terminal != "unmodified" {
+		t.Fatalf("unmodified outcome terminal = %q", unmodified.Terminal)
+	}
+	restored := parseApplyReceiptText("FINAL {\"attemptId\":\"a2\",\"kind\":\"final\",\"outcome\":\"restored\"}\n", "a2")
+	if restored.Terminal != "restored" {
+		t.Fatalf("restored outcome terminal = %q", restored.Terminal)
+	}
+	manual := parseApplyReceiptText("FINAL {\"attemptId\":\"a3\",\"kind\":\"final\",\"outcome\":\"manualRequired\"}\n", "a3")
+	if manual.Terminal != "manualRequired" {
+		t.Fatalf("manualRequired outcome terminal = %q", manual.Terminal)
+	}
+}

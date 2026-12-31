@@ -46,6 +46,17 @@ const {
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
 } = require('./windows-process-boundary.js');
+const {
+  isMaintenanceActive,
+  evaluateMaintenanceStartup,
+  readApplyReceiptState,
+  releaseMaintenanceLock,
+  applyLogPath: updateApplyLogPath,
+  RECOVER_ONLY_TIMEOUT_MS,
+  RECOVER_ONLY_POLL_MS,
+  MANUAL_RECOVERY_FAILED_MESSAGE,
+  MANUAL_RECOVERY_MESSAGE,
+} = require('./update-maintenance-lock.js');
 let WINDOWS_PRIVILEGE = 'standard';
 // --discover 是只读诊断入口（不启动客户端），必须在权限/安装授权校验之前放行：
 // 便携包没有安装记录，先跑校验会让排障命令直接以「无法验证启动权限」退出。
@@ -417,12 +428,15 @@ function daemonRunning() {
 }
 
 function isPrewarmProcess(process) {
-  return /(?:^|\s)--prewarm(?:\s|$)/i.test(String(process && process.CommandLine || ''));
+  const commandLine = String(process && process.CommandLine || '');
+  return /(?:^|\s)--prewarm(?:\s|$)/i.test(commandLine) ||
+    /--wb-activation-tray-host|wb-stub-heal-[^"'\s]*\.cjs\b/i.test(commandLine);
 }
 
 function workBuddyProcessEnumeration(binary = null) {
-  // WorkBuddy AI keeps a headless prewarm helper alive between windows. It is
-  // not the user-facing app and must not block a cold launch or be terminated.
+  // WorkBuddy AI keeps a headless prewarm helper alive between windows; 5.14.2
+  // 也会常驻 --wb-activation-tray-host 托盘宿主与 wb-stub-heal-*.cjs 自愈进程。
+  // 这些都不是用户主窗口，不能阻塞冷启动或被误当作宿主终止。
   // 枚举辅助函数保留 complete/skipped/errors，避免直接 filter() 丢失完整性。
   const enumeration = filterProcessEnumeration(
     enumerateWorkBuddyProcesses(), (process) => !isPrewarmProcess(process)
@@ -1028,6 +1042,7 @@ async function stopDaemonByPort(nodeBin, allowLowerPrivilege = false) {
 }
 
 async function ensureDaemon(nodeBin) {
+  if (!(await ensureUpdateRecoveryBeforeStartup('ensureDaemon'))) return false;
   fs.mkdirSync(path.join(DATA_DIR, 'accounts'), { recursive: true });
   const status = await readStatus();
   const listeners = listenerPids(UI_PORT);
@@ -1131,6 +1146,17 @@ async function ensureHostClientForStandalone() {
     log('检测宿主运行状态失败: ' + (e && e.message || e));
   }
   if (running) {
+    // 更新/回滚重启后旧宿主可能仍在收尾退出：有界等待 8 秒后重试启动一次 不直接跳过。
+    log(PROFILE.name + ' 检测到宿主残留进程 等待退出后重试启动');
+    try { await waitForNativeWorkBuddyGone(8000); } catch (_) {}
+    try {
+      running = nativeWorkBuddyRunning();
+    } catch (_) {
+      running = false;
+    }
+    if (!running) log(PROFILE.name + ' 旧宿主已退出 重新启动宿主');
+  }
+  if (running) {
     log(PROFILE.name + ' 已在运行 无需重复启动');
     return;
   }
@@ -1151,6 +1177,7 @@ async function ensureHostClientForStandalone() {
 
 // 宿主探测可能较慢（首次扫盘） 放到独立后台进程里做 不阻塞启动器弹出独立应用窗口。
 function spawnHostClientInBackground() {
+  if (isUpdateMaintenanceActive('spawnHostClientInBackground')) return;
   try {
     const child = spawn(process.execPath, [path.join(SCRIPTS_DIR, 'win-launcher.js'), '--standalone-host-only'], {
       cwd: SCRIPTS_DIR, detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env },
@@ -1481,7 +1508,172 @@ function stopNativeLifecycle() {
   }
 }
 
+function isUpdateMaintenanceActive(stage) {
+  if (!isMaintenanceActive(DATA_DIR, { profile: PROFILE.id })) return false;
+  log('更新维护锁生效 跳过启动 stage=' + stage);
+  return true;
+}
+
+// 恢复等待上限取 180 秒与 plan/lock deadline 中更早者，轮询 500ms 读取终态回执。
+function recoveryWaitDeadlineMs(decision, startedAt) {
+  let deadline = startedAt + RECOVER_ONLY_TIMEOUT_MS;
+  for (const value of [decision && decision.deadlineAt, decision && decision.lock && decision.lock.deadlineAt,
+    decision && decision.plan && decision.plan.deadlineAt]) {
+    const parsed = Date.parse(String(value || ''));
+    if (Number.isFinite(parsed) && parsed > startedAt && parsed < deadline) deadline = parsed;
+  }
+  return deadline;
+}
+
+// 唯一 -RecoverOnly 调用点：能力为真且死 PID 锁+applying 计划+备份存在时才进入这里。
+// 以 detached powershell 运行恢复脚本（不占单实例互斥量），有界等待终态回执。
+async function runRecoverOnlyUpdate(decision, stage) {
+  const attemptId = String(decision && decision.attemptId || '').trim();
+  const logPath = updateApplyLogPath(DATA_DIR);
+  const script = (decision && decision.scriptPath) || path.join(WORKDADDY_APP_DIR, 'scripts', 'apply-update.ps1');
+  if (!attemptId || !fs.existsSync(script)) {
+    log('[recovery] 恢复脚本或 attemptId 缺失 跳过自动恢复 stage=' + stage);
+    return { ok: false, outcome: 'missing-input' };
+  }
+  const powershell = path.join(
+    process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'
+  );
+  const args = [
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script,
+    '-RecoverOnly',
+    '-AppDir', WORKDADDY_APP_DIR,
+    '-DataDir', DATA_DIR,
+    '-Port', String(UI_PORT),
+    '-LogPath', logPath,
+    '-AttemptId', attemptId,
+    '-Profile', PROFILE.id,
+  ];
+  log('[recovery] 启动更新恢复脚本 stage=' + stage + ' attempt=' + attemptId);
+  let exited = false;
+  try {
+    const child = spawn(powershell, args, {
+      cwd: path.join(WORKDADDY_APP_DIR, 'scripts'), detached: true, stdio: 'ignore', windowsHide: true,
+    });
+    child.once('error', (error) => log('更新恢复脚本启动失败: ' + (error && error.message || error)));
+    child.once('exit', () => { exited = true; });
+    child.unref();
+  } catch (error) {
+    log('更新恢复脚本启动失败: ' + (error && error.message || error));
+    return { ok: false, outcome: 'spawn-failed' };
+  }
+  const startedAt = Date.now();
+  const deadline = recoveryWaitDeadlineMs(decision, startedAt);
+  for (;;) {
+    const state = readApplyReceiptState(logPath, attemptId);
+    if (state.terminal === 'restored' || state.terminal === 'done') {
+      try { releaseMaintenanceLock(DATA_DIR); } catch (_) {}
+      log('更新恢复完成 attempt=' + attemptId + ' outcome=' + state.terminal);
+      return { ok: true, outcome: state.terminal };
+    }
+    if (state.terminal === 'manualRequired') {
+      log('更新恢复需要手动处理 attempt=' + attemptId);
+      return { ok: false, outcome: 'manualRequired' };
+    }
+    if (state.terminal === 'unmodified') {
+      log('更新恢复脚本未改动安装目录 attempt=' + attemptId);
+      return { ok: false, outcome: 'unmodified' };
+    }
+    if (Date.now() >= deadline) {
+      log('更新恢复等待超时 attempt=' + attemptId);
+      return { ok: false, outcome: 'timeout' };
+    }
+    if (exited) {
+      await sleep(RECOVER_ONLY_POLL_MS);
+      const after = readApplyReceiptState(logPath, attemptId);
+      if (after.terminal === 'restored' || after.terminal === 'done') {
+        try { releaseMaintenanceLock(DATA_DIR); } catch (_) {}
+        log('更新恢复完成 attempt=' + attemptId + ' outcome=' + after.terminal);
+        return { ok: true, outcome: after.terminal };
+      }
+      if (after.terminal === 'manualRequired') return { ok: false, outcome: 'manualRequired' };
+      if (after.terminal === 'unmodified') return { ok: false, outcome: 'unmodified' };
+      log('更新恢复脚本已退出但未写入终态回执 attempt=' + attemptId);
+      return { ok: false, outcome: 'script-exited' };
+    }
+    await sleep(RECOVER_ONLY_POLL_MS);
+  }
+}
+
+// 启动 daemon 前的更新恢复入口（与 Go maybeRecoverInterruptedUpdate 等价）：
+// 能力为真才触发 -RecoverOnly；能力为假只做死 PID 锁接管或提示手动恢复，绝不传新参数。
+async function ensureUpdateRecoveryBeforeStartup(stage) {
+  if (process.platform !== 'win32') {
+    if (isMaintenanceActive(DATA_DIR, { profile: PROFILE.id })) {
+      log('更新维护锁生效 跳过启动 stage=' + stage);
+      return false;
+    }
+    return true;
+  }
+  const decision = evaluateMaintenanceStartup({
+    dataDir: DATA_DIR, appDir: WORKDADDY_APP_DIR, profile: PROFILE.id,
+  });
+  if (decision.action === 'start') {
+    if (decision.releaseLock) {
+      try { releaseMaintenanceLock(DATA_DIR); } catch (_) {}
+      log('已接管失效更新维护锁 reason=' + decision.reason + ' stage=' + stage);
+    }
+    return true;
+  }
+  if (decision.action === 'block') {
+    log('更新维护锁生效 跳过启动 stage=' + stage);
+    return false;
+  }
+  if (decision.action === 'manual') {
+    log('[recovery] 需要手动恢复 reason=' + decision.reason + ' attempt=' + (decision.attemptId || ''));
+    showWindowsMessageBox(WBS_BRAND, decision.message || MANUAL_RECOVERY_MESSAGE);
+    return false;
+  }
+  if (decision.action === 'recover') {
+    const result = await runRecoverOnlyUpdate(decision, stage);
+    if (result.ok) {
+      log('更新恢复成功 继续启动 daemon stage=' + stage + ' attempt=' + decision.attemptId);
+      return true;
+    }
+    log('[recovery] 自动恢复未完成 outcome=' + (result.outcome || 'failed') + ' stage=' + stage);
+    showWindowsMessageBox(WBS_BRAND, MANUAL_RECOVERY_FAILED_MESSAGE);
+    return false;
+  }
+  if (isMaintenanceActive(DATA_DIR, { profile: PROFILE.id })) {
+    log('更新维护锁生效 跳过启动 stage=' + stage);
+    return false;
+  }
+  return true;
+}
+
+// 兜底转交原生启动器：仅明确非原生入口（脚本/launcher.cmd 启动）且安装目录存在原生 exe 时执行；
+// 原生入口由 Go 设置 WBSWITCH_NATIVE_LAUNCHER=1，转交时再带 WBSWITCH_NATIVE_HANDOFF=1 防递归。
+function maybeHandOffToNativeLauncher() {
+  if (process.platform !== 'win32') return false;
+  if (process.env.WBSWITCH_NATIVE_LAUNCHER === '1') return false;
+  if (process.env.WBSWITCH_NATIVE_HANDOFF === '1') return false;
+  // 源码树里 exe 可能是旧的开发产物，开发/测试运行保持脚本入口。
+  if (fs.existsSync(path.join(WORKDADDY_APP_DIR, '.git'))) return false;
+  const native = nativeHelperPath();
+  if (!native || !fs.existsSync(native)) return false;
+  if (sameWindowsPath(native, process.execPath)) return false;
+  try {
+    const child = spawn(native, process.argv.slice(2), {
+      cwd: WORKDADDY_APP_DIR, detached: true, stdio: 'ignore', windowsHide: true,
+      env: { ...process.env, WBSWITCH_NATIVE_HANDOFF: '1' },
+    });
+    child.on('error', (error) => log('转交原生启动器失败: ' + (error && error.message || error)));
+    child.unref();
+    log('检测到原生启动器 已转交并退出脚本入口 path=' + native);
+    return true;
+  } catch (error) {
+    log('转交原生启动器失败 继续脚本入口: ' + (error && error.message || error));
+    return false;
+  }
+}
+
 async function ensureDaemonNative(nodeBin) {
+  // 更新替换安装目录期间不得拉起 watchdog/daemon，否则会锁住内置 Node 运行时。
+  if (!(await ensureUpdateRecoveryBeforeStartup('ensureDaemonNative'))) process.exit(21);
   fs.mkdirSync(path.join(DATA_DIR, 'accounts'), { recursive: true });
   let status = await readStatus();
   if (status && nativeDaemonStatusMatches(status)) {
@@ -1558,6 +1750,7 @@ function resolveSpawnNode() {
 }
 
 async function nativeStartupMain() {
+  if (!(await ensureUpdateRecoveryBeforeStartup('nativeStartupMain'))) process.exit(21);
   try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
   log('原生启动入口: scripts=' + SCRIPTS_DIR + ' data=' + DATA_DIR + ' pid=' + process.pid);
   const nodeBin = resolveSpawnNode();
@@ -1627,6 +1820,10 @@ if (require.main === module && process.argv.includes('--standalone-host-only')) 
   // 探测耗时让 Windows Terminal 看起来像“空白无响应”；同一行也会落到 launcher.log。
   try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
   log('启动入口: scripts=' + SCRIPTS_DIR + ' data=' + DATA_DIR + ' pid=' + process.pid);
+  if (maybeHandOffToNativeLauncher()) {
+    process.exit(0);
+    return;
+  }
   const nodeBin = findNode();
   if (!nodeBin) {
     log('未找到 Node.js（需 .workbuddy\\binaries 托管 node 或 PATH 中的 node）');
@@ -1650,7 +1847,7 @@ if (require.main === module && process.argv.includes('--standalone-host-only')) 
     process.exit(5);
   }
   await configureUiPort();
-  await ensureDaemon(nodeBin);
+  if (!(await ensureDaemon(nodeBin))) process.exit(21);
   spawnHostClientInBackground();
   if (process.env.WBSWITCH_NATIVE_WINDOW === '1') {
     log('独立应用由原生启动器窗口承载 跳过浏览器窗口');

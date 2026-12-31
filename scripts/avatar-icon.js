@@ -73,6 +73,24 @@ function buildIco(entries) {
   return Buffer.concat([header, dir, ...list.map((entry) => entry.png)]);
 }
 
+// 判断一份 ICO 头部与条目目录是否完整；损坏或被截断的图标如果直接发给页面会显示破图，
+// 读取与展示前一律先过这一关，坏文件跳到下一个候选。
+function isValidIco(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 22) return false;
+  if (buffer.readUInt16LE(0) !== 0 || buffer.readUInt16LE(2) !== 1) return false;
+  const count = buffer.readUInt16LE(4);
+  if (!count || count > 256) return false;
+  const dirEnd = 6 + count * 16;
+  if (buffer.length < dirEnd) return false;
+  for (let i = 0; i < count; i += 1) {
+    const at = 6 + i * 16;
+    const bytes = buffer.readUInt32LE(at + 8);
+    const offset = buffer.readUInt32LE(at + 12);
+    if (!bytes || offset < dirEnd || offset + bytes > buffer.length) return false;
+  }
+  return true;
+}
+
 // ICNS：ic07=128 / ic08=256 / ic09=512，均内嵌 PNG
 function buildIcns(entries) {
   const list = normalizePngEntries(entries, [128, 256, 512]);
@@ -135,6 +153,35 @@ function createAvatarIcon(options = {}) {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
       return parsed && typeof parsed === 'object' ? parsed : null;
     } catch (_) { return null; }
+  }
+  function sha256Buffer(buffer) {
+    if (!Buffer.isBuffer(buffer) || !buffer.length) return '';
+    return crypto.createHash('sha256').update(buffer).digest('hex');
+  }
+  function sha256File(file) {
+    return sha256Buffer(safeRead(file));
+  }
+  function readValidIco(file) {
+    const buffer = safeRead(file);
+    return isValidIco(buffer) ? buffer : null;
+  }
+  // 先写临时文件再替换，避免更新/展示与写入并发时读到半截图标
+  function writeFileAtomic(target, data) {
+    try {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const tmp = target + '.tmp.' + process.pid + '.' + Math.random().toString(36).slice(2, 8);
+      fs.writeFileSync(tmp, data);
+      try {
+        fs.renameSync(tmp, target);
+      } catch (error) {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        throw error;
+      }
+      return true;
+    } catch (error) {
+      log('[avatar] 写入失败 ' + target + ': ' + error.message);
+      return false;
+    }
   }
 
   // 外部命令一律带超时并吞异常：图标应用失败不能让 daemon 崩或卡住
@@ -251,19 +298,34 @@ function createAvatarIcon(options = {}) {
       || safeExists(path.join(base, fileBase + 'Launcher.exe'));
   }
 
+  // 旧版安装器把产品图标装成 <产品包名>-<版本>.ico，升级后又还没换到固定文件名时，
+  // 按包名前缀找回这些历史文件，保证标题栏与原始备份仍能拿到有效图标。
+  function versionedIconFiles() {
+    const out = [];
+    try {
+      const prefix = String(slug || '').toLowerCase() + '-';
+      if (prefix === '-') return out;
+      for (const name of fs.readdirSync(scriptsDir)) {
+        const lower = name.toLowerCase();
+        if (lower.startsWith(prefix) && lower.endsWith('.ico') && lower.length > prefix.length + 4) {
+          out.push(path.join(scriptsDir, name));
+        }
+      }
+    } catch (_) {}
+    return out.sort((a, b) => b.localeCompare(a));
+  }
+
   // 原始 ico 备份：安装目录根 → scripts 内出厂副本（升级覆盖后仍可恢复）
   function backupOriginalIco(installDir) {
     const backup = path.join(root, 'original.ico');
-    if (safeExists(backup)) return backup;
+    if (readValidIco(backup)) return backup;
     // scripts/ 下才是出厂 ico；安装根目录那份可能是上一轮写出来的自定义文件，不能当原件备份
-    const candidates = [path.join(scriptsDir, icoName), path.join(installDir || '', icoName)];
+    const candidates = [path.join(scriptsDir, icoName), ...versionedIconFiles(), path.join(installDir || '', icoName)];
     for (const candidate of candidates) {
-      if (!candidate || !safeExists(candidate)) continue;
-      try {
-        fs.mkdirSync(root, { recursive: true });
-        fs.copyFileSync(candidate, backup);
-        return backup;
-      } catch (_) { /* 换下一个候选 */ }
+      if (!candidate) continue;
+      const buffer = readValidIco(candidate);
+      if (!buffer) continue;
+      if (safeWrite(backup, buffer)) return backup;
     }
     return '';
   }
@@ -497,6 +559,65 @@ function createAvatarIcon(options = {}) {
     return path.join(root, 'launcher-original-' + key + '.exe');
   }
 
+  // 启动器补丁状态：记录原件备份与补丁版 exe 的哈希。整包更新会把启动器替换成
+  // 新版官方 exe，靠这份记录识别「当前 exe 已不是我们打出的补丁版」，从而以新版
+  // 官方 exe 为基准刷新备份并重新打图标，绝不能拿旧版备份覆盖新版启动器。
+  function launcherStatePath(installDir) {
+    const dir = String(installDir || winInstallDir()).toLowerCase();
+    const key = crypto.createHash('sha1').update(dir).digest('hex').slice(0, 8);
+    return path.join(root, 'launcher-state-' + key + '.json');
+  }
+
+  function readLauncherState() {
+    const state = readJson(launcherStatePath());
+    return state && typeof state === 'object' ? state : {};
+  }
+
+  function writeLauncherState(state) {
+    safeWrite(launcherStatePath(), JSON.stringify({
+      backupSha256: String(state && state.backupSha256 || ''),
+      patchedSha256: String(state && state.patchedSha256 || ''),
+      updatedAt: new Date().toISOString(),
+    }, null, 2));
+  }
+
+  // 决定打补丁要基于哪份 exe：更新后当前 exe 是新版官方原件时必须先刷新备份，
+  // 否则 rcedit 出来的副本是旧版启动器，会把更新进来的新版启动器改回旧版。
+  function prepareLauncherBase(exe) {
+    const backup = launcherBackupPath();
+    const state = readLauncherState();
+    const exeHash = sha256File(exe);
+    const backupHash = sha256File(backup);
+    const hasState = !!(state.backupSha256 || state.patchedSha256);
+    const currentIsPatched = !!(state.patchedSha256 && exeHash && state.patchedSha256 === exeHash);
+    let refreshed = false;
+    if (!safeExists(backup)) {
+      try { fs.copyFileSync(exe, backup); refreshed = true; } catch (_) {}
+    } else if (exeHash && backupHash && exeHash !== backupHash && !currentIsPatched) {
+      let treatAsOfficial = false;
+      if (hasState) {
+        // 有状态时以记录为准：补丁哈希对不上说明 exe 已被更新替换成官方原件
+        treatAsOfficial = true;
+      } else {
+        // 旧版遗留数据没有状态文件：scripts 下的 ico 还是自定义图标说明文件没被整包更新
+        // 覆盖（当前 exe 可能是旧版补丁 exe）；否则视为更新已替换，刷新备份。
+        const scriptsIcoHash = sha256File(path.join(scriptsDir, icoName));
+        const customIcoHash = sha256File(path.join(root, icoName));
+        treatAsOfficial = !(scriptsIcoHash && customIcoHash && scriptsIcoHash === customIcoHash);
+      }
+      if (treatAsOfficial) {
+        try { fs.copyFileSync(exe, backup); refreshed = true; } catch (_) {}
+      }
+    }
+    return {
+      base: safeExists(backup) ? backup : exe,
+      refreshed,
+      currentIsPatched,
+      exeHash,
+      backupHash: refreshed ? exeHash : backupHash,
+    };
+  }
+
   async function patchLauncherIcon(icoPath, notes) {
     if (process.platform !== 'win32') return false;
     const exe = launcherExePath();
@@ -507,18 +628,11 @@ function createAvatarIcon(options = {}) {
       log('[avatar] launcher icon: rcedit missing in ' + scriptsDir);
       return false;
     }
-    // 首次改动前留一份原 exe，重置时还原，不用重装
-    const backup = launcherBackupPath();
-    if (!safeExists(backup)) {
-      try {
-        // 旧版固定名备份：只有与当前 exe 大小一致才认定是同一份原件，否则另存
-        const legacy = path.join(root, 'launcher-original.exe');
-        const sameExe = safeExists(legacy) && fs.statSync(legacy).size === fs.statSync(exe).size;
-        fs.copyFileSync(sameExe ? legacy : exe, backup);
-      } catch (_) { /* 备份失败不影响本次替换 */ }
-    }
-    // 始终从原件出发改副本：既避免图标反复叠加，也不会因 exe 被占用而写不进去
-    const base = safeExists(backup) ? backup : exe;
+    // 首次改动前留一份原 exe，升级替换后自动刷新为当前官方版本；始终从原件出发改副本：
+    // 既避免图标反复叠加，也不会因 exe 被占用而写不进去
+    const prepared = prepareLauncherBase(exe);
+    if (prepared.refreshed) log('[avatar] launcher icon: backup refreshed for current launcher');
+    const base = prepared.base;
     const staged = stagedLauncherPath();
     try {
       fs.copyFileSync(base, staged);
@@ -532,9 +646,11 @@ function createAvatarIcon(options = {}) {
       log('[avatar] launcher icon: rcedit failed');
       return false;
     }
+    const patchedHash = sha256File(staged);
     try {
       fs.copyFileSync(staged, exe);
       safeUnlink(staged);
+      writeLauncherState({ backupSha256: sha256File(launcherBackupPath()), patchedSha256: patchedHash });
       log('[avatar] launcher icon: replaced');
       return true;
     } catch (error) {
@@ -551,9 +667,11 @@ function createAvatarIcon(options = {}) {
     const staged = stagedLauncherPath();
     const exe = launcherExePath();
     if (!exe || !safeExists(staged)) return false;
+    const patchedHash = sha256File(staged);
     try {
       fs.copyFileSync(staged, exe);
       safeUnlink(staged);
+      writeLauncherState({ backupSha256: sha256File(launcherBackupPath()), patchedSha256: patchedHash || sha256File(exe) });
       log('[avatar] launcher icon: staged swap');
       return true;
     } catch (_) {
@@ -574,9 +692,61 @@ function createAvatarIcon(options = {}) {
     runCommandSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], 8000);
   }
 
+  // 标题栏与任务栏读取的当前图标：自定义图标优先（数据目录不会被更新覆盖），其次产品 ico，
+  // 再兼容旧安装目录根与历史文件名；每个候选都校验 ICO 完整性，坏文件跳过而不是显示破图。
+  function iconCandidates() {
+    const list = [];
+    const add = (file) => {
+      if (!file) return;
+      const resolved = path.resolve(file);
+      if (!list.some((item) => item.toLowerCase() === resolved.toLowerCase())) list.push(resolved);
+    };
+    add(path.join(root, icoName));
+    add(path.join(scriptsDir, icoName));
+    add(path.join(scriptsDir, 'WorkDaddy.ico'));
+    for (const file of versionedIconFiles()) add(file);
+    add(path.join(scriptsDir, 'WorkDaddy-1.2.23.ico'));
+    // 安装器会把产品图标放在安装目录根；源码树里上一级是仓库根，这里只读不写
+    const parent = path.resolve(scriptsDir, '..');
+    add(path.join(parent, icoName));
+    add(path.join(path.resolve(parent, '..'), icoName));
+    return list;
+  }
+
+  function resolveIcon() {
+    for (const file of iconCandidates()) {
+      const buffer = readValidIco(file);
+      if (buffer) return { buffer, contentType: 'image/x-icon', file, kind: 'ico' };
+    }
+    // 所有 ico 都缺失或损坏时退回包内品牌 SVG，页面 <img> 仍能显示品牌图形而不是破图占位
+    for (const name of ['workdaddy-app-icon-source.svg', 'workdaddy-app-icon.svg', 'workdaddy-logo.svg']) {
+      const file = path.join(scriptsDir, 'assets', name);
+      const buffer = safeRead(file);
+      if (buffer && buffer.length) return { buffer, contentType: 'image/svg+xml', file, kind: 'svg' };
+    }
+    return null;
+  }
+
+  // 整包更新会把 scripts/<产品>.ico 覆盖回官方图标；启动时在窗口出现前立刻把自定义图标
+  // 写回去（只拷文件，很快），避免快捷方式与标题栏在自愈定时器触发前显示成官方图标。
+  function ensureCustomIconInstalled() {
+    if (platform !== 'win32') return { ok: false, changed: false };
+    const source = readValidIco(path.join(root, icoName));
+    if (!source) return { ok: false, changed: false };
+    const installDir = winInstallDir();
+    if (!isWindowsInstall(installDir)) return { ok: false, changed: false };
+    const target = path.join(scriptsDir, icoName);
+    const current = safeRead(target);
+    if (current && current.equals(source)) return { ok: true, changed: false };
+    backupOriginalIco(installDir);
+    const ok = writeFileAtomic(target, source);
+    if (ok) log('[avatar] scripts icon restored from data dir');
+    return { ok, changed: ok };
+  }
+
   function copyIcoToInstall(notes) {
-    const source = path.join(root, icoName);
-    if (!safeExists(source)) {
+    const sourceBuffer = readValidIco(path.join(root, icoName));
+    if (!sourceBuffer) {
       notes.push('还没有生成图标文件，图标只保存在数据目录');
       return { ok: false, icoPath: '' };
     }
@@ -599,7 +769,17 @@ function createAvatarIcon(options = {}) {
     // 覆盖同一位置，不在安装根目录另生一个文件
     const target = path.join(scriptsDir, icoName);
     try {
-      fs.copyFileSync(source, target);
+      // 覆盖写成同目录原子替换，避免读取方恰好读到写了一半的文件
+      fs.mkdirSync(scriptsDir, { recursive: true });
+      const tmp = target + '.tmp.' + process.pid + '.' + Math.random().toString(36).slice(2, 8);
+      fs.writeFileSync(tmp, sourceBuffer);
+      try {
+        fs.renameSync(tmp, target);
+      } catch (error) {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        // 目标短暂被占用时退回直接覆盖
+        fs.writeFileSync(target, sourceBuffer);
+      }
     } catch (error) {
       notes.push('图标文件没有写进安装目录，重新打开应用后再试一次');
       log('[avatar] copy ico failed: ' + error.message);
@@ -610,18 +790,18 @@ function createAvatarIcon(options = {}) {
 
   async function applyWindows(notes, cdpPort) {
     const copied = copyIcoToInstall(notes);
-    if (!copied.ok) return { ok: false };
+    if (!copied.ok) return { ok: false, windowIcon: false };
     if (writeShortcutScript()) {
       const ok = await runCommand('powershell.exe', shortcutArgs(copied.icoPath), 8000);
       if (!ok) notes.push('桌面快捷方式图标没有更新，下次启动应用时会再写一次');
     }
-    await applyWindowIcon(copied.icoPath, notes, copied.installDir, cdpPort); // 运行中的任务栏图标
-    await patchLauncherIcon(copied.icoPath, notes); // 启动器 exe 内嵌图标
+    const windowIcon = await applyWindowIcon(copied.icoPath, notes, copied.installDir, cdpPort); // 运行中的任务栏图标
+    const launcherIcon = await patchLauncherIcon(copied.icoPath, notes); // 启动器 exe 内嵌图标
     // 只刷新不清缓存的话，资源管理器常常继续显示旧图
     runCommandSync('ie4uinit.exe', ['-ClearIconCache'], 4000); // Win10 1809+，失败可忽略
     runCommandSync('ie4uinit.exe', ['-show'], 3000); // 刷新资源管理器图标缓存，失败可忽略
     notifyShellIcons(); // 兜底：shell 级广播，覆盖 ie4uinit 清不动的情况
-    return { ok: true };
+    return { ok: true, windowIcon, launcherIcon };
   }
 
   /* ============ macOS ============ */
@@ -792,10 +972,12 @@ function createAvatarIcon(options = {}) {
     const notes = [];
     let needsAdmin = false;
     let ok = false;
+    let windowIcon = false;
     try {
       if (platform === 'win32') {
         const result = await applyWindows(notes, cdpPort);
         ok = result.ok;
+        windowIcon = !!result.windowIcon;
       } else if (platform === 'darwin') {
         const result = await applyMacos(notes);
         ok = result.ok;
@@ -810,7 +992,7 @@ function createAvatarIcon(options = {}) {
       ok = false;
     }
     const key = platform === 'win32' ? 'windows' : platform === 'darwin' ? 'macos' : 'linux';
-    return { platforms: { [key]: !!ok }, needsAdmin, notes };
+    return { platforms: { [key]: !!ok }, needsAdmin, notes, windowIcon };
   }
 
   // 退出兜底：只跑同步文件操作 + 带超时的 spawnSync，总耗时压到 1 秒内
@@ -821,12 +1003,12 @@ function createAvatarIcon(options = {}) {
         const notes = [];
         const copied = copyIcoToInstall(notes);
         if (!copied.ok) return;
+        // 启动器已退出时顺手换掉上次准备的启动器副本（纯文件操作，不额外起进程）
+        swapStagedLauncher();
         if (writeShortcutScript()) runCommandSync('powershell.exe', shortcutArgs(copied.icoPath), budget);
         // 退出时窗口正在关闭，贴窗口图标没意义；只有启动自愈（预算给足）才做
         if (budget >= 2000 && writeWindowIconScript()) {
           runCommandSync('powershell.exe', windowIconArgs(copied.icoPath, copied.installDir, cdpPort), 8000);
-          // 上次生成的启动器副本：此刻启动器已退出，可以换上去
-          swapStagedLauncher();
           // 没有副本（或换失败）时再尝试直接写一次
           if (!safeExists(stagedLauncherPath())) {
             const rcedit = rceditPath();
@@ -860,23 +1042,59 @@ function createAvatarIcon(options = {}) {
         const backup = path.join(root, 'original.ico');
         const installDir = winInstallDir();
         const target = path.join(scriptsDir, icoName);
-        if (safeExists(backup) && safeExists(scriptsDir)) {
-          try { fs.copyFileSync(backup, target); } catch (error) {
+        const customIco = safeRead(path.join(root, icoName));
+        const currentIco = safeRead(target);
+        // 只有 scripts 下当前还是自定义图标（或文件损坏缺失）才用原始备份恢复；
+        // 若整包更新已把 scripts 图标换成官方新版，保留更新后的官方文件，不用旧备份覆盖。
+        const targetIsCustom = !!(customIco && currentIco && customIco.equals(currentIco));
+        let icoRestoreOk = true;
+        if (safeExists(scriptsDir) && (targetIsCustom || !isValidIco(currentIco))) {
+          const original = readValidIco(backup);
+          if (original && !writeFileAtomic(target, original)) {
+            icoRestoreOk = false;
             notes.push('原始图标没有恢复，重新打开应用后再试一次');
-            log('[avatar] restore ico failed: ' + error.message);
+            log('[avatar] restore ico failed');
           }
+        }
+        if (safeExists(target)) {
           await applyWindowIcon(target, notes, installDir, cdpPort); // 运行中的任务栏图标也一起还原
         }
-        // 启动器 exe 还原成出厂那份（启动器在运行时会占用文件，失败就留到下次）
+        // 启动器 exe 还原成出厂那份（启动器在运行时会占用文件，失败就留到下次）；
+        // 当前 exe 已被整包更新换成新版官方启动器时不恢复旧备份，避免把新版覆盖回旧版。
         const launcherBackup = launcherBackupPath();
         const launcherExe = launcherExePath();
-        if (safeExists(launcherBackup) && launcherExe) {
+        const launcherState = readLauncherState();
+        const exeHashNow = sha256File(launcherExe);
+        const backupHashNow = sha256File(launcherBackup);
+        let exeIsOurs = false;
+        if (launcherState.patchedSha256) {
+          // 有状态时以记录为准：当前 exe 哈希等于补丁版才允许用备份恢复。
+          exeIsOurs = !!(exeHashNow && exeHashNow === launcherState.patchedSha256);
+        } else if (!exeHashNow || !backupHashNow || exeHashNow === backupHashNow) {
+          exeIsOurs = true;
+        } else {
+          // 旧版遗留数据没有状态文件：与 prepareLauncherBase 同判据——scripts 下 ico 仍是自定义
+          // 图标说明 exe 未被整包更新替换；否则当前已是新版官方启动器，不能拿旧备份覆盖。
+          const scriptsIcoHash = sha256File(path.join(scriptsDir, icoName));
+          const customIcoHash = sha256File(path.join(root, icoName));
+          exeIsOurs = !!(scriptsIcoHash && customIcoHash && scriptsIcoHash === customIcoHash);
+        }
+        let launcherRestoreOk = true;
+        if (safeExists(launcherBackup) && launcherExe && exeIsOurs) {
           try { fs.copyFileSync(launcherBackup, launcherExe); } catch (error) {
+            launcherRestoreOk = false;
             notes.push('启动器还没有恢复，关闭应用后再重置一次');
             log('[avatar] restore launcher failed: ' + error.message);
           }
         }
         safeUnlink(stagedLauncherPath()); // 丢弃未换上的自定义副本
+        // 恢复成功才清掉备份与补丁状态：下次重新生成图标时按当时的官方文件重新备份；
+        // 恢复失败（文件被占用）则留着，下次重置还能再试
+        if (icoRestoreOk) safeUnlink(backup);
+        if (launcherRestoreOk) {
+          safeUnlink(launcherBackup);
+          safeUnlink(launcherStatePath());
+        }
         notifyShellIcons(); // 让资源管理器重载图标
         runCommandSync('ie4uinit.exe', ['-show'], 3000);
       } else if (platform === 'darwin') {
@@ -939,9 +1157,10 @@ function createAvatarIcon(options = {}) {
   return {
     root, icoName, stateFile,
     readConfig, readState, save, apply, applySync, reset, restartExplorer,
+    resolveIcon, ensureCustomIconInstalled,
     // 安装判定暴露给测试直接调用，不靠猜源码字符串
-    isWindowsInstall, winInstallDir, launcherBackupPath,
+    isWindowsInstall, winInstallDir, launcherBackupPath, launcherStatePath, prepareLauncherBase,
   };
 }
 
-module.exports = { createAvatarIcon, buildIco, buildIcns, ICO_SIZES, ICNS_ENTRIES };
+module.exports = { createAvatarIcon, buildIco, buildIcns, isValidIco, ICO_SIZES, ICNS_ENTRIES };

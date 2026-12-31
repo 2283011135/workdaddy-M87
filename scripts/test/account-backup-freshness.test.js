@@ -240,3 +240,63 @@ test('手动备份入口先同步最新登录位再备份，迁移到 auth 目�
   assert.deepEqual(order, ['resolve', 'backup:C:/data/auth/workbuddy-desktop.info'], '备份前必须先解析最新登录位');
   assert.deepEqual(JSON.parse(JSON.stringify(out)), { status: 200, payload: { ok: true, uid: 'u1', nickname: '主号' } });
 });
+
+test('清理扁平残留时不得给与备份不同链的旧凭据刷高时间戳', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-flat-credential-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const uid = 'u1';
+  const backupFile = path.join(root, 'accounts', uid + '.info');
+  const loginFile = path.join(root, 'workbuddy-desktop.info');
+  const now = Date.now();
+  const oldTimestamp = now - 3600 * 1000;
+  const crypto = require('node:crypto');
+  const flatKeys = ['token', 'accessToken', 'refreshToken', 'expiresAt', 'domain'];
+  const block = extract(daemonSource, 'function repairFlatCredentialFile(file) {', '\n/** 明文会话的内存版时间戳刷新');
+  const sandbox = {
+    fs, path, Date, Math, JSON, String, Number, Object, Array, process,
+    FLAT_CREDENTIAL_KEYS: flatKeys,
+    wdCompatContainsEncryptedFields: (raw) => !!(raw && raw.encrypted),
+    wdCompatDecryptAuthJson: (raw) => (raw && raw.session ? raw.session : raw),
+    wdCompatEncryptAuthJson: (session) => ({ encrypted: true, session: Object.assign({}, session) }),
+    stripFlatCredentialFields: (obj) => { for (const key of flatKeys) delete obj[key]; },
+    syncFlatCredentialFields: () => {},
+    accountBackupFile: () => backupFile,
+    accountCredentialKeyFromAuth: (auth) => {
+      const seed = auth && (auth.refreshToken || auth.accessToken);
+      return seed ? crypto.createHash('sha256').update(seed).digest('hex').slice(0, 24) : '';
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(block + '\nthis.repairFlatCredentialFile = repairFlatCredentialFile;', sandbox);
+
+  const writeLogin = () => fs.writeFileSync(loginFile, JSON.stringify({
+    encrypted: true, token: 'access-old', accessToken: 'access-old', refreshToken: 'refresh-old',
+    session: { account: { uid }, auth: { accessToken: 'access-old', refreshToken: 'refresh-old', lastRefreshTime: oldTimestamp, expiresAt: now + 28 * 24 * 3600 * 1000 } },
+  }));
+  const writeBackup = (refreshToken) => {
+    fs.mkdirSync(path.dirname(backupFile), { recursive: true });
+    fs.writeFileSync(backupFile, JSON.stringify({
+      account: { uid },
+      auth: { accessToken: 'access-' + refreshToken, refreshToken, lastRefreshTime: now - 1000, expiresAt: now + 28 * 24 * 3600 * 1000 },
+    }));
+  };
+
+  writeBackup('refresh-new');
+  writeLogin();
+  assert.equal(sandbox.repairFlatCredentialFile(loginFile), true, '扁平残留仍应被清理');
+  const differentChain = JSON.parse(fs.readFileSync(loginFile, 'utf8'));
+  assert.equal('refreshToken' in differentChain, false, '顶层扁平旧凭据应移除');
+  assert.equal(differentChain.session.auth.lastRefreshTime, oldTimestamp, '备份已是新链时不得刷高旧链时间戳');
+
+  writeBackup('refresh-old');
+  writeLogin();
+  assert.equal(sandbox.repairFlatCredentialFile(loginFile), true);
+  const sameChain = JSON.parse(fs.readFileSync(loginFile, 'utf8'));
+  assert.ok(sameChain.session.auth.lastRefreshTime > oldTimestamp, '同链清理仍刷新时间戳以避免宿主立即刷新');
+
+  fs.writeFileSync(backupFile, JSON.stringify({ encrypted: true, session: { $wbEncrypted: true } }));
+  writeLogin();
+  assert.equal(sandbox.repairFlatCredentialFile(loginFile), true);
+  assert.equal(JSON.parse(fs.readFileSync(loginFile, 'utf8')).session.auth.lastRefreshTime, oldTimestamp,
+    '备份解密不出指纹时必须 fail-closed 不得刷高旧链时间戳');
+});

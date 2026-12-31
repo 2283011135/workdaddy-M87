@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const clientTemp = require('./client-temp.js');
 const sessionSync = require('./session-sync.js');
+const setupBackupCleanup = require('./setup-backup-cleanup.js');
 
 const LOG_AUX_MAX_AGE_DAYS = 7;
 const SYNC_BACKUP_KEEP_DEFAULT = 1;
@@ -438,6 +439,155 @@ function runSyncBackupCleanup(dataDir, options = {}) {
   return result;
 }
 
+// 安装/更新回滚点只读分类：严格白名单来自 setup-backup-cleanup.js，
+// 只有传入 appDir 时才启用，不传时完全保留既有分类与统计口径。
+function resolveSetupBackupOptions(options = {}) {
+  return {
+    appDir: absolutePath(options.appDir),
+    activeBackupDir: absolutePath(options.activeBackupDir),
+    profileId: String(options.profileId || '').trim(),
+  };
+}
+
+function inspectSetupBackupItems(options = {}) {
+  const resolved = resolveSetupBackupOptions(options);
+  const result = {
+    supported: !!resolved.appDir,
+    items: [], bytes: 0, cleanableBytes: 0, cleanableCount: 0,
+    retainedBytes: 0, retainedCount: 0, activeCount: 0, activeBytes: 0,
+    incomplete: false,
+  };
+  if (!resolved.appDir) return result;
+  let candidates;
+  try {
+    candidates = setupBackupCleanup.inspectSetupBackups(resolved.appDir, {
+      profileId: resolved.profileId,
+      activeBackupDir: resolved.activeBackupDir,
+      includeSize: true,
+    });
+  } catch (_) {
+    result.incomplete = true;
+    return result;
+  }
+  for (const candidate of candidates) {
+    const bytes = Math.max(0, Math.floor(Number(candidate.sizeBytes) || 0));
+    const item = {
+      name: String(candidate.name || ''),
+      path: String(candidate.path || ''),
+      bytes,
+      kind: String(candidate.kind || ''),
+      stamp: String(candidate.stamp || ''),
+      eligible: !!candidate.eligible,
+      reason: String(candidate.reason || ''),
+      modifiedAt: Number.isFinite(candidate.modifiedAt) ? Math.round(candidate.modifiedAt) : 0,
+    };
+    result.items.push(item);
+    result.bytes += bytes;
+    if (item.eligible) {
+      result.cleanableBytes += bytes;
+      result.cleanableCount += 1;
+    } else {
+      result.retainedBytes += bytes;
+      result.retainedCount += 1;
+    }
+    if (item.reason === 'active-rollback') {
+      result.activeCount += 1;
+      result.activeBytes += bytes;
+    }
+    if (item.reason === 'missing' || item.reason === 'profile-lstat-failed' || item.reason === 'profile-read-failed') {
+      result.incomplete = true;
+    }
+  }
+  return result;
+}
+
+function setupBackupPreview(inspection) {
+  return {
+    supported: !!inspection.supported,
+    // 核对清单不落路径与目录名，与既有匿名预览口径一致
+    items: inspection.items.slice(0, PREVIEW_ITEMS_LIMIT).map((item) => ({
+      bytes: item.bytes, kind: item.kind, eligible: item.eligible,
+      reason: item.reason, modifiedAt: item.modifiedAt,
+    })),
+    cleanableCount: inspection.cleanableCount,
+    cleanableBytes: inspection.cleanableBytes,
+    retainedCount: inspection.retainedCount,
+    retainedBytes: inspection.retainedBytes,
+    activeCount: inspection.activeCount,
+    activeBytes: inspection.activeBytes,
+    totalCount: inspection.items.length,
+    totalBytes: inspection.bytes,
+    incomplete: inspection.incomplete,
+  };
+}
+
+function setupBackupCategoryData(inspection) {
+  return {
+    supported: !!inspection.supported,
+    bytes: inspection.bytes,
+    count: inspection.items.length,
+    cleanableBytes: inspection.cleanableBytes,
+    cleanableCount: inspection.cleanableCount,
+    retainedBytes: inspection.retainedBytes,
+    retainedCount: inspection.retainedCount,
+    activeCount: inspection.activeCount,
+    activeBytes: inspection.activeBytes,
+    incomplete: inspection.incomplete,
+    // 与匿名预览同口径：不落目录名与绝对路径，UI 清单仍使用内存中的 inspection items。
+    items: inspection.items.slice(0, PREVIEW_ITEMS_LIMIT).map((item) => ({
+      bytes: item.bytes, kind: item.kind, eligible: item.eligible,
+      reason: item.reason, modifiedAt: item.modifiedAt,
+    })),
+  };
+}
+
+function previewSetupBackupCleanup(options = {}) {
+  return setupBackupPreview(inspectSetupBackupItems(options));
+}
+
+async function runSetupBackupCleanup(options = {}) {
+  const resolved = resolveSetupBackupOptions(options);
+  const empty = { removed: 0, removedBytes: 0, skipped: 0, failed: 0, scanned: 0, kept: [], failures: [], markerWritten: false };
+  if (!resolved.appDir) return empty;
+  const before = inspectSetupBackupItems(resolved);
+  const sizes = new Map(before.items.map((item) => [item.name, item.bytes]));
+  let outcome;
+  try {
+    outcome = await setupBackupCleanup.cleanupSetupBackups({
+      appDir: resolved.appDir,
+      dataDir: options.dataDir,
+      profileId: resolved.profileId,
+      activeBackupDir: resolved.activeBackupDir,
+      maxAttempts: options.maxAttempts,
+      retryDelayMs: options.retryDelayMs,
+      sleep: options.sleep,
+      rmSync: options.rmSync,
+    });
+  } catch (error) {
+    return {
+      ...empty,
+      scanned: before.items.length,
+      failed: before.cleanableCount,
+      kept: before.items.filter((item) => !item.eligible).map((item) => ({ name: item.name, reason: item.reason })),
+      failures: before.items.filter((item) => item.eligible)
+        .map((item) => ({ name: item.name, reason: error && error.message ? error.message : 'unknown' })),
+    };
+  }
+  const removed = Array.isArray(outcome.removed) ? outcome.removed : [];
+  const kept = Array.isArray(outcome.kept) ? outcome.kept : [];
+  const failures = Array.isArray(outcome.failed) ? outcome.failed : [];
+  return {
+    removed: removed.length,
+    removedBytes: removed.reduce((sum, item) => sum + (sizes.get(item.name) || 0), 0),
+    skipped: kept.length,
+    failed: failures.length,
+    scanned: Number(outcome.scanned) || 0,
+    kept,
+    failures,
+    markerWritten: !!outcome.markerWritten,
+  };
+}
+
 async function inspectBackupsDetailed(layout, options = {}) {
   const resolved = resolveSyncBackupOptions(options);
   const now = Number.isFinite(options.now) ? options.now : Date.now();
@@ -505,13 +655,13 @@ function readDiskSpaceSync(dir, statfsImpl) {
 
 // 上次清理摘要：只记录时间、数量与字节数，不落任何路径或文件名。
 function readCleanupState(dataDir) {
-  const state = { logs: null, backups: null };
+  const state = { logs: null, backups: null, setupBackup: null };
   try {
     const file = path.join(dataDir, CLEANUP_STATE_FILE);
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > CLEANUP_STATE_MAX_BYTES) return state;
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    for (const key of ['logs', 'backups']) {
+    for (const key of ['logs', 'backups', 'setupBackup']) {
       const item = parsed && parsed[key];
       if (!item || typeof item !== 'object') continue;
       const at = Number(item.at);
@@ -522,7 +672,12 @@ function readCleanupState(dataDir) {
         removedBytes: Math.max(0, Math.floor(Number(item.removedBytes) || 0)),
         skipped: Math.max(0, Math.floor(Number(item.skipped) || 0)),
       };
-      if (key === 'backups') record.retainedRecovery = Math.max(0, Math.floor(Number(item.retainedRecovery) || 0));
+      if (key !== 'logs') {
+        record.retainedRecovery = Math.max(0, Math.floor(Number(item.retainedRecovery) || 0));
+      }
+      if (key === 'setupBackup') {
+        record.failed = Math.max(0, Math.floor(Number(item.failed) || 0));
+      }
       state[key] = record;
     }
   } catch (_) {}
@@ -533,7 +688,11 @@ function writeCleanupState(dataDir, state) {
   try {
     const file = path.join(dataDir, CLEANUP_STATE_FILE);
     const temp = file + '.tmp-' + process.pid;
-    fs.writeFileSync(temp, JSON.stringify({ logs: state.logs || null, backups: state.backups || null }) + '\n', { mode: 0o600 });
+    fs.writeFileSync(temp, JSON.stringify({
+      logs: state.logs || null,
+      backups: state.backups || null,
+      setupBackup: state.setupBackup || null,
+    }) + '\n', { mode: 0o600 });
     fs.renameSync(temp, file);
   } catch (_) {}
 }
@@ -549,14 +708,14 @@ function readUsageCache(dataDir, profile) {
     const categories = parsed.categories && typeof parsed.categories === 'object' ? parsed.categories : {};
     const previews = parsed.previews && typeof parsed.previews === 'object' ? parsed.previews : {};
     const result = { categories: {}, previews: {} };
-    for (const key of ['clientTemp', 'logs', 'backups', 'clientData']) {
+    for (const key of ['clientTemp', 'logs', 'backups', 'clientData', 'setupBackup']) {
       const item = categories[key];
       if (!item || typeof item !== 'object' || !item.data || typeof item.data !== 'object') continue;
       const updatedAt = Number(item.updatedAt);
       if (!Number.isFinite(updatedAt) || updatedAt <= 0) continue;
       result.categories[key] = { data: item.data, updatedAt };
     }
-    for (const key of ['clientTemp', 'logs', 'backups']) {
+    for (const key of ['clientTemp', 'logs', 'backups', 'setupBackup']) {
       const item = previews[key];
       if (!item || typeof item !== 'object' || !item.data || typeof item.data !== 'object') continue;
       const at = Number(item.at);
@@ -583,12 +742,12 @@ function writeUsageCache(dataDir, profile, states, previews) {
       categories: {},
       previews: {},
     };
-    for (const key of ['clientTemp', 'logs', 'backups', 'clientData']) {
+    for (const key of ['clientTemp', 'logs', 'backups', 'clientData', 'setupBackup']) {
       const state = states[key];
       if (!state || !state.data || !state.updatedAt) continue;
       payload.categories[key] = { data: state.data, updatedAt: state.updatedAt };
     }
-    for (const key of ['clientTemp', 'logs', 'backups']) {
+    for (const key of ['clientTemp', 'logs', 'backups', 'setupBackup']) {
       const preview = previews[key];
       if (!preview || !preview.data) continue;
       const items = Array.isArray(preview.data.items) ? preview.data.items.slice(0, PREVIEW_ITEMS_LIMIT) : [];
@@ -614,13 +773,20 @@ function createStorageUsageService(options = {}) {
     dataDir, profile, platform,
     sharedDataDir: typeof options.sharedDataDir === 'function' ? options.sharedDataDir() : options.sharedDataDir,
   });
-  const states = {
-    clientTemp: { data: null, updatedAt: 0, scanning: false, error: null, inFlight: null },
-    logs: { data: null, updatedAt: 0, scanning: false, error: null, inFlight: null },
-    backups: { data: null, updatedAt: 0, scanning: false, error: null, inFlight: null },
-    clientData: { data: null, updatedAt: 0, scanning: false, error: null, inFlight: null },
+  const setupBackupOptions = {
+    ...resolveSetupBackupOptions({ ...options, profileId: profile.id || '' }),
+    dataDir,
   };
-  const previews = { clientTemp: null, logs: null, backups: null };
+  const categoryKeys = ['clientTemp', 'logs', 'backups', 'clientData'];
+  if (setupBackupOptions.appDir) categoryKeys.push('setupBackup');
+  const previewKeys = ['clientTemp', 'logs', 'backups'];
+  if (setupBackupOptions.appDir) previewKeys.push('setupBackup');
+  const states = {};
+  for (const key of categoryKeys) {
+    states[key] = { data: null, updatedAt: 0, scanning: false, error: null, inFlight: null };
+  }
+  const previews = {};
+  for (const key of previewKeys) previews[key] = null;
   const cachedUsage = readUsageCache(dataDir, profile);
   if (cachedUsage) {
     for (const key of Object.keys(states)) {
@@ -685,6 +851,10 @@ function createStorageUsageService(options = {}) {
       const data = await inspectClientData(layout, { cache });
       writeClientDataCache(dataDir, profile, cache.roots);
       return { data, preview: null };
+    },
+    setupBackup: async () => {
+      const inspection = inspectSetupBackupItems(setupBackupOptions);
+      return { data: setupBackupCategoryData(inspection), preview: setupBackupPreview(inspection) };
     },
   };
   function startScan(key) {
@@ -768,7 +938,7 @@ function createStorageUsageService(options = {}) {
       updatedAt: state.updatedAt || 0,
       error: state.error || null,
     };
-    if (key === 'logs' || key === 'backups') view.lastResult = cleanupState[key] || null;
+    if (key === 'logs' || key === 'backups' || key === 'setupBackup') view.lastResult = cleanupState[key] || null;
     return view;
   }
   return {
@@ -778,16 +948,14 @@ function createStorageUsageService(options = {}) {
       return clientTempView();
     },
     getOverview({ refresh = false } = {}) {
-      for (const key of ['clientTemp', 'logs', 'backups', 'clientData']) ensure(key, { refresh });
-      const categories = {
-        clientTemp: clientTempView(),
-        logs: categoryView('logs'),
-        backups: categoryView('backups'),
-        clientData: categoryView('clientData'),
-      };
+      for (const key of categoryKeys) ensure(key, { refresh });
+      const categories = {};
+      for (const key of categoryKeys) {
+        categories[key] = key === 'clientTemp' ? clientTempView() : categoryView(key);
+      }
       const refreshing = Object.values(states).some((state) => state.scanning);
       const updatedAt = Math.max(...Object.values(states).map((state) => state.updatedAt || 0));
-      // 可清理合计只累加互不重叠的三类清理入口（临时文件根目录、日志根目录、同步备份目录）。
+      // 可清理合计只累加互不重叠的清理入口（临时文件、运行日志、同步备份、安装回滚点）。
       const cleanableBytes = Object.values(categories).reduce((sum, item) => {
         if (!item || item.supported === false) return sum;
         return sum + (Number(item.cleanableBytes) || 0);
@@ -859,8 +1027,28 @@ function createStorageUsageService(options = {}) {
       startScan('backups');
       return result;
     },
+    previewSetupBackupCleanup() {
+      const cached = cachedPreview('setupBackup');
+      if (cached) return cached;
+      return setupBackupPreview(inspectSetupBackupItems(setupBackupOptions));
+    },
+    runSetupBackupCleanup(cleanupOptions = {}) {
+      return runSetupBackupCleanup({ ...cleanupOptions, ...setupBackupOptions }).then((result) => {
+        if (!setupBackupOptions.appDir) return result;
+        cleanupState.setupBackup = {
+          at: now(), removed: result.removed, removedBytes: result.removedBytes,
+          skipped: result.skipped, failed: result.failed,
+          retainedRecovery: result.kept.filter((item) => item.reason === 'active-rollback').length,
+        };
+        writeCleanupState(dataDir, cleanupState);
+        previews.setupBackup = null;
+        persistUsageCache();
+        startScan('setupBackup');
+        return result;
+      });
+    },
     warm() {
-      for (const key of ['clientTemp', 'logs', 'backups', 'clientData']) ensure(key, {});
+      for (const key of categoryKeys) ensure(key, {});
     },
     refresh(key) {
       if (key && states[key]) return startScan(key);
@@ -873,5 +1061,6 @@ module.exports = {
   LOG_AUX_MAX_AGE_DAYS, SYNC_BACKUP_KEEP_DEFAULT, SYNC_BACKUP_MAX_AGE_DAYS,
   resolveStorageLayout, measureTree, inspectClientData, inspectBackups,
   planLogCleanup, runLogCleanup, previewSyncBackupCleanup, runSyncBackupCleanup,
+  inspectSetupBackupItems, previewSetupBackupCleanup, runSetupBackupCleanup,
   createStorageUsageService,
 };

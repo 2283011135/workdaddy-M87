@@ -7,10 +7,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { spawnSync } = require('node:child_process');
 
 const {
   MANIFEST_ASSET, MANIFEST_SCHEMA, PRODUCT_IDS, manifestSlots, expectedAssetNames,
   buildUpdateManifest, generateManifestFromDir, sha256File, main,
+  deltaSlotName, deltaSlots, expectedReleaseAssetCounts, isVersionWithheld,
 } = require('../update-manifest.js');
 const {
   parseUpdateManifest, selectManifestEntry, resolveReleaseAsset, releaseAssetPrefixesFor, compareVersions,
@@ -20,7 +22,14 @@ const VERSION = '5.2.0.16';
 const HASH_A = 'a'.repeat(64);
 const HASH_B = 'b'.repeat(64);
 const sha = (text) => crypto.createHash('sha256').update(text).digest('hex');
-const sampleFiles = () => expectedAssetNames(VERSION).map((name, index) => ({ name, size: 100 + index, sha256: sha(name) }));
+const sampleFiles = (version = VERSION) => expectedAssetNames(version).map((name, index) => ({ name, size: 100 + index, sha256: sha(name) }));
+const sampleDeltaMeta = (overrides = {}) => ({
+  schema: 1, from: '5.2.0.15', to: VERSION,
+  products: Object.fromEntries(PRODUCT_IDS.map((id) => [id, {
+    asset: deltaSlotName(BUILD_PRODUCTS[id].assetPrefix, VERSION), size: 50, sha256: 'c'.repeat(64),
+  }])),
+  ...overrides,
+});
 const sampleManifest = (overrides = {}) => ({
   schema: MANIFEST_SCHEMA, version: VERSION,
   products: {
@@ -199,4 +208,110 @@ test('轻量运行时包只按清单 runtime 槽位解析，禁止按文件名�
 test('任意版本位递增都算新版本，同版本为 0', () => {
   for (const newer of ['5.2.0.17', '5.2.1', '5.3.0', '5.2.0.16.1']) assert.equal(compareVersions(newer, '5.2.0.16'), 1, newer);
   assert.equal(compareVersions('5.2.0.16', '5.2.0.16'), 0);
+});
+
+test('delta 槽位：四产品齐全、from 小于目标版本、基础槽位顺序不变', () => {
+  assert.equal(deltaSlotName('WorkDaddy-CN', VERSION), `WorkDaddy-CN-Delta-${VERSION}.zip`);
+  assert.deepEqual(deltaSlots(VERSION).map((slot) => slot.name),
+    PRODUCT_IDS.map((id) => `${BUILD_PRODUCTS[id].assetPrefix}-Delta-${VERSION}.zip`));
+  const manifest = buildUpdateManifest({ version: VERSION, files: sampleFiles(), deltaMeta: sampleDeltaMeta() });
+  assert.equal(manifest.schema, MANIFEST_SCHEMA);
+  for (const id of PRODUCT_IDS) {
+    const entry = manifest.products[id].windows.delta;
+    assert.deepEqual(entry, {
+      asset: deltaSlotName(BUILD_PRODUCTS[id].assetPrefix, VERSION), from: '5.2.0.15', size: 50, sha256: 'c'.repeat(64),
+    });
+    assert.deepEqual(Object.keys(manifest.products[id].windows), ['setup', 'portable', 'runtime', 'delta']);
+  }
+  assert.equal(buildUpdateManifest({ version: VERSION, files: sampleFiles() }).products['workbuddy-cn'].windows.delta, undefined);
+});
+
+test('deltaMeta 严格校验：任何一项非法都整份拒绝，不产出半份清单', () => {
+  const files = sampleFiles();
+  const mutate = (fn) => { const meta = sampleDeltaMeta(); fn(meta); return meta; };
+  const invalid = [
+    mutate((m) => { m.to = '5.2.0.99'; }),
+    mutate((m) => { m.from = VERSION; }),
+    mutate((m) => { m.from = '5.2.0.17'; }),
+    mutate((m) => { m.from = 'v5.2.0.15'; }),
+    mutate((m) => { delete m.products['codebuddy-intl']; }),
+    mutate((m) => { m.products['workbuddy-cn'].asset = 'Other-Delta.zip'; }),
+    mutate((m) => { m.products['workbuddy-cn'].sha256 = 'not-a-hash'; }),
+    mutate((m) => { m.products['workbuddy-cn'].size = -1; }),
+    mutate((m) => { m.products['workbuddy-cn'].size = 1.5; }),
+    mutate((m) => { m.schema = 2; }),
+    {},
+  ];
+  for (const meta of invalid) {
+    assert.throws(() => buildUpdateManifest({ version: VERSION, files, deltaMeta: meta }), /deltaMeta|delta/);
+  }
+  assert.throws(() => buildUpdateManifest({ version: VERSION, files, deltaMeta: [] }), /deltaMeta/);
+});
+
+test('扣留版本拒绝 delta：有 deltaMeta 抛错，无 deltaMeta 只省略 runtime/delta 槽位', () => {
+  const withheld = '5.2.0.22';
+  assert.equal(isVersionWithheld(withheld), true);
+  assert.equal(isVersionWithheld(VERSION), false);
+  const files = sampleFiles(withheld);
+  const manifest = buildUpdateManifest({ version: withheld, files });
+  assert.equal(Object.keys(manifest.products['workbuddy-cn'].windows).join(','), 'setup,portable');
+  const meta = sampleDeltaMeta({ to: withheld });
+  for (const id of PRODUCT_IDS) meta.products[id].asset = deltaSlotName(BUILD_PRODUCTS[id].assetPrefix, withheld);
+  assert.throws(() => buildUpdateManifest({ version: withheld, files, deltaMeta: meta }), /RUNTIME_WITHHELD_VERSIONS/);
+});
+
+test('parseUpdateManifest 单个产品 delta 非法只忽略该 delta，基础槽位仍保持严格', () => {
+  const manifest = buildUpdateManifest({ version: VERSION, files: sampleFiles(), deltaMeta: sampleDeltaMeta() });
+  const clean = parseUpdateManifest(JSON.stringify(manifest));
+  assert.equal(clean.products['workbuddy-cn'].windows.delta.from, '5.2.0.15');
+  const drop = (fn) => {
+    const copy = JSON.parse(JSON.stringify(manifest));
+    fn(copy.products['workbuddy-cn'].windows.delta);
+    const parsed = parseUpdateManifest(copy);
+    assert.ok(parsed, '局部 delta 非法不能导致整份清单失效');
+    assert.equal(parsed.products['workbuddy-cn'].windows.delta, undefined);
+    assert.ok(parsed.products['workbuddy-cn'].windows.setup);
+    assert.ok(parsed.products['workbuddy-ai'].windows.delta, '其它产品 delta 仍生效');
+    return parsed;
+  };
+  drop((delta) => { delta.asset = '../evil.zip'; });
+  drop((delta) => { delta.from = VERSION; });
+  drop((delta) => { delta.from = 'bad'; });
+  drop((delta) => { delta.sha256 = 'xyz'; });
+  const brokenBase = JSON.parse(JSON.stringify(manifest));
+  brokenBase.products['workbuddy-cn'].windows.setup.sha256 = 'xyz';
+  assert.equal(parseUpdateManifest(brokenBase), null, '基础槽位非法仍整份拒绝');
+  const selected = selectManifestEntry(clean, { profileId: 'workbuddy-cn', delta: true });
+  assert.deepEqual([selected.asset, selected.from], [`WorkDaddy-CN-Delta-${VERSION}.zip`, '5.2.0.15']);
+});
+
+test('expectedReleaseAssetCounts：资产 26/30 与清单条目 20/24/28', () => {
+  assert.deepEqual(expectedReleaseAssetCounts({ version: '5.2.0.25', deltaGenerated: false }), { assets: 26, manifestEntries: 24 });
+  assert.deepEqual(expectedReleaseAssetCounts({ version: '5.2.0.25', deltaGenerated: true }), { assets: 30, manifestEntries: 28 });
+  assert.deepEqual(expectedReleaseAssetCounts({ version: '5.2.0.22', deltaGenerated: false }), { assets: 26, manifestEntries: 20 });
+  assert.throws(() => expectedReleaseAssetCounts({ version: '5.2.0.22', deltaGenerated: true }), /RUNTIME_WITHHELD_VERSIONS/);
+  assert.throws(() => expectedReleaseAssetCounts({ version: 'bad' }), /版本号无效/);
+});
+
+test('generateManifestFromDir 与 CLI 支持 deltaMeta/--delta-meta 及计数参数', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-delta-manifest-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const winDir = path.join(dir, 'windows');
+  fs.mkdirSync(winDir, { recursive: true });
+  for (const file of sampleFiles()) fs.writeFileSync(path.join(winDir, file.name), Buffer.from('x:' + file.name));
+  const metaPath = path.join(dir, 'delta-meta.json');
+  fs.writeFileSync(metaPath, JSON.stringify(sampleDeltaMeta()));
+  const outFile = path.join(dir, 'manifest.json');
+  const result = generateManifestFromDir({ version: VERSION, dir: winDir, out: outFile, deltaMeta: sampleDeltaMeta() });
+  assert.equal(result.count, 28);
+  assert.equal(result.path, outFile);
+  assert.equal(main(['--version', VERSION, '--dir', winDir, '--out', outFile, '--delta-meta', metaPath]), 0);
+  const written = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+  assert.equal(written.products['codebuddy-intl'].windows.delta.asset, `CodeDaddy-AI-Delta-${VERSION}.zip`);
+  const run = (args) => spawnSync(process.execPath, ['scripts/update-manifest.js', ...args], { cwd: path.join(__dirname, '..', '..'), encoding: 'utf8' });
+  assert.equal(run(['--version', '5.2.0.25', '--expected-count']).stdout.trim(), '24');
+  assert.equal(run(['--version', '5.2.0.25', '--expected-count', '--with-delta']).stdout.trim(), '28');
+  assert.equal(run(['--version', '5.2.0.22', '--expected-count']).stdout.trim(), '20');
+  assert.equal(run(['--version', '5.2.0.25', '--expected-assets', '--with-delta']).stdout.trim(), '30');
+  assert.equal(run(['--version', '5.2.0.22', '--expected-count', '--with-delta']).status, 2);
 });

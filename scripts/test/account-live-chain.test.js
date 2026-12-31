@@ -136,6 +136,33 @@ test('换发锁同账号互斥且过期可接管，120 秒静默期内不换发'
   assert.equal(sandbox.accountCredentialAccepted({ refreshed: true, persisted: true }), true); assert.equal(sandbox.accountCredentialAccepted({ refreshed: true, persisted: false }), false); assert.equal(sandbox.accountCredentialAccepted(null), false);
 });
 
+test('换发锁被其它进程接管后，原持有者释放不得错删对方锁', (t) => {
+  const root = tmpRoot(t, 'wbs-live-lock-owner-'), { sandbox } = createSandbox(root);
+  const first = sandbox.acquireAccountChainLock(UID);
+  assert.ok(first);
+  fs.writeFileSync(first, '99999:other-process:token');
+  sandbox.releaseAccountChainLock(first);
+  assert.equal(fs.existsSync(first), true, '接管锁不属于当前持有者，不得删除');
+  fs.unlinkSync(first);
+});
+
+test('同进程过期锁接管后旧持有者释放不得删除新持有者锁', (t) => {
+  const root = tmpRoot(t, 'wbs-live-lock-takeover-'), { sandbox } = createSandbox(root);
+  const tokenA = { value: '' }, tokenB = { value: '' };
+  const first = sandbox.acquireAccountChainLock(UID, tokenA);
+  assert.ok(tokenA.value);
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(first, old, old);
+  const second = sandbox.acquireAccountChainLock(UID, tokenB);
+  assert.equal(second, first);
+  assert.notEqual(tokenA.value, tokenB.value, '接管必须生成新归属令牌');
+  sandbox.releaseAccountChainLock(first, tokenA.value);
+  assert.equal(fs.existsSync(first), true, '旧持有者不得删掉接管者的锁');
+  assert.equal(fs.readFileSync(first, 'utf8'), tokenB.value);
+  sandbox.releaseAccountChainLock(first, tokenB.value);
+  assert.equal(fs.existsSync(first), false, '接管者释放后锁正常清除');
+});
+
 test('同链仲裁：不同链互不干扰，同链只留一个换发者，宿主登录位优先且本产品宿主自持', (t) => {
   const root = tmpRoot(t, 'wbs-chain-owner-'), ownFile = path.join(root, 'workbuddy-cn', 'accounts', UID + '.info'), peerPool = path.join(root, 'codebuddy-cn', 'accounts', UID + '.info'), ownLive = path.join(root, 'workbuddy-cn', 'native-current.info'), peerLive = path.join(root, 'codebuddy-cn', 'native-current.info');
   const ownIndependent = session(UID, { tag: 'wb', sessionState: 'st-wb', lastRefreshTime: NOW });
@@ -185,6 +212,22 @@ test('国际版同链仲裁只在本区域比较，优先级覆盖四个产品',
   const { PROFILES } = require('../profiles.js');
   const list = JSON.parse(daemonSource.match(/const CHAIN_OWNER_PRIORITY = (\[[^\]]+\]);/)[1].replace(/'/g, '"'));
   assert.deepEqual(list.slice().sort(), Object.keys(PROFILES).sort(), '仲裁优先级覆盖四个产品');
+});
+
+test('同链仲裁忽略对端登出标记残留的登录文件', (t) => {
+  const root = tmpRoot(t, 'wbs-chain-logout-'), shared = 'st-logout';
+  const ownFile = path.join(root, 'workbuddy-cn', 'accounts', UID + '.info');
+  const peerLive = path.join(root, 'codebuddy-cn', 'native-current.info');
+  const own = session(UID, { tag: 'own', sessionState: shared, lastRefreshTime: NOW });
+  writeSession(ownFile, own);
+  writeSession(peerLive, session(UID, { tag: 'peer', sessionState: shared, lastRefreshTime: NOW + 5000 }));
+  fs.writeFileSync(peerLive + '.logged-out', '');
+  const ctx = createSandbox(root);
+  ctx.sandbox.isLogoutMarkerActive = (file) => fs.existsSync(file + '.logged-out');
+  assert.equal(ctx.sandbox.foreignChainOwner(own, UID), null, '对端已主动登出 残留登录文件不算持有者');
+  fs.unlinkSync(peerLive + '.logged-out');
+  const owner = createSandbox(root).sandbox.foreignChainOwner(own, UID);
+  assert.ok(owner && owner.profileId === 'codebuddy-cn', '登出标记清除后恢复正常仲裁');
 });
 
 test('CodeDaddy 切号对齐官方 CLI 登录文件：账号与扁平副本一致、不倒退，其它产品不碰', (t) => {
@@ -258,7 +301,7 @@ test('关键接线：无感登录清缓存、刷新前判定持有者与静默�
   ordered('liveAccountHolder(uid)', 'if (typeof adoptNewerPeerSessionIntoBackup === \'function\')', '持有者判定先于采用同链新凭据');
   ordered('const rejection = persistedAccountRejection(uid, sourceSignature)', 'shouldRefreshAccessToken(auth, now', '已拒绝凭据不得再换发');
   ordered('foreignChainOwner(root, uid)', 'refreshWithinGracePeriod(auth, now)', '同链仲裁先于静默期');
-  ordered('acquireAccountChainLock(uid)', 'refreshAuthToken(auth', '拿锁之后再发换发请求');
+  ordered('acquireAccountChainLock(uid, chainLockToken)', 'refreshAuthToken(auth', '拿锁之后再发换发请求');
   const sw = fnSource('switchAccountForProfile');
   const seq = ["stopActiveCodeBuddyConversations('account-switch')", 'const pairedCliSnapshot', 'reconcileCodeBuddyCliAfterFailedSwitch'];
   const positions = seq.map((marker) => sw.indexOf(marker));

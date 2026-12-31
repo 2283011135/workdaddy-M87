@@ -110,6 +110,8 @@ function rateLimitEventSandbox() {
     notifyAccountsUpdated: () => { sandbox.notified++; },
     refreshAccountBilling: async () => { sandbox.billingRefreshed = (sandbox.billingRefreshed || 0) + 1; },
     saveModelQuotaEstimateForLimit: async (value) => { (sandbox.estimates = sandbox.estimates || []).push(value); if (sandbox.estimateThrows) throw new Error('反推失败'); },
+    saveFreeQuotaRateLimitFromModel: async (value) => { sandbox.freeSaves.push(value); return true; },
+    freeSaves: [],
     CREDIT_USAGE_STORE: { saveModelRateLimit: async (value) => { sandbox.saved.push(value); } },
   };
   vm.createContext(sandbox);
@@ -131,6 +133,8 @@ test('IDE 限速事件按切号水位归属，6004 当场反推额度且失败�
   assert.equal(await quota.handle({ modelId: 'hy4flash-free', observedAt: 3000, resetAt: 4000 }), true);
   assert.equal(quota.saved.length, 1); assert.equal(quota.billingRefreshed, 1, '反推前先刷新账单');
   assert.equal(quota.estimates[0].modelId, 'hy4flash-free'); assert.equal(quota.estimates[0].uid, 'uid-new'); assert.equal(quota.estimates[0].resetAt, 4000);
+  assert.equal(quota.freeSaves.length, 1, 'IDE 日志 6004 同步进入免费额度限流路径');
+  assert.equal(quota.freeSaves[0].source, 'ide-log'); assert.equal(quota.freeSaves[0].reasonCode, 6004);
 
   const failing = rateLimitEventSandbox(); failing.estimateThrows = true;
   assert.equal(await failing.handle({ modelId: 'hy4flash-free', observedAt: 3000, resetAt: 4000 }), true);
@@ -144,7 +148,7 @@ test('daemon 由 modelRateLimitSource 能力启用观察器并登记来源差异
   const profiles = fs.readFileSync(path.join(dir, 'profiles.js'), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   assert.match(daemon, /if \(PROFILE\.capabilities\.modelRateLimitSource === 'ide-log'\)[\s\S]{0,320}createCodeBuddyRateLimitLogWatcher\(\{/);
   assert.match(daemon, /logsRoot: path\.join\(PROFILE\.dataRoot, 'logs'\)/);
-  assert.match(daemon, /function notifyAccountsUpdated\(\) \{ return Promise\.resolve\(\); \}/);
+  assert.match(daemon, /function notifyAccountsUpdated\(\) \{[\s\S]{0,260}accountsRevision \+= 1;[\s\S]{0,260}accountsWatchWaiters\.clear\(\);/);
   assert.equal((daemon.match(/noteAccountSwitchWatermark\(switchStartedAt\);/g) || []).length, 2, '两个切号分支都要更新水位');
   assert.match(profiles, /modelRateLimitSource: \{[\s\S]{0,500}defaultValue: 'renderer'[\s\S]{0,500}'codebuddy-cn': 'ide-log'[\s\S]{0,500}reason:/);
   assert.match(profiles, /'codebuddy-rate-limit-log\.js'/, '模块必须进入构建清单');

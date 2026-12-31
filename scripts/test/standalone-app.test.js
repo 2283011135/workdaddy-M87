@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const vm = require('node:vm');
 const { renderStandaloneApp, inlineScriptSafe } = require('../standalone-app.js');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -52,15 +53,10 @@ test('独立应用把已保存主题应用到页面自身 支持深色与免调�
   // 初始主题内联在页面里 首帧即按深色渲染 不再白底
   assert.ok(html.includes('"id":"dark"'));
   // 深浅色沿用宿主官方配色：深色是深灰 #1f1f1f 而不是纯黑 浅色是宿主白底黑字
-  assert.ok(html.includes('--wb-bg-primary:#1f1f1f'));
-  assert.ok(html.includes('--wb-bg-secondary:#292929'));
-  assert.ok(html.includes('--wb-color-text-primary:#ffffff'));
-  assert.ok(html.includes('--wb-bg-primary:#ffffff'));
-  assert.ok(html.includes('--wb-color-text-primary:#000000'));
+  assert.ok(html.includes('--wb-bg-primary:#1f1f1f') && html.includes('--wb-bg-secondary:#292929') && html.includes('--wb-color-text-primary:#ffffff'));
+  assert.ok(html.includes('--wb-bg-primary:#ffffff') && html.includes('--wb-color-text-primary:#000000'));
   assert.ok(!html.includes('--wb-bg-primary:#0a0a0c'), '深色模式不再使用纯黑底色');
-  assert.ok(html.includes('applyWddTheme'));
-  assert.ok(html.includes("setAttribute('data-wbs-theme-id'"));
-  assert.ok(html.includes("setAttribute('data-theme'"));
+  assert.ok(html.includes('applyWddTheme') && html.includes("setAttribute('data-wbs-theme-id'") && html.includes("setAttribute('data-theme'"));
   // 轮询主题变化
   assert.ok(html.includes("'/panel/theme'"));
   // 自定义主题色板会合并进令牌
@@ -69,10 +65,7 @@ test('独立应用把已保存主题应用到页面自身 支持深色与免调�
   // 面板铺满整窗时使用主题底色
   assert.ok(html.includes('background:var(--wb-bg-primary,#ffffff) !important'));
   // 毛玻璃主题作用到独立窗口：背景层(图片) + 蒙版层 + 半透明模糊面板 + 低负载模式关闭毛玻璃
-  assert.ok(html.includes('html[data-wbs-theme-id="nebula"]'));
-  assert.ok(html.includes('id="wdd-bg-layer"'));
-  assert.ok(html.includes('id="wdd-mask-layer"'));
-  assert.ok(html.includes('--wdd-bg-blur'));
+  assert.ok(html.includes('html[data-wbs-theme-id="nebula"]') && html.includes('id="wdd-bg-layer"') && html.includes('id="wdd-mask-layer"') && html.includes('--wdd-bg-blur'));
   assert.ok(html.includes('--wdd-panel-alpha') && html.includes('--wdd-panel-blur'));
   assert.ok(html.includes('background:rgba(10,10,12,var(--wdd-panel-alpha,.16)) !important'));
   assert.ok(html.includes('backdrop-filter:blur(var(--wdd-panel-blur,0px)) saturate(1.25) !important'));
@@ -82,30 +75,21 @@ test('独立应用把已保存主题应用到页面自身 支持深色与免调�
 
 test('属性值转义 防止品牌名破坏页面', () => {
   const html = render({ profileName: 'x" onload="alert(1)', appName: '<b>W</b>' });
-  assert.ok(!html.includes('onload="alert(1)'));
-  assert.ok(html.includes('&quot; onload=&quot;alert(1)'));
-  assert.ok(html.includes('&lt;b&gt;W&lt;/b&gt;'));
+  assert.ok(!html.includes('onload="alert(1)') && html.includes('&quot; onload=&quot;alert(1)') && html.includes('&lt;b&gt;W&lt;/b&gt;'));
 });
 
 test('页面壳复用同一套面板 只补基础样式与自动展开', () => {
   const html = render();
   // 不重写一套简化面板：页面里没有自建的页签 DOM，只有引导与错误采集
-  assert.ok(!html.includes('data-tab="account"'));
-  assert.ok(!html.includes('class="tabs"'));
+  assert.ok(!html.includes('data-tab="account"') && !html.includes('class="tabs"'));
   // 独立应用是整窗面板 不显示悬浮机器人图标 也不存在收起成机器人的状态
   assert.ok(html.includes('html body[data-wdd-standalone="1"] .wbs-root .wbs-fab{display:none !important}'));
   const injectSrc = fs.readFileSync(path.join(ROOT, 'inject.js'), 'utf8');
   assert.ok(injectSrc.includes('if (!open && WDD_STANDALONE) return;'), '独立应用面板始终展开 不收起成悬浮机器人');
   assert.ok(!html.includes('data-wdd-dock-only'), '独立应用不再内置悬浮工具列');
   // 独立应用是整窗应用：面板铺满整个窗口 不再是右下角小面板
-  assert.ok(html.includes('html body[data-wdd-standalone="1"] .wbs-root{'));
-  assert.ok(html.includes('html body[data-wdd-standalone="1"] .wbs-root .wbs-panel{'));
-  assert.ok(html.includes('width:100% !important;height:100% !important'));
-  assert.ok(html.includes('border-radius:0 !important'));
-  assert.ok(html.includes('workdaddy:panel-open'));
-  assert.ok(html.includes('wbs-panel'));
-  assert.ok(html.includes('wdd-boot-log'));
-  assert.ok(html.includes('__wddStandaloneErrors'));
+  assert.ok(html.includes('html body[data-wdd-standalone="1"] .wbs-root{') && html.includes('html body[data-wdd-standalone="1"] .wbs-root .wbs-panel{') && html.includes('width:100% !important;height:100% !important') && html.includes('border-radius:0 !important'));
+  assert.ok(html.includes('workdaddy:panel-open') && html.includes('wbs-panel') && html.includes('wdd-boot-log') && html.includes('__wddStandaloneErrors'));
   // 引导脚本只负责打开面板与展示脚本错误，不调用原生弹窗
   assert.ok(!/\balert\s*\(|\bconfirm\s*\(|\bprompt\s*\(/.test(html));
 });
@@ -132,10 +116,12 @@ test('守护进程用独立模式构建同一份注入脚本并提供 /panel', (
   assert.ok(!src.includes("req.url === '/panel/messages'"), '未鉴权的消息索引入口必须删除');
   assert.ok(!src.includes("req.url === '/panel/daddy'"), '未鉴权的小窗入口必须删除');
   assert.ok(!src.includes('href="/panel"'), '状态页不能再直接暴露面板入口');
-  // 图标路由：标题栏与任务栏图标使用产品 ico
+  // 图标路由：标题栏与任务栏图标优先用数据目录的自定义图标，兼容旧安装布局，且不缓存
   assert.ok(src.includes("req.url === '/panel/icon.ico'"));
-  assert.ok(src.includes("path.join(__dirname, PROFILE.fileBase + '.ico')"));
-  assert.ok(src.includes("'Content-Type': 'image/x-icon'"));
+  assert.ok(src.includes('AVATAR_ICON.resolveIcon()'));
+  assert.ok(src.includes("'Cache-Control': 'no-store, max-age=0'"));
+  assert.ok(src.includes("'Content-Type': icon.contentType || 'image/x-icon'"));
+  assert.ok(src.includes('AVATAR_ICON.ensureCustomIconInstalled()'));
   // 独立应用主题：服务端给出保存主题 独立页面免调试端口直接应用
   assert.ok(src.includes('function standaloneThemePayload()'));
   // 内置深色 浅色主题在独立模式下返回宿主官方色板 页面与原生标题栏取同一套颜色
@@ -261,6 +247,11 @@ test('原生启动器自己弹出独立应用窗口 不再是额外浏览器窗�
   assert.ok(goWindow.includes('case "expand":') && goWindow.includes('case "minimize", "collapse":') && goWindow.includes('wmSysCommand') && goWindow.includes('scMinimize'), '最小化与收起为悬浮机器人走同一路径');
   assert.ok(goWindow.includes('func standaloneHostForeground(') && goWindow.includes('procSetTimer.Call') && goWindow.includes('wmTimer') && goWindow.includes('standaloneApplyPresence()'));
   assert.ok(goWindow.includes('type notifyIconData struct') && goWindow.includes('procShellNotifyIconW.Call(nimAdd') && goWindow.includes('registerStandaloneTaskbarCreatedMessage') && goWindow.includes('TaskbarCreated'));
+  assert.ok(!goWindow.includes('case "notify":') && !goWindow.includes('case "dismiss":') && !goWindow.includes('nifInfo') && !goWindow.includes('procShellNotifyIconW.Call(nimModify'), '已撤掉系统托盘气泡 托盘仅保留打开面板与退出');
+  const daemonSrc = fs.readFileSync(path.join(ROOT, 'daemon.js'), 'utf8');
+  const injectSrcForToast = fs.readFileSync(path.join(ROOT, 'inject.js'), 'utf8');
+  assert.ok(!daemonSrc.includes("wddWindowAction('notify'") && !daemonSrc.includes("wddWindowAction('dismiss'"), 'daemon 不再调用原生气泡');
+  assert.ok(!injectSrcForToast.includes("var nativeAction = detail.action === 'dismiss' ? 'dismiss' : 'notify'"), 'inject 不再桥接原生气泡');
   // 自绘标题栏：最小化即收起为悬浮机器人 与关闭两个按钮 标题栏与边缘由启动器按系统命中处理
   assert.ok(goWindow.includes('wmNcCalcSize') && goWindow.includes('wmNcHitTest'), '接管非客户区实现自绘标题栏');
   assert.ok(goWindow.includes('standaloneTitlebarHeight') && goWindow.includes('standaloneTitlebarButtonWidth'));
@@ -336,59 +327,68 @@ test('独立应用已删除悬浮工具列 版本号显示在原生标题栏', (
   assert.ok(!html.includes('.wbs-tabs::after'));
   const inject = fs.readFileSync(path.join(ROOT, 'inject.js'), 'utf8');
   // 独立应用无法注入宿主：移除增强页签与依赖宿主页面的主题设置卡 灵感/快捷短语按钮
-  assert.ok(inject.includes('CAPS.enhance === false || WDD_STANDALONE'));
+  assert.ok(inject.includes('CAPS.enhance === false || WDD_STANDALONE') && inject.includes('var wallpaperCard ='));
   assert.ok(inject.includes("themePane.querySelectorAll('#wbs-text-shadow-card, .wbs-usage-card, .wbs-message-usage-card')") && !inject.includes("'.wbs-fab-settings, #wbs-text-shadow-card"), '独立应用保留悬浮机器人外观设置卡');
   assert.ok(!inject.includes("'.wbs-fab-settings, .wbs-wallpaper-card,"), '独立应用毛玻璃需要恢复壁纸与设置卡');
-  assert.ok(inject.includes('var wallpaperCard ='));
   // 独立应用登录统一走宿主登录页：单按钮 + 二次确认说明登录流程与效果
-  assert.ok(inject.includes('// 独立应用无法注入宿主 登录统一走宿主登录页 只保留一个登录方式 用二次确认说明流程与效果'));
-  assert.ok(inject.includes('wbs-login-standalone-desc'));
-  assert.ok(inject.includes('新账号会自动加入账号列表并成为当前账号') && inject.includes('原账号仍保留在列表中 可随时在账号卡片上点切换切回'));
-  assert.ok(inject.includes('stashBtn.remove();') && inject.includes('exploreBtn.remove();'));
+  assert.ok(inject.includes('// 独立应用无法注入宿主 登录统一走宿主登录页 只保留一个登录方式 用二次确认说明流程与效果') && inject.includes('wbs-login-standalone-desc'));
+  assert.ok(inject.includes('新账号会自动加入账号列表并成为当前账号') && inject.includes('原账号仍保留在列表中 失效账号需重新登录恢复') && inject.includes('stashBtn.remove();') && inject.includes('exploreBtn.remove();'));
+  // 不再提供新建云端任务入口 独立应用仍移除宿主专属的拾取元素与让宿主帮我创建
+  assert.ok(!inject.includes('wbs-auto-cloud-new') && !inject.includes('createStandaloneCloudTask') && !inject.includes('/api/automations/standalone-template'));
   // 独立应用没有宿主输入框 暂存提示词卡片同样隐藏
   assert.ok(inject.includes('if (WDD_STANDALONE) { if (card) card.hidden = true; return Promise.resolve(); }'));
   // 独立应用主题页签不再提供接管主题与跟随系统 主题始终由独立窗口自己接管
   assert.ok(inject.includes('var ALLOWED_THEMES = (function () {') && inject.includes("if (WDD_STANDALONE) return ['default', 'dark', 'nebula'].concat(lightDark);"));
-  assert.ok(inject.includes('themeTakeover: true,') && inject.includes('sessState.themeTakeover = true;'));
-  assert.ok(!inject.includes('CAPS.panelAppearance'));
+  assert.ok(inject.includes('themeTakeover: true,') && inject.includes('sessState.themeTakeover = true;') && !inject.includes('CAPS.panelAppearance'));
   // 依赖注入的拾取元素 元素检查 让宿主创建任务与安全评估入口在独立应用移除
-  assert.ok(inject.includes("automationPane.querySelectorAll('#wbs-auto-pick, #wbs-auto-create')"));
-  assert.ok(inject.includes('var autoPickBtn = automationPane.querySelector'));
+  assert.ok(inject.includes("automationPane.querySelectorAll('#wbs-auto-pick, #wbs-auto-create')") && inject.includes('var autoPickBtn = automationPane.querySelector'));
   assert.ok(inject.includes("WDD_STANDALONE ? '' : '<button type=\"button\" class=\"wbs-auto-review\""));
   assert.ok(inject.includes('if (WDD_STANDALONE && piPickBtn) { piPickBtn.remove(); piPickBtn = null; }'));
   assert.ok(inject.includes('if (!WDD_STANDALONE && piPickBtn) {'));
   // 关于页说明改为统一功能清单并移除加粗徽标 依赖宿主监听的日志卡保持移除
-  assert.ok(inject.includes('多账号备份 自动化任务 会话同步 存储占用 资源分配同步 账号与配置存储本机 不上传任何账号数据'));
-  assert.ok(!inject.includes('wbs-about-badge'));
-  assert.ok(inject.includes("if (!WDD_STANDALONE) acRenderMonitorLogModal();"));
+  assert.ok(inject.includes('多账号备份 自动化任务 会话同步 存储占用 资源分配同步 账号与配置存储本机 不上传任何账号数据') && !inject.includes('wbs-about-badge') && inject.includes("if (!WDD_STANDALONE) acRenderMonitorLogModal();"));
   const daemon = fs.readFileSync(path.join(ROOT, 'daemon.js'), 'utf8');
   assert.ok(daemon.includes("req.url === '/panel/version'"), '独立应用原生标题栏读取版本号');
-  assert.ok(!daemon.includes("req.url === '/dock'"));
-  assert.ok(!daemon.includes('dockOnly: true'));
+  assert.ok(!daemon.includes("req.url === '/dock'") && !daemon.includes('dockOnly: true'));
   // 启动器不再创建独立悬浮工作列窗口
   const goWindow = fs.readFileSync(path.join(ROOT, 'windows-native', 'window.go'), 'utf8');
-  assert.ok(!goWindow.includes('runFloatingDockWindow') && !goWindow.includes('spawnFloatingDock'));
-  assert.ok(!goWindow.includes('wddDockResize') && !goWindow.includes('dockCmd'));
-  assert.ok(goWindow.includes('func fetchWindowVersion(') && goWindow.includes('/panel/version'), '原生标题栏显示版本号');
-  assert.ok(goWindow.includes('windowTitle += " v" + version'));
+  assert.ok(!goWindow.includes('runFloatingDockWindow') && !goWindow.includes('spawnFloatingDock') && !goWindow.includes('wddDockResize') && !goWindow.includes('dockCmd'));
+  assert.ok(goWindow.includes('func fetchWindowVersion(') && goWindow.includes('/panel/version') && goWindow.includes('windowTitle += " v" + version'), '原生标题栏显示版本号');
   // 窗口置顶跟随宿主前台状态自动切换 重复点击启动器按标题前缀找回已有窗口
   assert.ok(goWindow.includes('hwndNoTopmost') && goWindow.includes('hwndTopmost') && goWindow.includes('standaloneHostForeground'), '宿主前台时置顶 切走后取消置顶');
   assert.ok(goWindow.includes('func findStandaloneWindow(') && goWindow.includes('strings.HasPrefix(title, prefix+" v")'));
   // 页面自绘标题栏：最小化即收起为悬浮机器人 与关闭两个按钮 不再有最大化按钮
   const titleHtml = render();
-  assert.ok(titleHtml.includes('id="wdd-titlebar"'));
-  assert.ok(titleHtml.includes('id="wdd-tb-min"') && titleHtml.includes('id="wdd-tb-close"') && !titleHtml.includes('wdd-tb-collapse'));
+  assert.ok(titleHtml.includes('id="wdd-titlebar"') && titleHtml.includes('id="wdd-tb-min"') && titleHtml.includes('id="wdd-tb-close"') && !titleHtml.includes('wdd-tb-collapse'));
   assert.ok(!titleHtml.includes('wdd-tb-max') && !titleHtml.includes('maximize-toggle'), '标题栏不再提供最大化按钮');
   assert.ok(!titleHtml.includes('wdd-tb-pin') && !titleHtml.includes('pin-toggle'), '图钉手动静止置顶已被宿主前台自动置顶取代');
   assert.ok(titleHtml.includes('title="最小化"') && titleHtml.includes('title="关闭"') && titleHtml.includes("call('minimize')") && !titleHtml.includes("call('hide-to-tray')"), '标题栏最小化按钮收起为悬浮机器人');
-  assert.ok(titleHtml.includes('html.wdd-native-titlebar body[data-wdd-standalone="1"] .wbs-root{top:36px !important;height:calc(100vh - 36px) !important}'), '面板内容铺满窗口 扣除 36px 自绘标题栏');
+  assert.ok(titleHtml.includes('html.wdd-native-titlebar body[data-wdd-standalone="1"] .wbs-root{top:36px !important;height:calc(100% - 36px) !important}'), '面板内容铺满圆角表面 扣除 36px 自绘标题栏');
   // 面板窗口是系统原生可缩放窗口：标题栏与边缘命中交由启动器处理 页面不再绘制缩放把手或用固定大窗模拟几何
   assert.ok(titleHtml.includes('wddWindowAction') && titleHtml.includes('wdd-native-titlebar') && !titleHtml.includes('id="wdd-robot"') && !titleHtml.includes('wdd-resize-handles'), '面板页不再包含机器人小窗内容与页面缩放把手');
   assert.ok(!titleHtml.includes('panel-drag-start') && !titleHtml.includes('panel-resize-start') && !titleHtml.includes('__wddSetGeometry') && !titleHtml.includes('wddGeometry'), '页面不再承担拖动缩放与几何计算');
   // 背景蒙版 / 背景毛玻璃设置行样式：标题说明与百分比一行 滑杆独占下一行 带填充进度
   const injectSrcForSlider = fs.readFileSync(path.join(ROOT, 'inject.js'), 'utf8');
   assert.ok(injectSrcForSlider.includes('wbs-mask-head') && injectSrcForSlider.includes('--wbs-slider-pct') && injectSrcForSlider.includes('::-webkit-slider-thumb') && injectSrcForSlider.includes('-webkit-appearance:none'));
-  assert.ok(titleHtml.includes('<title>WorkDaddy v5.2.0.21</title>'));
-  const goMain = fs.readFileSync(path.join(ROOT, 'windows-native', 'main.go'), 'utf8');
-  assert.ok(!goMain.includes('--wdd-dock') && !goMain.includes('runFloatingDockWindow'));
+  assert.ok(titleHtml.includes('<title>WorkDaddy v5.2.0.21</title>') && !fs.readFileSync(path.join(ROOT, 'windows-native', 'main.go'), 'utf8').includes('--wdd-dock') && !fs.readFileSync(path.join(ROOT, 'windows-native', 'main.go'), 'utf8').includes('runFloatingDockWindow'));
+  // 面板保留系统原生拖动缩放 可见表面在透明边距内绘圆角细边柔影
+  assert.ok(/--wdd-frame-inset:(\d+)px/.exec(fs.readFileSync(path.join(ROOT, 'standalone-app.js'), 'utf8'))[1] === /standalonePanelFrameInset\s*=\s*(\d+)/.exec(goWindow)[1], '面板透明边距两端同源');
+  assert.ok(titleHtml.includes('html.wdd-native-titlebar{--wdd-frame-inset:12px;background:transparent !important}') && titleHtml.includes('left:var(--wdd-frame-inset) !important') && titleHtml.includes('contain:layout paint;overflow:hidden;border-radius:16px') && titleHtml.includes('box-shadow:0 0 0 1px var(--wb-border-subtle,rgba(0,0,0,.08)),0 4px 12px rgba(0,0,0,.24)'), '可见表面四周留透明边距并绘圆角细边柔影 圆角裁切内部 fixed 内容');
+  assert.ok(goWindow.includes('func configureStandalonePanelFrame(') && goWindow.includes('dwmwaWindowCornerPreference') && goWindow.includes('dwmwaBorderColor') && goWindow.includes('enableStandaloneTransparentWindow(panelHandle)') && goWindow.includes('configureStandalonePanelFrame(panelHandle)') && !goWindow.includes('procSetWindowRgn'), 'DWM 透明合成取代区域裁剪 系统不画直角边框与圆角');
+});
+
+test('独立模式阻断任务显示修复指引与升级确认 不再提供新建云端任务模板', () => {
+  const inject = fs.readFileSync(path.join(ROOT, 'inject.js'), 'utf8');
+  assert.ok(!inject.includes('/api/automations/standalone-template') && !inject.includes('standaloneCloudTemplate') && !inject.includes('wbs-auto-cloud-new'), '不再提供新建云端任务入口与模板');
+  const guide = '修复方法 在编辑里把宿主会话创建与会话等待换成云端发送步骤 关闭账号切换', guide2 = '可以在编辑里手动修改 也可以点升级为云端发送由你自己决定是否替换';
+  assert.ok(inject.includes(guide) && inject.includes(guide2), '阻断任务给出自行修复指引');
+  assert.ok(inject.includes("showAutomationConfirm('升级为云端发送', '会改写该任务并先自动备份 由你决定是否继续'"), '升级需用户主动确认');
+  assert.ok(inject.includes("run.summary ? [run.summary.success, run.summary.traveling, run.summary.skipped, run.summary.failed, run.summary.conversationIds] : null") && inject.includes('runFailureReasonsHtml(runStats)') && inject.includes('runConversationIdsHtml(runStats)'), '结束态成功数量与失败账号原因及云端会话 ID 纳入面板签名并渲染');
+  const start = inject.indexOf('var WBS_I18N_EN = {'), i18n = {}; vm.createContext(i18n);
+  vm.runInContext(inject.slice(start, inject.indexOf('function wbsIsBuiltinAutomation(', start)), i18n);
+  for (const text of [guide, guide2, '会改写该任务并先自动备份 由你决定是否继续', '确认升级', '升级为云端发送', '已升级为云端发送', '升级失败 请重试']) {
+    assert.doesNotMatch(text, /[，。；：、！？…（）「」『』“”‘’《》【】\[\]*]/, text);
+    assert.doesNotMatch(i18n.WBS_I18N_EN[text], /[\u4e00-\u9fff]/, `${text} 缺英文译文`);
+    assert.doesNotMatch(i18n.wbsTranslateString(text, 'en'), /[\u4e00-\u9fff]/, `${text} 整句翻译被短词抢占`);
+  }
 });

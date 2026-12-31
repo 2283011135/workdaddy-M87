@@ -171,12 +171,30 @@ function checkBuildMatrix(options = {}) {
   if (new Set(allAssets).size !== allAssets.length) errors.push('发布资产名重复');
 
   const runtimeFiles = new Set(profiles.BUILD_RUNTIME_FILES || []);
-  for (const required of ['daemon.js', 'inject.js', 'profiles.js', 'update-service.js']) {
+  for (const required of ['daemon.js', 'inject.js', 'profiles.js', 'update-service.js', 'setup-backup-cleanup.js']) {
     if (!runtimeFiles.has(required)) errors.push(`BUILD_RUNTIME_FILES 缺少 ${required}`);
+  }
+  const backupCleanup = read('scripts/setup-backup-cleanup.js');
+  for (const guard of ['setup-backup|setup-failed|old', 'isSymbolicLink()', 'profile-id.txt', 'chmodSync']) {
+    if (!backupCleanup.includes(guard)) errors.push(`setup-backup-cleanup.js 缺少安全守卫: ${guard}`);
   }
   for (const entry of ['daemon.js', 'inject.js', 'update-service.js']) {
     const result = collectRuntimeRequires(entry);
     if (result.missing.length) errors.push(`${entry} 的传递依赖不在构建清单: ${result.missing.join(', ')}`);
+  }
+  // 发布构建工具（delta 生成与最小 ZIP 读写）只服务发布端，绝不能被打进 Runtime/便携包。
+  for (const tool of ['build-win-delta.js', 'zip-util.js']) {
+    if (!fs.existsSync(path.join(ROOT, 'scripts', tool))) errors.push(`缺少发布构建工具: scripts/${tool}`);
+    if (runtimeFiles.has(tool)) errors.push(`${tool} 是发布构建工具，不能加入 BUILD_RUNTIME_FILES（会随 Runtime/便携包分发）`);
+  }
+  const deltaSource = fs.existsSync(path.join(ROOT, 'scripts', 'build-win-delta.js'))
+    ? read('scripts/build-win-delta.js') : '';
+  for (const ref of ["require('./profiles.js')", "require('./zip-util.js')", "require('./update-manifest.js')", 'delta-manifest.json']) {
+    if (deltaSource && !deltaSource.includes(ref)) errors.push(`build-win-delta.js 必须引用 ${ref}`);
+  }
+  const deltaManifestSource = read('scripts/update-manifest.js');
+  if (!/function expectedReleaseAssetCounts/.test(deltaManifestSource) || !/function deltaSlotName/.test(deltaManifestSource)) {
+    errors.push('update-manifest.js 必须导出 deltaSlotName 与 expectedReleaseAssetCounts');
   }
 
   const installer = read('scripts/build-win-installer.ps1');
@@ -191,8 +209,20 @@ function checkBuildMatrix(options = {}) {
   if (!/assetPrefix/.test(releaseScript) || !/期望 12 个发布资产/.test(workflow)) {
     errors.push('发布流程必须校验 12 个安装包（每产品一套 Setup/Portable/Runtime，无别名副本）');
   }
+  if (/build-win-delta\.js/.test(releaseScript)) {
+    errors.push('build-win-release.ps1 只负责产出当前 Runtime，delta 生成必须只在 build-win-delta.js/发布链路里发生');
+  }
+  for (const marker of ['build-win-delta.js', '*-Delta-*.zip', 'expectedReleaseAssetCounts', '--with-delta']) {
+    if (!workflow.includes(marker)) errors.push(`发布流程缺少增量包链路标记: ${marker}`);
+  }
+  if (/\$assets\.Count -ne 26/.test(workflow)) {
+    errors.push('发布流程不能写死 26 个资产，必须按 expectedReleaseAssetCounts 校验 26/30');
+  }
   if (!/\*-Setup-\*\.exe/.test(workflow) || !/\*-Portable-\*\.zip/.test(workflow) || !/\*-Runtime-\*\.zip/.test(workflow)) {
     errors.push('发布流程必须按通配符上传全部 Setup/Portable/Runtime');
+  }
+  if (!/\*-Delta-\*\.zip/.test(workflow)) {
+    errors.push('发布流程必须按通配符收集/上传可选的 *-Delta-*.zip');
   }
   // macOS/Linux 必须真的进发布流水线，不能只在本地脚本里存在。
   for (const marker of ['build-linux-deb.sh', 'build-mac-dmg.sh', 'ubuntu-latest', 'macos-15-intel']) {

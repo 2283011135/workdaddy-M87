@@ -45,7 +45,7 @@ function dayKeysBetween(fromKey, toKey) {
   const start = parseDateKey(fromKey), end = parseDateKey(toKey);
   if (!start || !end || start.getTime() > end.getTime()) return [];
   const keys = [];
-  for (let cursor = new Date(start); cursor.getTime() <= end.getTime() && keys.length < 400; cursor.setDate(cursor.getDate() + 1)) {
+  for (let cursor = new Date(start); cursor.getTime() <= end.getTime() && keys.length < 4000; cursor.setDate(cursor.getDate() + 1)) {
     keys.push(dateKeyLocal(cursor));
   }
   return keys;

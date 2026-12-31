@@ -147,3 +147,82 @@ test('提示文本排版：字号不低于 12px 行高不低于 1.5', () => {
   });
   assert.deepEqual(violations, [], '提示文本排版不达标：\n' + violations.slice(0, 8).join('\n'));
 });
+
+test('更新流程整句文案英文完整且不注册 beforeunload 或关闭拦截', () => {
+  const expected = {
+    '正在安装新版本 请不要退出': 'Installing the new version. Please do not exit',
+    '更新失败 已恢复到旧版本': 'Update failed. Restored to the previous version',
+    '增量更新未生效 已自动改用其他更新方式': 'The incremental update did not apply. Switched to another update method automatically',
+    '重试更新': 'Retry update',
+    '等待安装': 'Waiting to install',
+    '正在重启以完成更新': 'Restarting to finish the update',
+    '安装新版本': 'Install new version',
+    '校验中': 'Verifying',
+    '更新包已校验 点击安装新版本继续': 'Update package verified. Click Install new version to continue',
+    '正在启动安装程序': 'Starting the installer',
+    '安装未生效': 'Installation did not take effect',
+    '安装超时': 'Installation timed out',
+    '服务已重启': 'Service restarted',
+    '更新完成': 'Update complete',
+    '自动改用下一档': 'Switching to the next update method',
+    '更新包下载或校验失败': 'Update package download or verification failed',
+    '更新需要手动处理 请查看更新日志或手动下载安装包': 'Manual action is required. Check the update log or download the installer manually',
+    '更新进行中 请在上方卡片查看进度': 'Update in progress. Check the card above for progress',
+  };
+  for (const [zh, enText] of Object.entries(expected)) {
+    assert.equal(sandbox.WBS_I18N_EN[zh], enText, `词典英文译文：${zh}`);
+    assert.equal(en(zh), enText, `整句翻译不能被短词抢占：${zh}`);
+    assert.doesNotMatch(en(zh), /[\u4e00-\u9fff]/, `英文译文不能残留中文：${zh}`);
+  }
+  const start = injectSource.indexOf('function formatUpdateDate(');
+  const end = injectSource.indexOf('function syncWallpaperCardVisibility(', start);
+  assert.ok(start > 0 && end > start, '更新流程切片必须可定位');
+  const flowSource = injectSource.slice(start, end);
+  assert.doesNotMatch(flowSource, /beforeunload|onbeforeunload/, '更新流程不能注册 beforeunload');
+  assert.doesNotMatch(flowSource, /addEventListener\(['"]unload['"]/, '更新流程不能拦截关闭');
+});
+
+test('独立应用能力边界与升级文案有完整英文译文且无装饰标点', () => {
+  const boundary = [
+    '独立应用暂不支持', '独立应用暂不支持以下操作', '独立应用暂不支持部分任务 请查看阻断原因',
+    '升级为云端发送', '已升级为云端发送', '升级失败 请重试',
+    '页面元素查找', '页面元素点击', '页面元素等待', '页面文本读取', '页面属性读取',
+    '宿主会话创建', '宿主会话发送', '宿主会话回复等待', '宿主会话等待',
+    '宿主账号切换', '宿主会话通知', '全部任务完成汇报', '不支持的操作',
+  ];
+  for (const text of boundary) {
+    assert.doesNotMatch(text, /[，。；：、！？…（）「」『』“”‘’《》【】]/, text);
+    assert.doesNotMatch(en(text), /[\u4e00-\u9fff]/, `${text} 必须有英文译文`);
+  }
+  assert.equal(en('独立应用暂不支持部分任务 请查看阻断原因'), 'Some tasks are not supported in the standalone app. See the blocking reasons below');
+  assert.equal(en('升级为云端发送'), 'Upgrade to cloud sending');
+});
+
+test('运行可视化新文案有完整英文译文且原生托盘气泡调用已移除', () => {
+  const labels = {
+    '成功运行 {n} 个账号': 'Ran {n} account(s) successfully',
+    '失败原因': 'Failure reason',
+    '云端会话 ID': 'Cloud conversation IDs',
+    '复制会话 ID': 'Copy conversation IDs',
+    '会话 ID 已复制': 'Conversation IDs copied',
+    '云端会话已创建': 'Cloud conversation created',
+  };
+  for (const [zh, enText] of Object.entries(labels)) {
+    assert.doesNotMatch(zh, /[，。；：、！？…（）「」『』“”‘’《》【】\[\]*\/]/, zh);
+    assert.equal(sandbox.WBS_I18N_EN[zh], enText, `词典英文译文：${zh}`);
+    assert.equal(en(zh), enText, `整句翻译不被短词抢占：${zh}`);
+  }
+  assert.equal(en('成功运行 3 个账号'), 'Ran 3 account(s) successfully', '成功数量模板整句翻译完整');
+  for (const removed of ['成功账号', '跳过账号', '跳过原因', '正在旅行', '执行结果']) {
+    assert.ok(!injectSource.includes(removed), `收敛后不再使用文案：${removed}`);
+  }
+  const daemon = fs.readFileSync(path.join(root, 'scripts', 'daemon.js'), 'utf8');
+  const goWindow = fs.readFileSync(path.join(root, 'scripts', 'windows-native', 'window.go'), 'utf8');
+  assert.ok(!injectSource.includes("wddWindowAction('notify'") && !injectSource.includes("wddWindowAction('dismiss'"), '注入层不再调用原生气泡');
+  assert.ok(!daemon.includes("wddWindowAction('notify'") && !daemon.includes("wddWindowAction('dismiss'"), '守护进程不再调用原生气泡');
+  assert.ok(!goWindow.includes('case "notify":') && !goWindow.includes('nifInfo'), '原生托盘不支持气泡动作');
+  const summaryStart = daemon.indexOf('function buildAutomationRunSummary(');
+  const summaryEnd = daemon.indexOf('function startAutomationRun(', summaryStart);
+  const summarySource = daemon.slice(summaryStart, summaryEnd);
+  assert.ok(!/sessions\.db|better-sqlite3|wddWindowAction/.test(summarySource), '结果归集不写官方会话库也不弹系统托盘气泡');
+});

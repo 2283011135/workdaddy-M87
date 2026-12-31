@@ -10,6 +10,7 @@ const { spawn } = require('child_process');
 const WINDOW_PROFILE_DIR_NAME = 'wdd-panel-window';
 const WINDOW_WIDTH = 760;
 const WINDOW_HEIGHT = 700;
+const NATIVE_SHELL_NAME = 'workdaddy-shell';
 
 function browserCandidates(env = process.env, platform = process.platform) {
   const list = [];
@@ -52,6 +53,16 @@ function findBrowserExecutable(candidates) {
 
 function resolveIconPath(options = {}) {
   const candidates = [];
+  // 自定义图标存在数据目录，整包更新覆盖不到它，窗口/任务栏图标优先用它
+  const dataDir = String(options.dataDir || '');
+  const iconBase = path.basename(String(options.iconPath || 'WorkDaddy.ico'));
+  if (dataDir && iconBase) {
+    const custom = path.join(dataDir, 'avatar-icon', iconBase);
+    try {
+      const buffer = fs.readFileSync(custom);
+      if (require('./avatar-icon.js').isValidIco(buffer)) candidates.push(custom);
+    } catch (_) {}
+  }
   if (options.iconPath) candidates.push(String(options.iconPath));
   candidates.push(path.join(__dirname, 'WorkDaddy.ico'));
   for (const file of candidates) {
@@ -159,6 +170,40 @@ function encodePowerShellCommand(script) {
   return Buffer.from(String(script || ''), 'utf16le').toString('base64');
 }
 
+// 原生窗口壳：macOS（Cocoa + WKWebView）与 Linux（GTK3 + WebKit2GTK）随包构建的独立应用窗口壳，
+// 提供与 Windows 启动器一致的双窗口悬浮机器人与面板避让；缺失或无法启动时回退浏览器应用窗口。
+function nativeShellCandidates(options = {}) {
+  const list = [];
+  if (options.nativeShellPath) list.push(String(options.nativeShellPath));
+  list.push(path.join(__dirname, NATIVE_SHELL_NAME));
+  list.push(path.join(__dirname, 'native-shell', NATIVE_SHELL_NAME));
+  return list;
+}
+
+function findNativeShell(options = {}) {
+  if (options.nativeShell === false) return '';
+  const platform = options.platform || process.platform;
+  if (platform === 'win32') return '';
+  for (const file of nativeShellCandidates(options)) {
+    try {
+      if (!file || !fs.existsSync(file)) continue;
+      fs.accessSync(file, fs.constants.X_OK);
+      return file;
+    } catch (_) {}
+  }
+  return '';
+}
+
+function buildNativeShellArgs(options = {}) {
+  const args = [
+    '--profile', String(options.profileId || 'workbuddy-cn'),
+    '--data-dir', String(options.dataDir || ''),
+    '--port', String(Number(options.port) || 0),
+  ];
+  if (options.iconPath) args.push('--icon', String(options.iconPath));
+  return args;
+}
+
 // macOS 原生挂件：应用包内 WorkDaddyHUD.app 贴 WorkBuddy 窗口右上角滑出，无需独立浏览器窗口。
 function resolveHudExecutable(options = {}) {
   const list = [];
@@ -194,6 +239,44 @@ function openStandaloneWindow(options = {}) {
       } catch (_) {}
     }
   }
+  const nativeShell = findNativeShell(options);
+  if (nativeShell) {
+    const args = buildNativeShellArgs({ profileId: options.profileId, dataDir: baseDir, port, iconPath });
+    if (options.dryRun) return { ok: true, native: true, executable: nativeShell, args, url };
+    try {
+      // 启动器脚本很快退出：原生壳以独立进程存活到用户关闭窗口，失败时回退浏览器应用窗口。
+      const child = spawn(nativeShell, args, { detached: true, stdio: 'ignore' });
+      let fallbacked = false;
+      const fallbackToBrowser = () => {
+        if (fallbacked) return null;
+        fallbacked = true;
+        // 原生壳损坏、架构不匹配、缺少系统库或启动参数失败时自动回退浏览器应用窗口
+        try {
+          return launchBrowserStandaloneWindow({ port, baseDir, profileDir, profileId: options.profileId, url, iconPath, exe, browserCandidates: options.browserCandidates });
+        } catch (_) {
+          return null;
+        }
+      };
+      child.on('error', () => { fallbackToBrowser(); });
+      child.on('exit', (code) => {
+        // 正常关闭退出码为 0；spawn 成功后非零退出同样视为启动失败 只回退一次
+        if (typeof code === 'number' && code !== 0) fallbackToBrowser();
+      });
+      child.unref();
+      if (!child.pid) {
+        const fallbackResult = fallbackToBrowser();
+        if (fallbackResult) return fallbackResult;
+      }
+      return { ok: true, native: true, executable: nativeShell, url };
+    } catch (_) {}
+  }
+  return launchBrowserStandaloneWindow({ port, baseDir, profileDir, profileId: options.profileId, url, iconPath, exe, browserCandidates: options.browserCandidates });
+}
+
+function launchBrowserStandaloneWindow(options = {}) {
+  const { port, baseDir, profileDir, url, iconPath } = options;
+  const exe = options.exe !== undefined ? options.exe : findBrowserExecutable(options.browserCandidates);
+  const ticket = options.ticket !== undefined ? options.ticket : readPanelTicket(baseDir);
   if (!exe) {
     // 没有 Chromium 内核浏览器时退回系统默认浏览器打开独立面板
     try {
@@ -261,5 +344,10 @@ module.exports = {
   buildBrowserArgs,
   topmostScriptSource,
   encodePowerShellCommand,
+  NATIVE_SHELL_NAME,
+  nativeShellCandidates,
+  findNativeShell,
+  buildNativeShellArgs,
   openStandaloneWindow,
+  launchBrowserStandaloneWindow,
 };

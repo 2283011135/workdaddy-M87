@@ -225,6 +225,9 @@ test('真实 PowerShell 桥接（Invoke-PackageScriptCleanup + Rollback-RuntimeP
   const apply = fs.readFileSync(path.join(__dirname, '..', 'apply-update.ps1'), 'utf8').replace(/^\uFEFF/, '');
   const cleanupFn = extractPsFunction(apply, 'Invoke-PackageScriptCleanup');
   const rollbackFn = extractPsFunction(apply, 'Rollback-RuntimePatch');
+  const rollbackReceiptFn = extractPsFunction(apply, 'Write-ApplyRollbackReceipt');
+  const nativeLauncherPathFn = extractPsFunction(apply, 'Get-ApplyNativeLauncherPath');
+  const launcherFn = extractPsFunction(apply, 'Start-ApplyLauncher');
 
   const sandboxRoot = tempDir(t);
   const appDir = path.join(sandboxRoot, 'app with spaces'); // 带空格路径同时验证参数引号安全
@@ -260,15 +263,21 @@ test('真实 PowerShell 桥接（Invoke-PackageScriptCleanup + Rollback-RuntimeP
   writeManifest(appDir, ['daemon.js', 'brand-new.js', 'package-cleanup.js']);
 
   const harness = [
-    "$ErrorActionPreference = 'Stop'",
+    '$ErrorActionPreference = \'Stop\'',
     `$AppDir = ${psQuote(appDir)}`,
     `$DataDir = ${psQuote(dataDir)}`,
+    `$Profile = 'workbuddy-cn'`,
+    `$AttemptId = 'runtime-rollback-test'`,
     `$script:LogPath = ${psQuote(path.join(dataDir, 'apply.log'))}`,
     '$script:Attempt = @{ stageDeadlineAt = [DateTimeOffset]::UtcNow.AddMinutes(2).ToString("o") }',
-    'function Write-ApplyLog { param([string]$Message) Write-Output ("LOG: " + $Message) }',
+    'function Write-ApplyLog { param([string]$Message) Write-Host ("LOG: " + $Message) }',
+    rollbackReceiptFn,
+    nativeLauncherPathFn,
+    launcherFn,
     cleanupFn,
     // 外部副作用函数全部打桩：回滚只操作临时目录，不杀真实进程、不启动真实服务。
     'function Stop-WatchdogAndPort {}',
+    'function Remove-ApplyMaintenanceLock {}',
     'function Start-Process { param($FilePath, $ArgumentList, $WorkingDirectory, $ErrorAction, [switch]$PassThru) return [pscustomobject]@{ Id = 4242 } }',
     'function Wait-ApplyDaemonReady { param($ExpectedVersion, $ExpectedBuildId, $Deadline, $Label) return [pscustomobject]@{ version = $ExpectedVersion } }',
     rollbackFn,
@@ -325,43 +334,57 @@ test('路径保护与轻量包构建排除规则保持一致，安装/构建/守
   assert.match(daemon, /function schedulePackageCleanupAfterStartup\(\)/);
 });
 
-test('轻量包安装前置校验失败自动切回完整安装包并解除并发 Promise 锁', async () => {
+test('安装入口统一走服务端安装计划入口并释放并发 Promise 锁', async () => {
   const daemon = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8');
   const start = daemon.indexOf('function applyUpdateWindows() {');
   const end = daemon.indexOf('\n}\n', start) + 3;
   assert.ok(start > 0 && end > start);
+  const block = daemon.slice(start, end);
+  assert.match(block, /handleUpdateInstallRequest\(\)/, 'Windows 安装入口必须复用服务端安装计划');
+  assert.match(block, /if \(updateApplyPromise\) return updateApplyPromise;/);
 
-  let markerVersion = null;
-  let switched = 0;
-  let attempts = 0;
+  let calls = 0;
   const sandbox = {
-    log: () => {},
-    updateDebug: () => {},
-    updateState: {
-      updateMode: 'runtime',
-      latest: '5.2.0.21',
-      fullUpdate: { assetName: 'WorkDaddy-CN-Setup-5.2.0.21.exe' },
+    IS_PORTABLE_WIN: false,
+    updatePlan: null,
+    updateState: { status: 'downloading', updateMode: 'delta', attemptId: null },
+    handleUpdateInstallRequest: async () => {
+      calls += 1;
+      return { ok: true, plan: { state: calls === 1 ? 'applying' : 'downloading' } };
     },
-    applyUpdateWindowsInternal: async () => {
-      attempts += 1;
-      if (attempts === 1) throw new Error('轻量更新包格式无效 已停止安装');
-      return { ok: true, started: true };
-    },
-    writeRuntimeFallbackMarker: (version) => { markerVersion = version; return true; },
-    switchUpdateStateToFull: () => {
-      switched += 1;
-      sandbox.updateState.updateMode = 'full';
-      return true;
-    },
+    applyUpdateWindowsInternal: async () => ({ ok: true, started: true }),
+    handlePlanApplyPrecheckError: () => {},
   };
   vm.createContext(sandbox);
-  vm.runInContext('let updateApplyPromise = null;\n' + daemon.slice(start, end) + '\nthis.runApply = applyUpdateWindows;', sandbox);
-  await assert.rejects(sandbox.runApply(), /轻量更新包格式无效/);
-  assert.equal(markerVersion, '5.2.0.21');
-  assert.equal(switched, 1, '安装前置失败必须切到完整安装包');
-  assert.equal(sandbox.updateState.updateMode, 'full');
-  // 第二次调用验证 Promise 锁已释放、且不会重复切包。
+  vm.runInContext('let updateApplyPromise = null;\n' + block + '\nthis.runApply = applyUpdateWindows;', sandbox);
+  const first = await sandbox.runApply();
+  assert.equal(first.ok, true);
+  assert.equal(calls, 1);
   const second = await sandbox.runApply();
   assert.equal(second.ok, true);
-  assert.equal(attempts, 2);
+  assert.equal(calls, 2, 'Promise 锁已释放，可再次进入');
+});
+
+test('--force 跳过已清理早退，--strict 清理失败非零退出且默认 CLI 仍保持 0', async (t) => {
+  const appDir = tempDir(t);
+  const dataDir = path.join(appDir, '..', path.basename(appDir) + '-data');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  writeFile(appDir, 'scripts/daemon.js', "const DAEMON_VERSION = '5.2.0.25';");
+  writeManifest(appDir, ['daemon.js', 'package-cleanup.js']);
+  writeFile(appDir, 'scripts/account-bridge.js', 'stale legacy module');
+  writeFile(dataDir, 'update/package-files-state.json', JSON.stringify({ schema: 1, version: '5.2.0.25', files: ['daemon.js', 'package-cleanup.js'] }));
+  const script = path.join(__dirname, '..', 'package-cleanup.js');
+  const stale = path.join(appDir, 'scripts', 'account-bridge.js');
+  const run = (...args) => spawnSync(process.execPath, [script, '--app-dir', appDir, '--data-dir', dataDir, ...args], { encoding: 'utf8' });
+  assert.equal(run().stdout.includes('already-cleaned') && fs.existsSync(stale), true);
+  const forced = run('--force');
+  assert.equal(forced.status, 0, forced.stdout + forced.stderr);
+  assert.equal(fs.existsSync(stale), false, '--force 跳过 already-cleaned 后应清理旧残留');
+  writeFile(appDir, 'scripts/account-bridge.js', 'stale legacy module'); const blocking = writeFile(appDir, 'blocking-file', 'not a directory');
+  assert.equal(run('--force', '--backup-scripts-dir', blocking).status, 0, '默认 CLI 行为兼容旧调用');
+  assert.equal(fs.existsSync(stale), true, '备份失败时不删原文件');
+  assert.notEqual(run('--force', '--strict', '--backup-scripts-dir', blocking).status, 0, '--strict 清理失败必须非零退出');
+  await assert.rejects(C.cleanupStalePackageFiles({ appDir, dataDir, force: true, strict: true, backupScriptsDir: blocking }), (e) => e && e.code === 'strict-cleanup-failed' && e.result && e.result.failedCount === 1);
+  writeFile(appDir, 'scripts/package-manifest.json', '{broken');
+  await assert.rejects(C.cleanupStalePackageFiles({ appDir, dataDir, force: true, strict: true }), (e) => e && e.code === 'strict-cleanup-failed' && e.result && e.result.reason === 'manifest-unavailable');
 });

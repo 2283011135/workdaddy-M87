@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -710,5 +711,45 @@ func TestStandaloneResidualHostRecords(t *testing.T) {
 	intlResiduals := standaloneResidualHostRecords(records, profileCodeIntl)
 	if len(intlResiduals) != 1 || intlResiduals[0].PID != 301 {
 		t.Fatalf("only verified intl orphan host process should be selected: %+v", intlResiduals)
+	}
+}
+
+func TestStandalonePanelTransparentFrame(t *testing.T) {
+	// 原生可缩放窗口不变 可见表面由页面在透明边距内绘制圆角细边与投影。
+	if standalonePanelFrameInset != 12 {
+		t.Fatalf("panel frame inset = %d want 12", standalonePanelFrameInset)
+	}
+	if standalonePanelFrameInset <= standaloneResizeBorder {
+		t.Fatal("panel frame inset must exceed native resize border")
+	}
+	if dwmwaWindowCornerPreference != 33 || dwmwaBorderColor != 34 || dwmwcpDoNotRound != 1 || dwmwaColorDefault != 0xFFFFFFFF {
+		t.Fatal("DWM frame attributes out of sync")
+	}
+	configureStandalonePanelFrame(0)
+	enableStandaloneTransparentWindow(0)
+}
+
+func TestStandaloneTrayHasNoSystemBalloon(t *testing.T) {
+	source, err := os.ReadFile("window.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := string(source)
+	if strings.Contains(code, "nifInfo") || strings.Contains(code, "nimModify") || strings.Contains(code, "standaloneTrayBalloonTimeout") {
+		t.Fatal("tray must not keep NIF_INFO balloon constants")
+	}
+	if strings.Contains(code, `case "notify":`) || strings.Contains(code, `case "dismiss":`) || strings.Contains(code, "standaloneNotifyTrayToast") || strings.Contains(code, "standaloneDismissTrayToast") {
+		t.Fatal("native window actions must not expose tray balloon notify or dismiss")
+	}
+	if strings.Contains(code, "procShellNotifyIconW.Call(nimModify") {
+		t.Fatal("tray icon must only support add and delete, never NIM_MODIFY balloons")
+	}
+	start := strings.Index(code, "func standaloneAppendTrayMenu(")
+	if start < 0 {
+		t.Fatal("tray menu builder not found")
+	}
+	menu := code[start:]
+	if !strings.Contains(menu, "standaloneTrayMenuOpenPanel") || !strings.Contains(menu, "standaloneTrayMenuQuit") {
+		t.Fatal("tray menu must keep open panel and quit actions")
 	}
 }

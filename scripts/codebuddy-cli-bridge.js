@@ -234,12 +234,17 @@ function creditsCell(account, options = {}) {
   return { text: '-', style: 'dim' };
 }
 
+/** 免费额度是账号级独立限流记录（scope=free，哨兵 modelId），不按具体模型计数。 */
+function isFreeQuotaLimitRecord(record) {
+  return !!(record && (record.scope === 'free' || record.modelId === '__free_quota__'));
+}
+
 /** 账号当前仍然生效的模型限流记录（resetAt 为空的视为未知，保守保留）。 */
 function activeRateLimits(account, now = Date.now()) {
   const a = account || {};
   if (!Array.isArray(a.modelRateLimits)) return [];
   return a.modelRateLimits.filter((record) => {
-    if (!record || !(record.modelId || record.modelName)) return false;
+    if (!record || !(record.modelId || record.modelName || isFreeQuotaLimitRecord(record))) return false;
     const resetAt = record.resetAt ? Number(record.resetAt) : 0;
     return !resetAt || !Number.isFinite(resetAt) || resetAt > now;
   });
@@ -249,7 +254,11 @@ function rateLimitCell(account) {
   const a = account || {};
   if (a.authRejected === true) return { text: '-', style: 'dim' };
   const limits = activeRateLimits(a);
-  if (limits.length) return { text: `${limits.length} 个模型`, style: 'warn' };
+  const freeCount = limits.filter(isFreeQuotaLimitRecord).length;
+  const modelCount = limits.length - freeCount;
+  if (modelCount && freeCount) return { text: `${modelCount} 个模型 ${freeCount} 项免费额度`, style: 'warn' };
+  if (freeCount) return { text: `${freeCount} 项免费额度`, style: 'warn' };
+  if (modelCount) return { text: `${modelCount} 个模型`, style: 'warn' };
   return { text: '正常', style: 'good' };
 }
 
@@ -283,8 +292,9 @@ function formatLocalTime(ts) {
 }
 
 function rateLimitRecordText(record, now = Date.now()) {
-  const name = String(record.modelName || record.modelId || '未知模型');
-  const kind = Number(record.reasonCode) === 6004 ? '用量限制' : '频率限制';
+  const isFree = isFreeQuotaLimitRecord(record);
+  const name = isFree ? '免费额度' : String(record.modelName || record.modelId || '未知模型');
+  const kind = isFree ? '免费额度限流' : (Number(record.reasonCode) === 6004 ? '用量限制' : '频率限制');
   const resetAt = record.resetAt ? Number(record.resetAt) : 0;
   if (!resetAt || !Number.isFinite(resetAt)) return `${name}：${kind} · 解除时间未知`;
   const remaining = formatDuration(resetAt - now);
@@ -914,9 +924,20 @@ function sameFilePath(a, b) {
   return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
 }
 
+function cliCredentialFreshness(session) {
+  const flat = session && typeof session === 'object' ? session : {};
+  const auth = flat.auth && typeof flat.auth === 'object' ? flat.auth : flat;
+  return {
+    lastRefreshTime: Number(auth.lastRefreshTime) || 0,
+    expiresAt: Number(auth.expiresAt) || Number(flat.expiresAt) || 0,
+    refreshToken: String(auth.refreshToken || auth.refresh_token || flat.refreshToken || ''),
+  };
+}
+
 /**
  * 把 WorkDaddy 切号后的登录会话同步到官方 CLI 正在监听的登录文件，
  * 让运行中的 `codebuddy` 立即（watcher 防抖后）重载新账号，无需重启。
+ * 目标登录文件已有更新的凭据时必须保留，防止旧链覆盖新链后 CLI 换发 401 revoked。
  */
 function syncCliAuthFile(options = {}) {
   const source = String(options.source || '');
@@ -927,14 +948,30 @@ function syncCliAuthFile(options = {}) {
   try { content = fs.readFileSync(source, 'utf8'); } catch (error) {
     return { synced: false, ok: false, target, error: '读取登录文件失败: ' + ((error && error.message) || error) };
   }
+  let parsed = null;
   try {
-    const parsed = JSON.parse(content);
+    parsed = JSON.parse(content);
     if (!parsed || typeof parsed !== 'object' || !parsed.account || !parsed.auth) {
       return { synced: false, ok: false, target, error: '登录文件内容无效' };
     }
   } catch (error) {
     return { synced: false, ok: false, target, error: '登录文件不是有效 JSON' };
   }
+  const sourceFreshness = cliCredentialFreshness(parsed);
+  try {
+    const existing = JSON.parse(fs.readFileSync(target, 'utf8'));
+    if (existing && (existing.account || existing.auth || existing.refreshToken)) {
+      const targetFreshness = cliCredentialFreshness(existing);
+      // 同 refreshToken 只是时间戳被 daemon 刷高不算新链，不能因此拒绝合法同步。
+      const sameCredential = !!targetFreshness.refreshToken && targetFreshness.refreshToken === sourceFreshness.refreshToken;
+      const targetNewer = !sameCredential && (
+        targetFreshness.lastRefreshTime > sourceFreshness.lastRefreshTime
+        || (targetFreshness.lastRefreshTime === sourceFreshness.lastRefreshTime
+          && targetFreshness.expiresAt > sourceFreshness.expiresAt)
+      );
+      if (targetNewer) return { synced: false, skipped: true, target, reason: 'target-newer' };
+    }
+  } catch (_) {}
   try {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     // 官方 CLI 用 *.logged-out 标记“用户已主动登出”，留着会让它忽略新写入的会话。
@@ -996,8 +1033,18 @@ async function runSwitch(ctx, options = {}) {
   } else if (response.ok === true && response.unchanged === true && cliFileAgrees && daemonCliFile) {
     // daemon 已幂等对齐但 CLI 登录文件仍不一致：如实报告，不能退回原始字节覆盖把格式写坏。
     sync = { synced: false, ok: false, target: daemonCliFile, error: '官方 CLI 登录文件与当前账号不一致' };
-  } else {
+  } else if (response.ok === true && !cliFileAgrees) {
+    // 显式 --auth-target 指向另一份文件时，daemon 已对齐它自己报告的 CLI 文件，不能再覆盖用户指定目标。
+    sync = { synced: false, ok: false, target: daemonCliFile || cliAuthFile, error: '官方 CLI 登录文件与当前账号不一致' };
+  } else if (response.ok === true && response.cliAuthSynced === false) {
+    // 新版 daemon 明确报告对齐失败：如实反馈，绝不退回原始字节覆盖破坏 CLI 登录文件格式。
+    sync = { synced: false, ok: false, target: daemonCliFile || cliAuthFile, error: response.cliAuthError || '官方 CLI 登录文件与当前账号不一致' };
+  } else if (response.ok === true && !Object.prototype.hasOwnProperty.call(response, 'cliAuthSynced')) {
+    // 仅旧版 daemon 没有 CLI 对齐字段时才由桥接兜底；带目标新鲜度守卫。
     sync = syncCliAuthFile({ source: wddAuthFile, target: cliAuthFile });
+  } else {
+    // daemon 切号失败：绝不拿当前宿主镜像覆盖 CLI 登录文件，避免旧链换发 401 revoked。
+    sync = { synced: false, ok: false, target: cliAuthFile, error: '切换失败 未同步官方 CLI 登录文件' };
   }
   const unchanged = response.unchanged === true || sameAccount;
   const syncedHint = sync.synced ? '（已同步官方 CLI 登录文件）' : '';
@@ -1077,12 +1124,13 @@ async function runLimits(ctx) {
     limitedAccounts += 1;
     const label = accountLabelWithCurrent(account, String(account.uid) === String(currentUid || ''));
     for (const record of limits) {
+      const isFree = isFreeQuotaLimitRecord(record);
       const resetAt = record.resetAt ? Number(record.resetAt) : 0;
       const hasReset = resetAt && Number.isFinite(resetAt);
       rows.push([
         { text: label },
-        { text: String(record.modelName || record.modelId || '未知模型') },
-        { text: Number(record.reasonCode) === 6004 ? '用量限制' : '频率限制' },
+        { text: isFree ? '免费额度' : String(record.modelName || record.modelId || '未知模型') },
+        { text: isFree ? '免费额度限流' : (Number(record.reasonCode) === 6004 ? '用量限制' : '频率限制') },
         { text: hasReset ? formatLocalTime(resetAt) : '时间未知' },
         { text: hasReset ? (formatDuration(resetAt - now) || '即将解除') : '-' },
       ]);

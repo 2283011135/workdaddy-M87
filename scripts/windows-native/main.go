@@ -32,6 +32,7 @@ const (
 	exitIdentityMismatch  = 12
 	exitPreserveLifecycle = 13
 	exitUsage             = 20
+	exitMaintenanceLock   = 21
 
 	processTerminate               = 0x0001
 	processQueryLimitedInformation = 0x1000
@@ -670,6 +671,474 @@ func dataDir(profile string) (string, error) {
 		return filepath.Join(root, "profiles", profile), nil
 	}
 	return root, nil
+}
+
+type maintenanceLockPayload struct {
+	AttemptId  string `json:"attemptId"`
+	PID        int    `json:"pid"`
+	Stage      string `json:"stage"`
+	Profile    string `json:"profile"`
+	CreatedAt  string `json:"createdAt"`
+	DeadlineAt string `json:"deadlineAt"`
+}
+
+func maintenancePidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	handle, err := openProcess(uint32(pid), synchronize)
+	if err != nil {
+		// ERROR_ACCESS_DENIED means the process exists under another integrity level.
+		if errno, ok := err.(syscall.Errno); ok && errno == 5 {
+			return true
+		}
+		return false
+	}
+	defer syscall.CloseHandle(handle)
+	result, _, _ := procWaitForSingleObject.Call(uintptr(handle), 0)
+	return result != waitObject0
+}
+
+// maintenanceLockActive 与 scripts/update-maintenance-lock.js、apply-update.ps1 共用同一锁格式。
+// 更新替换安装目录期间拒绝拉起常驻启动器和独立应用窗口，避免锁住安装目录。
+func maintenanceLockDir(profile string) (string, error) {
+	// 便携冒烟用 WBSWITCH_DATA_DIR 覆盖 JS 侧数据目录，维护锁必须读同一位置；
+	// dataDir 本身保持原语义以免改变日志与状态文件的归属。
+	if override := os.Getenv("WBSWITCH_DATA_DIR"); override != "" {
+		return override, nil
+	}
+	return dataDir(profile)
+}
+
+func maintenanceLockActive(profile string) bool {
+	dir, err := maintenanceLockDir(profile)
+	if err != nil {
+		return false
+	}
+	lockPath := filepath.Join(dir, "update", ".maintenance-lock")
+	info, err := os.Stat(lockPath)
+	if err != nil {
+		return false
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return time.Since(info.ModTime()) <= 15*time.Minute
+	}
+	var lock maintenanceLockPayload
+	if err := json.Unmarshal(raw, &lock); err != nil {
+		return time.Since(info.ModTime()) <= 15*time.Minute
+	}
+	if lock.Profile != "" && lock.Profile != profile {
+		return false
+	}
+	if deadline, err := time.Parse(time.RFC3339, lock.DeadlineAt); err == nil {
+		if time.Now().After(deadline.Add(10 * time.Minute)) {
+			return false
+		}
+	}
+	if maintenancePidAlive(lock.PID) {
+		return true
+	}
+	if created, err := time.Parse(time.RFC3339, lock.CreatedAt); err == nil {
+		return time.Since(created) <= 15*time.Minute
+	}
+	return false
+}
+
+const (
+	updateRecoveryGrace       = 30 * time.Minute
+	recoverOnlyWaitLimit      = 180 * time.Second
+	recoverOnlyPollInterval   = 500 * time.Millisecond
+	createNoWindowFlag        = 0x08000000
+	manualRecoveryMessage     = "上次更新未完成 已保留恢复所需文件。请手动运行安装包完成恢复。"
+	manualRecoveryNoBackup    = "上次更新中断且没有可用备份。请手动运行安装包完成恢复。"
+	manualRecoveryUnsupported = "检测到未完成的更新备份 当前更新脚本不支持自动恢复。请手动运行安装包完成恢复。"
+	manualRecoveryFailed      = "自动恢复未完成 已保留更新备份。请手动运行安装包完成恢复 或查看 update 目录下的 apply.log。"
+)
+
+type updatePlanPayload struct {
+	Schema           int      `json:"schema"`
+	Revision         int      `json:"revision"`
+	State            string   `json:"state"`
+	FromVersion      string   `json:"fromVersion"`
+	FromBuildId      string   `json:"fromBuildId"`
+	TargetVersion    string   `json:"targetVersion"`
+	TargetBuildId    string   `json:"targetBuildId"`
+	ActiveTierIndex  int      `json:"activeTierIndex"`
+	Tiers            []string `json:"tiers"`
+	FailedTiers      []string `json:"failedTiers"`
+	InstallRequested bool     `json:"installRequested"`
+	AttemptId        string   `json:"attemptId"`
+	LastError        string   `json:"lastError"`
+	ErrorCode        string   `json:"errorCode"`
+	DeadlineAt       string   `json:"deadlineAt"`
+	CreatedAt        string   `json:"createdAt"`
+	UpdatedAt        string   `json:"updatedAt"`
+}
+
+type applyReceiptPayload struct {
+	AttemptId         string `json:"attemptId"`
+	Status            string `json:"status"`
+	Kind              string `json:"kind"`
+	Outcome           string `json:"outcome"`
+	RollbackSucceeded bool   `json:"rollbackSucceeded"`
+	ManualRequired    bool   `json:"manualRequired"`
+	ErrorCode         string `json:"errorCode"`
+}
+
+type applyReceiptState struct {
+	Terminal   string
+	Outcome    string
+	SawAttempt bool
+	HasReceipt bool
+	Last       applyReceiptPayload
+}
+
+func planNeedsRecovery(plan *updatePlanPayload) bool {
+	return plan != nil && strings.TrimSpace(plan.State) == "applying"
+}
+
+func readUpdatePlanFile(updateDir string) *updatePlanPayload {
+	raw, err := os.ReadFile(filepath.Join(updateDir, "update-plan.json"))
+	if err != nil {
+		return nil
+	}
+	var plan updatePlanPayload
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		return nil
+	}
+	return &plan
+}
+
+// updateBackupExists 只探测轻量更新备份目录；完整 Setup 成功后保留的
+// .old-<yyyyMMddHHmmss> 整目录备份绝不在探测、恢复或清理范围内。
+func updateBackupExists(appDir string) bool {
+	for _, name := range []string{".old-delta", ".old-runtime", ".old"} {
+		if _, err := os.Stat(filepath.Join(appDir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func quotedContains(line, needle string) bool {
+	for index := 0; index < len(line); index++ {
+		quote := line[index]
+		if quote != '\'' && quote != '"' {
+			continue
+		}
+		end := strings.IndexByte(line[index+1:], quote)
+		if end < 0 {
+			return false
+		}
+		if strings.Contains(line[index+1:index+1+end], needle) {
+			return true
+		}
+		index += end + 1
+	}
+	return false
+}
+
+// applyScriptSupportsRecoverOnly 与 JS windowsApplyScriptCapabilities 同一契约：
+// 新脚本声明 $WbsApplyCapabilities 且引号内含 recoverOnly 并提供 $RecoverOnly 参数。
+func applyScriptSupportsRecoverOnly(appDir string) bool {
+	raw, err := os.ReadFile(filepath.Join(appDir, "scripts", "apply-update.ps1"))
+	if err != nil {
+		return false
+	}
+	text := string(raw)
+	if !strings.Contains(text, "$RecoverOnly") {
+		return false
+	}
+	index := strings.Index(text, "$WbsApplyCapabilities")
+	if index < 0 {
+		return false
+	}
+	rest := text[index:]
+	if lineEnd := strings.IndexAny(rest, "\r\n"); lineEnd >= 0 {
+		rest = rest[:lineEnd]
+	}
+	return quotedContains(rest, "recoverOnly")
+}
+
+func readApplyReceiptStateFile(logPath, attemptId string) applyReceiptState {
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		return applyReceiptState{}
+	}
+	return parseApplyReceiptText(string(raw), attemptId)
+}
+
+func parseApplyReceiptText(text, attemptId string) applyReceiptState {
+	state := applyReceiptState{}
+	expected := strings.TrimSpace(attemptId)
+	if expected == "" {
+		return state
+	}
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
+		if line == "" {
+			continue
+		}
+		start := strings.Index(line, "{")
+		end := strings.LastIndex(line, "}")
+		if start >= 0 && end > start {
+			var receipt applyReceiptPayload
+			if json.Unmarshal([]byte(line[start:end+1]), &receipt) == nil {
+				if strings.TrimSpace(receipt.AttemptId) != expected {
+					continue
+				}
+				state.Last = receipt
+				state.HasReceipt = true
+				if strings.TrimSpace(receipt.Status) != "" {
+					state.SawAttempt = true
+				}
+				continue
+			}
+		}
+		if strings.Contains(line, "done attempt="+expected) {
+			state.Last = applyReceiptPayload{AttemptId: expected, Status: "done"}
+			state.HasReceipt = true
+			state.SawAttempt = true
+		}
+	}
+	if !state.HasReceipt {
+		return state
+	}
+	last := state.Last
+	switch {
+	case last.Kind == "final":
+		if last.Outcome == "restored" {
+			state.Terminal = "restored"
+		} else if last.Outcome == "unmodified" {
+			// 脚本在改动任何文件前被拒：没有回滚也没有需要手动恢复的内容。
+			state.Terminal = "unmodified"
+		} else {
+			state.Terminal = "manualRequired"
+		}
+	case last.Kind == "rollback":
+		if !last.RollbackSucceeded {
+			state.Terminal = "manualRequired"
+		}
+	case last.Status == "done":
+		state.Terminal = "done"
+	case last.Status == "error":
+		if last.ManualRequired || !last.RollbackSucceeded {
+			state.Terminal = "manualRequired"
+		} else {
+			state.Terminal = "restored"
+		}
+	}
+	state.Outcome = state.Terminal
+	return state
+}
+
+func canRecoverDeadMaintenanceLock(lock maintenanceLockPayload, plan *updatePlanPayload, backupExists bool, now time.Time) bool {
+	if lock.PID <= 0 || !planNeedsRecovery(plan) || !backupExists {
+		return false
+	}
+	planAttempt := strings.TrimSpace(plan.AttemptId)
+	lockAttempt := strings.TrimSpace(lock.AttemptId)
+	if planAttempt != "" && lockAttempt != "" && planAttempt != lockAttempt {
+		return false
+	}
+	if deadline, err := time.Parse(time.RFC3339, strings.TrimSpace(lock.DeadlineAt)); err == nil {
+		return !now.After(deadline.Add(updateRecoveryGrace))
+	}
+	if created, err := time.Parse(time.RFC3339, strings.TrimSpace(lock.CreatedAt)); err == nil {
+		return now.Sub(created) <= updateRecoveryGrace
+	}
+	return false
+}
+
+func recoveryWaitDeadline(plan *updatePlanPayload, lock maintenanceLockPayload, start time.Time) time.Time {
+	deadline := start.Add(recoverOnlyWaitLimit)
+	values := []string{lock.DeadlineAt}
+	if plan != nil {
+		values = append(values, plan.DeadlineAt)
+	}
+	for _, value := range values {
+		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
+		if err == nil && parsed.After(start) && parsed.Before(deadline) {
+			deadline = parsed
+		}
+	}
+	return deadline
+}
+
+func logRecovery(dataDir string, args ...any) {
+	if file := appendLog(dataDir, args...); file != nil {
+		file.Close()
+	}
+}
+
+func removeDeadMaintenanceLock(lockPath string, pid int) {
+	if maintenancePidAlive(pid) {
+		return
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return
+	}
+	var current maintenanceLockPayload
+	if json.Unmarshal(raw, &current) != nil || current.PID != pid {
+		return
+	}
+	_ = os.Remove(lockPath)
+}
+
+func runRecoverOnly(appDir, profile, dataDir, updateDir, lockPath string, lock maintenanceLockPayload, plan *updatePlanPayload, attemptId string) (bool, int) {
+	script := filepath.Join(appDir, "scripts", "apply-update.ps1")
+	if _, err := os.Stat(script); err != nil {
+		logRecovery(dataDir, "recoverOnly script missing:", err)
+		messageBox(productName(profile), manualRecoveryFailed, mbOK|mbIconWarning)
+		return true, exitFailure
+	}
+	port := persistedUiPort(profile, dataDir)
+	if port <= 0 {
+		if ports := profileUiPorts(profile); len(ports) > 0 {
+			port = ports[0]
+		}
+	}
+	logPath := filepath.Join(updateDir, "apply.log")
+	args := []string{
+		"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+		"-RecoverOnly",
+		"-AppDir", appDir,
+		"-DataDir", dataDir,
+		"-Port", strconv.Itoa(port),
+		"-LogPath", logPath,
+		"-AttemptId", attemptId,
+		"-Profile", profile,
+	}
+	cmd := exec.Command("powershell.exe", args...)
+	cmd.Dir = filepath.Join(appDir, "scripts")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindowFlag}
+	startedAt := time.Now()
+	if err := cmd.Start(); err != nil {
+		logRecovery(dataDir, "recoverOnly spawn failed attempt="+attemptId, err)
+		messageBox(productName(profile), manualRecoveryFailed, mbOK|mbIconWarning)
+		return true, exitFailure
+	}
+	logRecovery(dataDir, "recoverOnly started attempt="+attemptId+" pid="+strconv.Itoa(cmd.Process.Pid))
+	done := make(chan struct{}, 1)
+	go func() {
+		_ = cmd.Wait()
+		done <- struct{}{}
+	}()
+	deadline := recoveryWaitDeadline(plan, lock, startedAt)
+	ticker := time.NewTicker(recoverOnlyPollInterval)
+	defer ticker.Stop()
+	finish := func(state applyReceiptState) (bool, int) {
+		if state.Terminal == "restored" || state.Terminal == "done" || state.Terminal == "unmodified" {
+			logRecovery(dataDir, "recoverOnly finished attempt="+attemptId+" outcome="+state.Terminal)
+			removeDeadMaintenanceLock(lockPath, lock.PID)
+			return true, 0
+		}
+		logRecovery(dataDir, "recoverOnly manual required attempt="+attemptId)
+		messageBox(productName(profile), manualRecoveryFailed, mbOK|mbIconWarning)
+		return true, exitFailure
+	}
+	for {
+		select {
+		case <-done:
+			state := readApplyReceiptStateFile(logPath, attemptId)
+			if state.Terminal != "" {
+				return finish(state)
+			}
+			logRecovery(dataDir, "recoverOnly exited without terminal receipt attempt="+attemptId)
+			messageBox(productName(profile), manualRecoveryFailed, mbOK|mbIconWarning)
+			return true, exitFailure
+		case <-ticker.C:
+			state := readApplyReceiptStateFile(logPath, attemptId)
+			if state.Terminal != "" {
+				return finish(state)
+			}
+			if time.Now().After(deadline) {
+				logRecovery(dataDir, "recoverOnly wait timeout attempt="+attemptId)
+				messageBox(productName(profile), manualRecoveryFailed, mbOK|mbIconWarning)
+				return true, exitFailure
+			}
+		}
+	}
+}
+
+// maybeRecoverInterruptedUpdate 是 -RecoverOnly 的 Go 侧唯一调用点。只有锁内 PID 已死、
+// 计划为 applying、无终态回执、备份存在且脚本声明 recoverOnly 能力时才会执行恢复；
+// 旧脚本混合态或恢复不满足条件时只接管死锁或提示手动运行安装包，绝不传新参数。
+func maybeRecoverInterruptedUpdate(appDir, profile string) (bool, int) {
+	dir, err := maintenanceLockDir(profile)
+	if err != nil {
+		return false, exitMaintenanceLock
+	}
+	updateDir := filepath.Join(dir, "update")
+	lockPath := filepath.Join(updateDir, ".maintenance-lock")
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return false, 0
+	}
+	var lock maintenanceLockPayload
+	if err := json.Unmarshal(raw, &lock); err != nil {
+		// 半写锁保持 fail-closed，交回维护期守卫处理。
+		return false, exitMaintenanceLock
+	}
+	if lock.Profile != "" && lock.Profile != profile {
+		return false, 0
+	}
+	if maintenancePidAlive(lock.PID) {
+		return false, 0
+	}
+	logPath := filepath.Join(updateDir, "apply.log")
+	plan := readUpdatePlanFile(updateDir)
+	if !planNeedsRecovery(plan) {
+		logRecovery(dir, "maintenance lock dead pid takeover, plan not applying")
+		removeDeadMaintenanceLock(lockPath, lock.PID)
+		return true, 0
+	}
+	planAttempt := strings.TrimSpace(plan.AttemptId)
+	lockAttempt := strings.TrimSpace(lock.AttemptId)
+	receiptAttempt := planAttempt
+	if receiptAttempt == "" {
+		receiptAttempt = lockAttempt
+	}
+	receipt := readApplyReceiptStateFile(logPath, receiptAttempt)
+	backupExists := updateBackupExists(appDir)
+	if receipt.Terminal == "restored" || receipt.Terminal == "done" || receipt.Terminal == "unmodified" {
+		logRecovery(dir, "update recovery already terminal attempt="+receiptAttempt+" outcome="+receipt.Terminal)
+		removeDeadMaintenanceLock(lockPath, lock.PID)
+		return true, 0
+	}
+	if receipt.Terminal == "manualRequired" {
+		logRecovery(dir, "update recovery requires manual action attempt="+receiptAttempt)
+		messageBox(productName(profile), manualRecoveryMessage, mbOK|mbIconWarning)
+		return true, exitFailure
+	}
+	if !backupExists {
+		if !receipt.SawAttempt || planAttempt == "" {
+			logRecovery(dir, "update applying before spawn and no backup, treat as untouched attempt="+receiptAttempt)
+			removeDeadMaintenanceLock(lockPath, lock.PID)
+			return true, 0
+		}
+		logRecovery(dir, "update interrupted without backup attempt="+receiptAttempt)
+		messageBox(productName(profile), manualRecoveryNoBackup, mbOK|mbIconWarning)
+		return true, exitFailure
+	}
+	if planAttempt != "" && lockAttempt != "" && planAttempt != lockAttempt {
+		logRecovery(dir, "maintenance lock attempt mismatch plan="+planAttempt+" lock="+lockAttempt)
+		messageBox(productName(profile), manualRecoveryMessage, mbOK|mbIconWarning)
+		return true, exitFailure
+	}
+	if receiptAttempt == "" || !canRecoverDeadMaintenanceLock(lock, plan, backupExists, time.Now()) {
+		logRecovery(dir, "maintenance lock not eligible for recovery attempt="+receiptAttempt)
+		messageBox(productName(profile), manualRecoveryMessage, mbOK|mbIconWarning)
+		return true, exitFailure
+	}
+	if !applyScriptSupportsRecoverOnly(appDir) {
+		logRecovery(dir, "apply script lacks recoverOnly capability attempt="+receiptAttempt)
+		messageBox(productName(profile), manualRecoveryUnsupported, mbOK|mbIconWarning)
+		return true, exitFailure
+	}
+	return runRecoverOnly(appDir, profile, dir, updateDir, lockPath, lock, plan, receiptAttempt)
 }
 
 func productName(profile string) string {
@@ -1666,6 +2135,13 @@ func runNodeLauncher(appDir, profile string) int {
 		}
 	}
 
+	if maintenanceLockActive(profile) {
+		if file := appendLog(dir, "update maintenance active, skip node launcher"); file != nil {
+			file.Close()
+		}
+		return exitMaintenanceLock
+	}
+
 	for {
 		cmd := exec.Command(node, launcher)
 		cmd.Dir = filepath.Join(appDir, "scripts")
@@ -1691,6 +2167,10 @@ func runNodeLauncher(appDir, profile string) int {
 				continue
 			}
 			return 0
+		}
+		if code == exitMaintenanceLock {
+			// 更新安装期间 JS 启动链主动退出，不弹阻塞对话框避免锁住启动器镜像。
+			return code
 		}
 		if code != 0 {
 			messageBox(productName(profile), startupFailureMessage(code), mbOK|mbIconError)
@@ -1861,6 +2341,23 @@ func main() {
 	profile := readProfile(appDir)
 	if handled, code := helperMain(appDir, profile); handled {
 		os.Exit(code)
+	}
+	// 维护锁在 helperMain 之后检查：--stop-lifecycle 等停止分支必须豁免。
+	// 死 PID 锁在拉起 daemon/宿主前先做恢复判定：能力满足时 detached 触发 -RecoverOnly，
+	// 恢复成功继续启动；需要手动恢复时提示并退出；正常维护期仍直接退出不占安装目录。
+	if handled, code := maybeRecoverInterruptedUpdate(appDir, profile); handled {
+		if code != 0 {
+			os.Exit(code)
+		}
+	}
+	// 命中时直接退出，不弹模态框也不创建 WebView2 窗口，避免占用安装目录。
+	if maintenanceLockActive(profile) {
+		if dir, dirErr := dataDir(profile); dirErr == nil {
+			if file := appendLog(dir, "update maintenance active, skip launch"); file != nil {
+				file.Close()
+			}
+		}
+		os.Exit(exitMaintenanceLock)
 	}
 
 	elevated, err := isElevated()

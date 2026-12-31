@@ -134,7 +134,10 @@ ${robotMarkup(appName)}
   window.addEventListener('pointerdown', function (e) {
     if (e.button !== 0) return;
     if (typeof window.wddRobotPointerDown !== 'function') return;
-    try { window.wddRobotPointerDown(); } catch (_) {}
+    try {
+      var result = window.wddRobotPointerDown();
+      if (result && typeof result.catch === 'function') result.catch(function () {});
+    } catch (_) {}
   }, true);
   function poll() {
     if (typeof window.wddRobotState !== 'function') return;
@@ -173,12 +176,19 @@ function renderStandaloneApp(options = {}) {
 <style>
 html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:var(--wb-bg-primary,#f2f3f5);color:var(--wb-color-text-primary,#1f1f1f);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
 html[data-wbs-theme-id] body{transition:background-color .2s ease}
-/* 独立应用是整窗面板：面板铺满整个窗口 内部样式 页签 功能仍与客户端内同一套；
+/* 原生窗口保留系统可缩放矩形：html 透明，可见表面内缩 --wdd-frame-inset 绘制圆角、细边与柔影，
+   四周透明边距给抗锯齿与投影留空间；该值与 window.go 的 standalonePanelFrameInset 同源。
+   contain 让内部 fixed 的面板与浮层以圆角表面为包含块，不会被矩形窗口裁出直角边。 */
+html.wdd-native-titlebar{--wdd-frame-inset:12px;background:transparent !important}
+html.wdd-native-titlebar body[data-wdd-standalone="1"]:not([data-wdd-robot-page="1"]){position:fixed !important;left:var(--wdd-frame-inset) !important;top:var(--wdd-frame-inset) !important;right:var(--wdd-frame-inset) !important;bottom:var(--wdd-frame-inset) !important;width:auto !important;height:auto !important;contain:layout paint;overflow:hidden;border-radius:16px;box-shadow:0 0 0 1px var(--wb-border-subtle,rgba(0,0,0,.08)),0 4px 12px rgba(0,0,0,.24)}
+html[data-theme="dark"].wdd-native-titlebar body[data-wdd-standalone="1"]:not([data-wdd-robot-page="1"]){box-shadow:0 0 0 1px rgba(255,255,255,.08),0 6px 16px rgba(0,0,0,.52)}
+html[data-wbs-theme-id="nebula"].wdd-native-titlebar body[data-wdd-standalone="1"]:not([data-wdd-robot-page="1"]){box-shadow:0 0 0 1px rgba(255,255,255,.1),0 6px 18px rgba(0,0,0,.55)}
+/* 独立应用是整窗面板：面板铺满圆角表面 内部样式 页签 功能仍与客户端内同一套；
    z-index 压到标题栏与缩放热区之下 避免面板内容盖住四边缩放热区 */
-html body[data-wdd-standalone="1"] .wbs-root{position:fixed !important;left:0 !important;right:0 !important;top:0 !important;bottom:0 !important;width:100vw !important;height:100vh !important;z-index:10 !important}
+html body[data-wdd-standalone="1"] .wbs-root{position:fixed !important;left:0 !important;right:0 !important;top:0 !important;bottom:0 !important;width:100% !important;height:100% !important;z-index:10 !important}
 html body[data-wdd-standalone="1"] .wbs-root .wbs-panel{left:0 !important;right:0 !important;top:0 !important;bottom:0 !important;width:100% !important;height:100% !important;max-width:none !important;max-height:none !important;box-sizing:border-box !important;border:0 !important;border-radius:0 !important;box-shadow:none !important;background:var(--wb-bg-primary,#ffffff) !important;backdrop-filter:none !important;-webkit-backdrop-filter:none !important;color:var(--wb-color-text-primary,#1f1f1f) !important}
-/* 自绘标题栏占顶部 36px 面板内容从标题栏下方开始铺满窗口 窗口尺寸变化时随之伸缩 */
-html.wdd-native-titlebar body[data-wdd-standalone="1"] .wbs-root{top:36px !important;height:calc(100vh - 36px) !important}
+/* 自绘标题栏占顶部 36px 面板内容从标题栏下方开始铺满圆角表面 窗口尺寸变化时随之伸缩 */
+html.wdd-native-titlebar body[data-wdd-standalone="1"] .wbs-root{top:36px !important;height:calc(100% - 36px) !important}
 /* 独立应用背景层：壁纸图片铺满窗口 蒙版与模糊强度按主题设置生效 */
 #wdd-bg-layer{position:fixed;inset:0;z-index:0;pointer-events:none;background-position:center;background-size:cover;background-repeat:no-repeat;opacity:0;transition:opacity .25s ease;transform:scale(1.04)}
 #wdd-bg-layer.show{opacity:1}
@@ -201,8 +211,19 @@ html body[data-wdd-standalone="1"] #wbs-token-stats-modal .wbs-usage-header,
 html body[data-wdd-standalone="1"] #wbs-token-stats-modal>.wbs-token-stats-modal>.wbs-modal-actions{background:var(--wb-bg-primary,#ffffff) !important}
 html body[data-wdd-standalone="1"] #wbs-conn-graph.wbs-conn-mask{padding:0 !important;background:var(--wb-bg-primary,#f2f3f5) !important;z-index:50 !important}
 html body[data-wdd-standalone="1"] #wbs-conn-graph .wbs-conn-modal{width:100% !important;max-width:none !important;height:100% !important;max-height:none !important;border:0 !important;border-radius:0 !important;box-shadow:none !important;background:var(--wb-bg-primary,#ffffff) !important}
+html body[data-wdd-standalone="1"] #wbs-auto-discovery-mask{padding:0 !important;border-radius:0 !important;background:var(--wb-bg-primary,#f2f3f5) !important;z-index:50 !important}
+html body[data-wdd-standalone="1"] #wbs-auto-discovery-mask>.wbs-auto-discovery-modal{width:100% !important;max-width:none !important;height:100% !important;max-height:none !important;border:0 !important;border-radius:0 !important;box-shadow:none !important;background:var(--wb-bg-primary,#ffffff) !important}
+html body[data-wdd-standalone="1"] #wbs-auto-discovery-mask .wbs-auto-discovery-header{background:var(--wb-bg-primary,#ffffff) !important}
+html body[data-wdd-standalone="1"] #wbs-account-order-mask{padding:0 !important;border-radius:0 !important;background:var(--wb-bg-primary,#f2f3f5) !important;z-index:50 !important}
+html body[data-wdd-standalone="1"] #wbs-account-order-mask>.wbs-account-order-modal{width:100% !important;max-width:none !important;height:100% !important;max-height:none !important;padding:0 !important;border:0 !important;border-radius:0 !important;box-shadow:none !important;background:var(--wb-bg-primary,#ffffff) !important}
+html body[data-wdd-standalone="1"] #wbs-account-order-mask .wbs-account-order-head{margin:0 !important;padding:12px 20px !important;border-bottom:1px solid var(--wb-border-subtle,rgba(0,0,0,.08)) !important;background:var(--wb-bg-primary,#ffffff) !important;width:100% !important;max-width:none !important;box-sizing:border-box !important}
+html body[data-wdd-standalone="1"] #wbs-account-order-mask .wbs-account-order-body{box-sizing:border-box;width:100%;max-width:none !important;margin:0 !important;padding:0 !important;flex:1 1 auto;min-height:0}
+html body[data-wdd-standalone="1"] #wbs-account-order-mask>.wbs-account-order-modal>.wbs-password-error{width:100%;max-width:none;margin:0;padding:0 24px 14px;box-sizing:border-box}
 html.wdd-native-titlebar body[data-wdd-standalone="1"] #wbs-token-stats-modal,
-html.wdd-native-titlebar body[data-wdd-standalone="1"] #wbs-conn-graph.wbs-conn-mask{top:36px !important}
+html.wdd-native-titlebar body[data-wdd-standalone="1"] #wbs-conn-graph.wbs-conn-mask,
+html.wdd-native-titlebar body[data-wdd-standalone="1"] #wbs-auto-discovery-mask,
+html.wdd-native-titlebar body[data-wdd-standalone="1"] #wbs-auto-discovery-guide,
+html.wdd-native-titlebar body[data-wdd-standalone="1"] #wbs-account-order-mask{top:36px !important}
 /* 自绘标题栏：面板顶部显示应用名 最小化 关闭按钮 窗口拖动与边缘缩放由启动器按系统命中处理 */
 #wdd-titlebar{display:none;position:fixed;left:0;right:0;top:0;height:36px;z-index:40;box-sizing:border-box;align-items:center;background:var(--wb-bg-primary,#ffffff);color:var(--wb-color-text-primary,#1f1f1f);border-bottom:1px solid rgba(0,0,0,.07);user-select:none;-webkit-user-select:none;font-family:inherit}
 html.wdd-native-titlebar #wdd-titlebar{display:flex}
@@ -235,7 +256,7 @@ html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-btn:hover{background:rgba
 html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-btn:active{background:rgba(255,255,255,.2)}
 html[data-wbs-theme-id="nebula"] #wdd-titlebar .wdd-tb-btn.wdd-tb-close:hover{background:#e81123;color:#fff}
 html[data-wbs-lite="1"][data-wbs-theme-id="nebula"] #wdd-titlebar{background:#0a0a0a}
-#wdd-boot-log{position:fixed;left:8px;top:44px;z-index:2147483647;max-width:70vw;max-height:40vh;overflow:auto;margin:0;padding:6px 8px;border-radius:8px;background:rgba(170,30,30,.94);color:#fff;font:12px/1.5 Consolas,monospace;white-space:pre-wrap;display:none}
+#wdd-boot-log{position:fixed;left:8px;top:44px;z-index:2147483647;max-width:70vw;max-height:40vh;overflow:auto;margin:0;padding:6px 8px;border-radius:8px;background:rgba(170,30,30,.94);color:#fff;font:12px/1.5 Consolas,monospace;white-space:pre-wrap;cursor:pointer;display:none}
 </style>
 <script>
 (function () {
@@ -349,7 +370,7 @@ html[data-wbs-lite="1"][data-wbs-theme-id="nebula"] #wdd-titlebar{background:#0a
 <div id="wdd-bg-layer" aria-hidden="true"></div>
 <div id="wdd-mask-layer" aria-hidden="true"></div>
 <div id="wdd-titlebar" role="presentation">
-  <div class="wdd-tb-title"><img src="/panel/icon.ico" alt=""><span>${escapeHtml(title)}</span></div>
+  <div class="wdd-tb-title"><img id="wdd-tb-icon" src="/panel/icon.ico" alt=""><span>${escapeHtml(title)}</span></div>
   <div class="wdd-tb-buttons">
     <button class="wdd-tb-btn wdd-tb-min" id="wdd-tb-min" type="button" title="最小化" aria-label="最小化"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M3.5 8.5h9"/></svg></button>
     <button class="wdd-tb-btn wdd-tb-close" id="wdd-tb-close" type="button" title="关闭" aria-label="关闭"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
@@ -359,15 +380,30 @@ html[data-wbs-lite="1"][data-wbs-theme-id="nebula"] #wdd-titlebar{background:#0a
   <i data-wdd-edge="top"></i><i data-wdd-edge="left"></i><i data-wdd-edge="right"></i><i data-wdd-edge="bottom"></i>
   <i data-wdd-edge="top-left"></i><i data-wdd-edge="top-right"></i><i data-wdd-edge="bottom-left"></i><i data-wdd-edge="bottom-right"></i>
 </div>
-<pre id="wdd-boot-log"></pre>
+<pre id="wdd-boot-log" title="关闭"></pre>
 <script>
 (function () {
+  // 标题栏图标加载失败时隐藏图片位 避免浏览器破图占位留在标题栏；
+  // 自定义图标生成或恢复后面板会调用 __wddRefreshIcon 重新请求最新图标
+  var tbIcon = document.getElementById('wdd-tb-icon');
+  if (tbIcon) tbIcon.addEventListener('error', function () { tbIcon.style.display = 'none'; });
+  window.__wddRefreshIcon = function () {
+    var stamp = '?t=' + Date.now();
+    var img = document.getElementById('wdd-tb-icon');
+    if (img) {
+      img.style.display = '';
+      img.src = '/panel/icon.ico' + stamp;
+    }
+    var link = document.querySelector('link[rel="icon"]');
+    if (link) link.href = '/panel/icon.ico' + stamp;
+  };
   var errors = [];
+  var box = document.getElementById('wdd-boot-log');
+  if (box) box.addEventListener('click', function () { box.style.display = 'none'; });
   function report(message) {
     var text = String(message || '脚本错误');
     if (errors.indexOf(text) >= 0) return;
     errors.push(text);
-    var box = document.getElementById('wdd-boot-log');
     if (!box) return;
     box.style.display = 'block';
     box.textContent = errors.slice(0, 12).join('\\n');
@@ -395,7 +431,12 @@ html[data-wbs-lite="1"][data-wbs-theme-id="nebula"] #wdd-titlebar{background:#0a
   var action = (typeof window.wddWindowAction === 'function') ? window.wddWindowAction : null;
   function call(name) {
     if (!action) return null;
-    try { return action(name, ''); } catch (_) { return null; }
+    // 启动器绑定可能是单参或变参 只传动作名兼容两种签名 避免 function arguments mismatch 导致关闭失效
+    try {
+      var result = action(name);
+      if (result && typeof result.catch === 'function') result.catch(function () {});
+      return result;
+    } catch (_) { return null; }
   }
   if (bar) {
     var dragState = null;

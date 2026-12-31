@@ -27,11 +27,17 @@ try {
   $dataRoot = Join-Path $env:APPDATA 'WorkDaddy'
   $dataDir = if ($Profile -eq 'workbuddy-cn') { $dataRoot } else { Join-Path $dataRoot ('profiles\' + $Profile) }
   $uiPort = (@{'workbuddy-cn'=47832; 'workbuddy-ai'=47833; 'codebuddy-cn'=47834; 'codebuddy-intl'=47835})[$Profile]
+  # $BoundaryPath 可能来自安装器携带的旧版边界文件，仅在支持新参数时传入。
+  $lifecycleParams = @{}
+  if ((Get-Command Stop-VerifiedWorkDaddyLifecycle).Parameters.ContainsKey('ExpectedNativeLauncher')) {
+    $lifecycleParams['ExpectedNativeLauncher'] = Resolve-ExpectedNativeLauncher -AppDir $AppDir -Profile $Profile
+  }
   Stop-VerifiedWorkDaddyLifecycle `
     -DataDir $dataDir `
     -Port $uiPort `
     -ExpectedWatchdogScript (Join-Path $AppDir 'scripts\watchdog.js') `
-    -ExpectedDaemonScript (Join-Path $AppDir 'scripts\daemon.js')
+    -ExpectedDaemonScript (Join-Path $AppDir 'scripts\daemon.js') `
+    @lifecycleParams
   exit 0
 } catch {
   $stopError = $_.Exception.Message

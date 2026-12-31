@@ -1,10 +1,22 @@
 #!/usr/bin/env node
 'use strict';
 
-// 一次完整 Release 应包含：Windows 4 产品 × Setup/Portable/Runtime 共 12 个包、
+// 一次完整 Release 的基础资产：Windows 4 产品 × Setup/Portable/Runtime 共 12 个包、
 // Linux 4 产品 × amd64/arm64 共 8 个 deb、macOS 4 个 dmg，再加 SHA256SUMS.txt
-// 与 update-manifest.json（客户端更新清单），共 26 个资产；Windows 不发布别名副本。
+// 与 update-manifest.json（客户端更新清单），共 26 个资产（Windows 不发布别名副本）。
+// 带 Windows 增量包（4 个 *-Delta-<ver>.zip）的版本为 30 个资产；计数统一由
+// update-manifest.js 的 expectedReleaseAssetCounts 给出，这里同时接受 26 与 30，
+// 避免 30 资产的版本被误判 incomplete-assets 反复重发。
 const EXPECTED_ASSETS = 26;
+const { expectedReleaseAssetCounts } = require('./update-manifest.js');
+
+function acceptedAssetCounts(version) {
+  const counts = new Set();
+  for (const deltaGenerated of [false, true]) {
+    try { counts.add(expectedReleaseAssetCounts({ version, deltaGenerated }).assets); } catch (_) {}
+  }
+  return counts;
+}
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:\.\d+)?$/;
 
 // 发布判定：
@@ -18,7 +30,7 @@ function planRelease({ version, tagExists, assetCount, force = false } = {}) {
   }
   if (force) return { release: true, reason: 'forced' };
   if (!tagExists) return { release: true, reason: 'version-changed' };
-  if (!Number.isInteger(assetCount) || assetCount !== EXPECTED_ASSETS) {
+  if (!Number.isInteger(assetCount) || !acceptedAssetCounts(version).has(assetCount)) {
     return { release: true, reason: 'incomplete-assets' };
   }
   return { release: false, reason: 'already-released' };
@@ -77,4 +89,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { planRelease, main, EXPECTED_ASSETS, VERSION_PATTERN };
+module.exports = { planRelease, main, EXPECTED_ASSETS, VERSION_PATTERN, acceptedAssetCounts };

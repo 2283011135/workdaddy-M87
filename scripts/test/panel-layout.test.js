@@ -15,18 +15,29 @@ function cssRule(selector) {
   return injectSource.slice(start + needle.length, end);
 }
 
-test('模型限制摘要两行排布，长模型名省略号截断', () => {
-  const row = cssRule('.wbs-model-rate-limit-summary-row');
-  assert.match(row, /display:flex/);
-  assert.match(row, /flex-direction:column/);
-  assert.doesNotMatch(row, /grid-template-columns/);
+test('模型限制摘要紧凑单行圆环排布，主题色跟随且免费额度用健康绿标签', () => {
+  const row = injectSource.slice(injectSource.indexOf('.wbs-model-rate-limit-detail,.wbs-model-rate-limit-summary-row{'),
+    injectSource.indexOf('.wbs-model-rate-limit-detail,.wbs-model-rate-limit-summary-row{') + 160);
+  assert.match(row, /display:grid/);
+  assert.match(row, /grid-template-columns:36px minmax\(0,1fr\) auto/);
+  assert.match(cssRule('.wbs-status-popover.is-rate-limit-summary'), /width:340px/);
+  const cardStart = injectSource.indexOf('.wbs-model-rate-limit-summary-row{min-height:');
+  assert.match(injectSource.slice(cardStart, injectSource.indexOf('}', cardStart)), /min-height:40px/);
+  assert.match(cssRule('.wbs-limit-ring'), /width:36px;height:36px/);
   const head = cssRule('.wbs-model-rate-limit-summary-head .wbs-model-rate-limit-model');
   for (const part of ['min-width:0', 'overflow:hidden', 'text-overflow:ellipsis', 'white-space:nowrap']) assert.ok(head.includes(part), part);
   const detail = cssRule('.wbs-model-rate-limit-detail .wbs-model-rate-limit-model');
   for (const part of ['overflow:hidden', 'text-overflow:ellipsis']) assert.ok(detail.includes(part), part);
   assert.doesNotMatch(injectSource, /class="wbs-model-rate-limit-model" title=/);
   assert.match(injectSource, /wbs-model-rate-limit-summary-head"><b class="wbs-model-rate-limit-model"/);
-  assert.match(injectSource, /wbs-model-rate-limit-summary-meta"><span class="wbs-model-rate-limit-reset-label"/);
+  assert.doesNotMatch(injectSource, /wbs-model-rate-limit-summary-meta/, '冗余倒计时行已移除');
+  assert.match(injectSource, /modelLimitRingHtml\(record, now\)/, '限流行带圆环倒计时');
+  assert.match(cssRule('.wbs-limit-ring-arc'), /stroke:var\(--wb-button-primary-bg,var\(--wbs-credit-theme-color,var\(--wbs-primary\)\)\)/, '圆环与其他 UI 功能同源跟随宿主主题色');
+  assert.match(injectSource, /:is\(\.wbs-root,\.wbs-status-popover,\.wbs-credit-summary-popover\)\{--wbs-credit-theme-color:var\(--wb-button-primary-bg\)\}/, '浮层内主题色变量同源覆盖');
+  assert.doesNotMatch(injectSource, /\.wbs-limit-kind-tag\{/, '非免费额度不显示标签');
+  assert.doesNotMatch(injectSource, /\.wbs-limit-ring-arc\.is-free/, '免费额度不做独立红环');
+  assert.match(cssRule('.wbs-limit-kind-tag.is-free'), /color:#1f7a45;background:rgba\(52,168,83,\.14\)/, '绿色标签与账号健康标签同色');
+  assert.match(injectSource, /html\.cb-dark \.wbs-limit-kind-tag\.is-free:not\(:where\(\[data-wbs-appearance="light"\] \*,\.wbs-panel-light \*\)\)[^{]*\{color:#7ad39a;background:rgba\(52,168,83,\.2\)/, '深色主题与浅色浮层自适应');
 });
 test('账号卡片四项信息共用一行且行高收紧', () => {
   assert.doesNotMatch(injectSource, /wbs-meta wbs-secondary-row/);
@@ -57,13 +68,7 @@ test('账号标题备注优先显示手机号，设置弹窗不显示原始 uid'
   assert.match(fn, /var label = note \|\| phone/);
   assert.match(fn, /looksOfficiallyMasked\(nickname\)/);
   assert.match(injectSource, /nameEl\.textContent = accountDisplayName\(updated, state\.mask\)/);
-  const personaStart = injectSource.indexOf('function personaSourceLabel');
-  assert.notEqual(personaStart, -1);
-  assert.match(injectSource, /personaSourceLabel\(source\)/);
   assert.doesNotMatch(injectSource, /var name = a\.nickname \|\| '未命名';/);
-  const persona = injectSource.slice(personaStart, personaStart + 900);
-  assert.match(persona, /state\.accounts\[i\]/);
-  assert.match(persona, /String\(label\) === String\(source\.uid/);
 });
 test('面板高度可拖动并落盘，重开沿用同一高度', () => {
   assert.match(injectSource, /<div class="wbs-panel">',\s*\n\s*'<div class="wbs-panel-resize"/);

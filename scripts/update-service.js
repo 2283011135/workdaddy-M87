@@ -169,6 +169,27 @@ const MANIFEST_PLATFORM_SLOTS = {
   linux: ['amd64', 'arm64'],
   macos: ['dmg'],
 };
+const UPDATE_MODE_VALUES = ['delta', 'runtime', 'full'];
+// 更新方式统一白名单：delta / runtime / full；其它值一律回退 full。
+function normalizeUpdateMode(value) {
+  const mode = String(value == null ? '' : value).trim();
+  return UPDATE_MODE_VALUES.includes(mode) ? mode : 'full';
+}
+
+// 解析清单里的 windows.delta 条目：任意字段不合法时返回 null，由调用方只忽略该
+// delta 槽位，不让整份清单或其它槽位失效。
+function parseManifestDeltaEntry(entry, version) {
+  if (!isPlainObject(entry)) return null;
+  const asset = String(entry.asset == null ? '' : entry.asset).trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(asset) || asset.includes('..') || asset === UPDATE_MANIFEST_ASSET) return null;
+  const sha256 = normalizeExpectedHex(entry.sha256);
+  if (!sha256) return null;
+  const from = String(entry.from == null ? '' : entry.from).trim();
+  if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(from)) return null;
+  if (compareVersions(from, version) >= 0) return null;
+  const size = Number(entry.size);
+  return { asset, size: Number.isFinite(size) && size >= 0 ? Math.floor(size) : 0, sha256, from };
+}
 
 function isPlainObject(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -207,6 +228,10 @@ function parseUpdateManifest(input) {
         const size = Number(entry.size);
         cleanSlots[slot] = { asset, size: Number.isFinite(size) && size >= 0 ? Math.floor(size) : 0, sha256 };
       }
+      if (platform === 'windows' && slots.delta !== undefined) {
+        const delta = parseManifestDeltaEntry(slots.delta, version);
+        if (delta) cleanSlots.delta = delta;
+      }
       if (Object.keys(cleanSlots).length) cleanPlatforms[platform] = cleanSlots;
     }
     if (Object.keys(cleanPlatforms).length) products[productId] = cleanPlatforms;
@@ -225,7 +250,10 @@ function selectManifestEntry(manifest, options) {
   if (!isPlainObject(product)) return null;
   let platform;
   let slot;
-  if (opts.runtime === true) {
+  if (opts.delta === true) {
+    platform = 'windows';
+    slot = 'delta';
+  } else if (opts.runtime === true) {
     platform = 'windows';
     slot = 'runtime';
   } else if (opts.deb === true) {
@@ -241,7 +269,12 @@ function selectManifestEntry(manifest, options) {
   if (!slot) return null;
   const entry = product[platform] && product[platform][slot];
   if (!isPlainObject(entry) || !entry.asset || !entry.sha256) return null;
-  return { asset: entry.asset, size: Number(entry.size) || 0, sha256: entry.sha256 };
+  const selected = { asset: entry.asset, size: Number(entry.size) || 0, sha256: entry.sha256 };
+  if (slot === 'delta') {
+    if (!entry.from) return null;
+    selected.from = entry.from;
+  }
+  return selected;
 }
 
 // 优先按发布清单解析安装包；清单缺失、版本不匹配或无效时回退旧的前缀白名单。
@@ -259,13 +292,17 @@ function resolveReleaseAsset(release, options) {
       typeof item.browser_download_url === 'string'
     ) || null;
     if (!asset) return null;
-    return {
+    const resolved = {
       asset,
       size: entry.size || Number(asset.size) || 0,
       sha256: entry.sha256,
       fromManifest: true,
     };
+    if (opts.delta === true) resolved.from = entry.from || '';
+    return resolved;
   }
+  // delta 只允许来自发布清单，绝不按文件名猜测。
+  if (opts.delta === true) return null;
   const asset = selectReleaseAsset(release, opts);
   if (!asset) return null;
   return { asset, size: Number(asset.size) || 0, sha256: null, fromManifest: false };
@@ -657,6 +694,8 @@ const UPDATE_FAILURE_POLICY = Object.freeze({
   'no-receipt': Object.freeze({ retryable: false, manualRequired: true }),
   timeout: Object.freeze({ retryable: true, manualRequired: false }),
   'directory-busy': Object.freeze({ retryable: true, manualRequired: false }),
+  'native-launcher-busy': Object.freeze({ retryable: true, manualRequired: false }),
+  'maintenance-lock-active': Object.freeze({ retryable: true, manualRequired: false }),
   'spawn-error': Object.freeze({ retryable: true, manualRequired: false }),
   'install-failed': Object.freeze({ retryable: true, manualRequired: false }),
   'rollback-failed': Object.freeze({ retryable: false, manualRequired: true }),
@@ -816,6 +855,93 @@ function parseUpdateAttemptReceipts(text, attemptId) {
   return latest;
 }
 
+const APPLY_CAPABILITY_KEYS = [
+  'runtimePatch',
+  'deltaPatch',
+  'forceCleanup',
+  'strictCleanup',
+  'recoverOnly',
+  'receiptBeforeRestart',
+  'gracefulClose',
+  'nativeRestart',
+];
+
+// 读取安装目录 apply-update.ps1 的能力。新脚本在文件内声明
+// `$WbsApplyCapabilities = 'deltaPatch,recoverOnly,...'`；旧脚本（没有该声明）
+// 只具备原有 -RuntimePatch/-ExpectedVersion 能力，daemon 不得向旧脚本传新参数。
+function windowsApplyScriptCapabilities(source) {
+  const text = String(source == null ? '' : source);
+  const legacy = {
+    runtimePatch: /\$RuntimePatch\b/.test(text) && /\$ExpectedVersion\b/.test(text),
+    deltaPatch: false,
+    forceCleanup: false,
+    strictCleanup: false,
+    recoverOnly: false,
+    receiptBeforeRestart: false,
+    gracefulClose: false,
+    nativeRestart: false,
+  };
+  const marker = /\$WbsApplyCapabilities\s*=\s*'([^']*)'/.exec(text);
+  if (!marker) return legacy;
+  const declared = new Set(marker[1].split(',').map((item) => item.trim()).filter(Boolean));
+  const caps = { runtimePatch: legacy.runtimePatch };
+  for (const key of APPLY_CAPABILITY_KEYS) {
+    if (key === 'runtimePatch') continue;
+    caps[key] = declared.has(key);
+  }
+  caps.deltaPatch = caps.deltaPatch &&
+    /\$DeltaPatch\b/.test(text) && /\$DeltaFromVersion\b/.test(text);
+  caps.recoverOnly = caps.recoverOnly && /\$RecoverOnly\b/.test(text);
+  return caps;
+}
+
+// 把 apply.log 里最新的 ATTEMPT 回执归一到统一语义：
+//   rollback 非终态（文件系统恢复完成，旧 daemon 验证中）；final 终态（restored/manualRequired）；
+//   done 成功；error 旧脚本/普通失败（rollbackSucceeded 表示是否已回滚）。
+function interpretApplyReceipt(receipt) {
+  if (!isPlainObject(receipt)) return null;
+  if (receipt.kind === 'final') {
+    const restored = receipt.outcome === 'restored';
+    const unmodified = receipt.outcome === 'unmodified';
+    // unmodified 表示脚本在改动任何文件前被拒：没有回滚、也无需手动恢复，
+    // 对调用方沿用「可重试/可降级」语义；原始回执仍保留 outcome=unmodified。
+    const retryableOutcome = restored || unmodified;
+    return {
+      kind: 'final',
+      terminal: true,
+      success: false,
+      outcome: retryableOutcome ? 'restored' : 'manualRequired',
+      rollbackSucceeded: retryableOutcome,
+      manualRequired: !retryableOutcome,
+      oldDaemonVerified: receipt.oldDaemonVerified === true,
+      errorCode: String(receipt.errorCode || ''),
+    };
+  }
+  if (receipt.kind === 'rollback') {
+    return {
+      kind: 'rollback',
+      terminal: false,
+      success: false,
+      rollbackSucceeded: receipt.rollbackSucceeded === true,
+    };
+  }
+  if (receipt.status === 'done') {
+    return { kind: 'done', terminal: true, success: true, outcome: 'done' };
+  }
+  if (receipt.status === 'error') {
+    return {
+      kind: 'error',
+      terminal: true,
+      success: false,
+      outcome: receipt.manualRequired === true ? 'manualRequired' : (receipt.rollbackSucceeded === true ? 'restored' : 'failed'),
+      rollbackSucceeded: receipt.rollbackSucceeded === true,
+      errorCode: String(receipt.errorCode || ''),
+      manualRequired: receipt.manualRequired === true,
+    };
+  }
+  return null;
+}
+
 module.exports = {
   PACKAGE_NAMES,
   LINUX_DEB_PREFIXES,
@@ -823,6 +949,9 @@ module.exports = {
   releaseAssetPrefixesFor,
   linuxDebArch,
   UPDATE_STAGES,
+  UPDATE_MODE_VALUES,
+  normalizeUpdateMode,
+  windowsApplyScriptCapabilities,
   UPDATE_STAGE_TIMEOUT_MS,
   UPDATE_ATTEMPT_TIMEOUT_MS,
   UPDATE_STAGE_PROGRESS,
@@ -834,6 +963,7 @@ module.exports = {
   UPDATE_MANIFEST_ASSET,
   UPDATE_MANIFEST_SCHEMA,
   parseUpdateManifest,
+  parseManifestDeltaEntry,
   selectManifestEntry,
   resolveReleaseAsset,
   parseChecksums,
@@ -853,4 +983,5 @@ module.exports = {
   getUpdateAttemptProgress,
   isUpdateAttemptActive,
   parseUpdateAttemptReceipts,
+  interpretApplyReceipt,
 };

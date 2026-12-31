@@ -130,9 +130,9 @@ test('日视图与周视图渲染出可悬停的格子', () => {
   assert.match(weekly.innerHTML, /最高单周<\/span><strong>11-30 起 30/);
 });
 
-test('热力图保留期覆盖一年，浮层不再残留热力图档位', () => {
+test('热力图保留期覆盖本机全部历史，浮层不再残留热力图档位', () => {
   const tokenStats = fs.readFileSync(path.join(__dirname, '..', 'token-stats.js'), 'utf8');
-  assert.match(tokenStats, /const MAX_CACHE_DAYS = 366;/, '保留期覆盖一年');
+  assert.match(tokenStats, /const MAX_CACHE_DAYS = 3660;/, '保留期覆盖十年');
   assert.doesNotMatch(injectSource, /data-overlay-heat-range|function renderOverlayHeat|function loadOverlayHeat/, '浮层热力图整段移除');
 });
 
@@ -360,7 +360,7 @@ test('积分归属补充官方精确账本：requestSessionFallbacks 优先于�
   assert.equal(Math.round((res.summary.exactCredit + res.summary.nearbyCredit + res.summary.unattributedCredit - res.summary.totalCredit) * 100) / 100, 0);
 });
 
-test('一年期洞察接线契约：卡槽、365 天维度、单任务互斥与英文词典完整', () => {
+test('洞察接线契约：卡槽、全量维度、单任务互斥与英文词典完整', () => {
   const cStart = injectSource.indexOf('      function renderCredits() {');
   const cEnd = injectSource.indexOf('      function setCreditBusy(', cStart);
   const creditBlock = injectSource.slice(cStart, cEnd);
@@ -372,7 +372,7 @@ test('一年期洞察接线契约：卡槽、365 天维度、单任务互斥与�
   const tokenBlock = injectSource.slice(tStart, tEnd);
   assert.ok(tokenBlock.includes('data-us-slot="hero"') && tokenBlock.includes('data-us-slot="usage"'));
   assert.ok(tokenBlock.includes("renderUsageInsightSlots('token')"));
-  assert.ok(tokenBlock.includes('/api/token-stats?days=365&dimensions=1'), 'Token 一次拉取 365 天含会话与小时维度');
+  assert.ok(tokenBlock.includes('/api/token-stats?days=all&dimensions=1'), 'Token 一次拉取本机全部历史含会话与小时维度');
   assert.match(injectSource, /var creditHeatState = \{ grain: 'day', range: 'year' \};/, '积分热力默认近一年');
   assert.match(injectSource, /detail: true \}\)/, '全年明细回填走 detail 参数');
   const syncSrc = fs.readFileSync(path.join(__dirname, '..', 'credit-history-sync.js'), 'utf8');

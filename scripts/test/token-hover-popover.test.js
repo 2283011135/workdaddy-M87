@@ -89,7 +89,7 @@ test('账号设置悬浮窗口新增自动续期开关，保存时落盘并收�
   const modalEnd = injectSource.indexOf('function setupCreditSummary() {');
   assert.ok(modalStart > 0 && modalEnd > modalStart, '找不到账号设置弹窗');
   const body = injectSource.slice(modalStart, modalEnd);
-  assert.match(body, /<span>鼠标悬浮显示自动续期<\/span>/);
+  assert.match(body, /hoverToggle\('鼠标悬浮显示自动续期'/);
   assert.match(body, /data-token-detail-hover/);
   assert.match(body, /mask\.querySelector\('\[data-token-detail-hover\]'\)\.checked = tokenDetailHoverEnabled\(\)/);
   assert.match(body, /var tokenHover = mask\.querySelector\('\[data-token-detail-hover\]'\)\.checked/);

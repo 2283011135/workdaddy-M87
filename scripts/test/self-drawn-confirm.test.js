@@ -99,7 +99,7 @@ test('注入层无原生 confirm alert prompt', () => {
 test('确认入口都走 wbsConfirm，独立应用不再提供重启客户端入口', () => {
   const titles = [...injectSource.matchAll(/\bwbsConfirm\(\{\s*title:\s*(?:[A-Za-z0-9_]+\(\s*)?['"`]([^'"`]+)['"`]/g)]
     .map((match) => match[1]);
-  for (const title of ['清理空壳会话', '切回当前账号', '清理失效同步记录', '合并重复副本']) {
+  for (const title of ['清除运行日志', '切回当前账号', '清理失效同步记录', '合并重复副本']) {
     assert.ok(titles.includes(title), '缺少 wbsConfirm 入口: ' + title);
   }
   assert.ok(!injectSource.includes('/api/client/relaunch'), '独立应用没有重启客户端接口 不能保留死入口');
@@ -208,14 +208,8 @@ test('挂载顺序 panel root body 兜底，关闭后恢复仍连接的焦点', 
   assert.equal(stale, 0);
 });
 
-test('自动化保留档位下拉复用会话筛选的 base-select 外观', () => {
-  const tag = injectSource.match(/<select\b[^>]*\bid\s*=\s*(["'])wbs-auto-retention-select\1[^>]*>/);
-  assert.ok(tag, '缺少自动化保留档位下拉');
-  const classes = (tag[0].match(/\bclass\s*=\s*(["'])([^"']*)\1/) || ['', '', ''])[2].split(/\s+/);
-  assert.ok(classes.includes('wbs-sess-select'));
-  assert.ok(classes.includes('wbs-sess-scope-select'));
-  assert.doesNotMatch(injectSource, /\.wbs-auto-retention-select[.{:]|class\s*=\s*["'][^"']*wbs-auto-retention-select(?![\w-])/);
-  assert.match(injectSource, /@supports\s*\(\s*appearance\s*:\s*base-select\s*\)/);
+test('自动化会话保留档位下拉已随注入式自动化移除', () => {
+  assert.doesNotMatch(injectSource, /wbs-auto-retention-select|wbs-auto-clean-empty/);
 });
 
 test('确认框新增文案都有非空英文译文', () => {

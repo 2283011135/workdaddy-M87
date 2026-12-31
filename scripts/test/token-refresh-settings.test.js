@@ -269,18 +269,20 @@ test('daemon 暴露续期设置读写接口并读取共享目录阈值', () => {
   assert.match(daemonSource, /accounts: withLimits, tokenRefresh, tokenKeepalive/);
 });
 
-test('账号设置弹窗提供 3 / 7 / 14 天分段胶囊，读取当前档位并在保存时提交', async () => {
+test('账号设置二级页提供 3 / 7 / 14 天分段胶囊，读取当前档位并在切换时立即提交', async () => {
   const modalStart = injectSource.indexOf('function openAccountOrderModal() {');
   const modalEnd = injectSource.indexOf('function setupCreditSummary() {');
-  assert.ok(modalStart > 0 && modalEnd > modalStart, '找不到账号设置弹窗');
+  assert.ok(modalStart > 0 && modalEnd > modalStart, '找不到账号设置页');
   const body = injectSource.slice(modalStart, modalEnd);
   assert.match(body, /wbs-theme-seg wbs-account-settings-segment/);
   assert.match(body, /data-token-refresh-settings/);
   for (const days of [3, 7, 14]) {
     assert.match(body, new RegExp(`name="wbs-token-refresh-days" value="${days}"`), `缺少 ${days} 天选项`);
   }
-  assert.match(body, /tokenRefreshSettings\.save\(\)\.then\(savePersonaSettings\)/);
-  assert.match(body, /if \(CAPS\.accounts\) refresh\(\);/);
+  assert.ok(!body.includes('data-order-save') && !body.includes('data-order-cancel'), '设置页不再有保存与取消按钮');
+  const trStart = body.indexOf('function setupTokenRefreshSettings(mask)');
+  assert.ok(!body.includes('tokenRefreshSettings.save().then(savePersonaSettings)'), '不再等保存按钮统一提交');
+  assert.match(injectSource.slice(injectSource.indexOf('function setupTokenRefreshSettings(mask) {')), /save\(\)\.then\(function \(\) \{\s*if \(typeof CAPS !== 'undefined' && CAPS\.accounts && typeof refresh === 'function'\) refresh\(\);/);
   assert.match(injectSource, /state\.tokenRefreshAdvanceDays = tokenAdvanceDays\(data\.tokenRefresh && data\.tokenRefresh\.advanceDays\);/);
 
   const start = injectSource.indexOf('function setupTokenRefreshSettings(mask) {');

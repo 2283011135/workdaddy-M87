@@ -34,7 +34,7 @@ resolve_system_bin() {
 # 通过 bash -c 交给 pkexec/sudo 执行，只做「复制到 root 私有目录 → 复核摘要
 # → dpkg」或「复核回滚包摘要 → 校验条目 → 解包」，不接受其它参数。
 root_install() {
-  local deb="$1" expect="$2" dpkg_bin="$3" actual
+  local deb="$1" expect="$2" dpkg_bin="$3" apt_bin="$4" actual
   set -eu
   PATH=/usr/sbin:/usr/bin:/sbin:/bin
   [ -f "$deb" ] || { echo "安装包不存在" >&2; exit 10; }
@@ -55,6 +55,14 @@ root_install() {
       echo "SHA-256 不匹配，拒绝安装" >&2
       exit 12
     fi
+  fi
+  # 优先 apt-get 安装本地 deb 以自动补齐依赖（如原生壳的 GTK/WebKit 运行库）；
+  # apt 不可用或失败时回退 dpkg 直接覆盖，缺推荐库时原生壳会自行回退浏览器窗口。
+  if [ -n "$apt_bin" ] && [ -x "$apt_bin" ]; then
+    if DEBIAN_FRONTEND=noninteractive "$apt_bin" install -y "$stage/package.deb"; then
+      return 0
+    fi
+    echo "apt-get 安装未成功，回退 dpkg 直接安装" >&2
   fi
   "$dpkg_bin" -i "$stage/package.deb"
 }
@@ -147,6 +155,7 @@ log "start attempt=$ATTEMPT_ID deb=$DEB profile=$PROFILE data=$DATA_DIR port=$UI
 [ -f "$DEB" ] || fail "安装包不存在: $DEB" 10
 DPKG_BIN="$(resolve_system_bin dpkg)"
 [ -n "$DPKG_BIN" ] && [ -x "$DPKG_BIN" ] || fail "缺少 dpkg，无法安装 .deb" 11
+APT_GET_BIN="$(resolve_system_bin apt-get)"
 
 NODE="$SCRIPTS_DIR/runtime/node/node"
 if [ ! -x "$NODE" ]; then
@@ -185,7 +194,7 @@ install_deb() {
   code="$(declare -f root_install)"$'\n''root_install "$@"'
   if command -v pkexec >/dev/null 2>&1; then
     log "通过 pkexec 安装（root 侧复制并复核摘要）: $DEB"
-    pkexec "$BASH_BIN" -c "$code" bash "$DEB" "$EXPECTED_SHA256" "$DPKG_BIN" && return 0
+    pkexec "$BASH_BIN" -c "$code" bash "$DEB" "$EXPECTED_SHA256" "$DPKG_BIN" "$APT_GET_BIN" && return 0
     rc=$?
     # 10/11/12/13/14 是提权后自身校验失败，换 sudo 重试也不会成功。
     if [ "$rc" -ge 10 ] && [ "$rc" -le 14 ]; then
@@ -196,7 +205,7 @@ install_deb() {
   fi
   if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
     log "通过免密 sudo 安装（root 侧复制并复核摘要）: $DEB"
-    sudo -n "$BASH_BIN" -c "$code" bash "$DEB" "$EXPECTED_SHA256" "$DPKG_BIN" && return 0
+    sudo -n "$BASH_BIN" -c "$code" bash "$DEB" "$EXPECTED_SHA256" "$DPKG_BIN" "$APT_GET_BIN" && return 0
     rc=$?
     if [ "$rc" -ge 10 ] && [ "$rc" -le 14 ]; then
       log "sudo 安装前校验失败 rc=$rc"
@@ -260,7 +269,7 @@ if [ "$INSTALL_RC" = "2" ]; then
   fail "安装包在提权后复核失败（可能已被替换），已停止安装；请重新下载更新" 12
 fi
 if [ "$INSTALL_RC" != "0" ]; then
-  fail "无法获得安装权限（已尝试 pkexec / sudo -n）。请手动执行: sudo dpkg -i '$DEB'" 20
+  fail "无法完成安装或未获得权限（已尝试 pkexec / sudo -n）。请手动执行: sudo apt install '$DEB'（或 sudo dpkg -i '$DEB'）" 20
 fi
 
 # 安装已成功，旧 daemon 仍在用旧文件运行；现在才停止它并切换到新版本。

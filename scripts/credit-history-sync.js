@@ -6,7 +6,8 @@ const { randomUUID } = require('node:crypto');
 const { fetchUsageSinceAnchor, startOfLocalDay } = require('./credit-request-usage.js');
 
 const CREDIT_HISTORY_CACHE_VERSION = 2;
-const MAX_HISTORY_DAYS = 365;
+// 本机用量明细永久保存，历史查询不按一年截断；上限 10 年只用于防止异常日期区间拖垮同步。
+const MAX_HISTORY_DAYS = 3650;
 // 单次向官方接口拉取的日期跨度：年度查询按月左右分块，避免单个缺口分页超过 100 页上限。
 const FETCH_CHUNK_DAYS = 31;
 const DAY_MS = 24 * 3600 * 1000;
@@ -34,7 +35,7 @@ function historyRange(days = 7, now = new Date()) {
   return { days, startTime, endTime, from: dateString(startTime), to: dateString(endTime) };
 }
 
-// 任意自然日期区间（含首尾），结束时间不超过当前时刻；最大跨度 365 天。
+// 任意自然日期区间（含首尾），结束时间不超过当前时刻；最大跨度 3650 天。
 function rangeFromDates(from, to, now = new Date()) {
   const startTime = parseLocalDate(from);
   const endDay = parseLocalDate(to);
@@ -44,7 +45,7 @@ function rangeFromDates(from, to, now = new Date()) {
   endTime.setHours(23, 59, 59, 999);
   const cappedEnd = new Date(Math.min(endTime.getTime(), new Date(now).getTime()));
   if (cappedEnd.getTime() < startTime.getTime()) throw new Error('用量日期范围无效');
-  if (cappedEnd.getTime() - startTime.getTime() > MAX_HISTORY_DAYS * DAY_MS) throw new Error('用量日期范围不能超过 365 天');
+  if (cappedEnd.getTime() - startTime.getTime() > MAX_HISTORY_DAYS * DAY_MS) throw new Error(`用量日期范围不能超过 ${MAX_HISTORY_DAYS} 天`);
   const days = Math.floor((startOfLocalDay(cappedEnd).getTime() - startTime.getTime()) / DAY_MS) + 1;
   return { days, startTime, endTime: cappedEnd, from: dateString(startTime), to: dateString(cappedEnd) };
 }
@@ -207,9 +208,11 @@ function createCreditHistorySync(options) {
                 queriedAt: range.endTime.getTime(), final: day < range.to });
             }
             const seen = new Set();
+            const recordedDays = new Set();
             for (const record of result.records) {
               const day = daily.get(record.usageDate);
               if (!day || seen.has(record.requestId)) continue;
+              recordedDays.add(record.usageDate);
               seen.add(record.requestId);
               day.used += record.credit; day.count++;
               const model = String(record.model || '').trim();
@@ -224,6 +227,14 @@ function createCreditHistorySync(options) {
               Object.values(day.models).forEach(modelUsage => {
                 modelUsage.used = Math.round(modelUsage.used * 100) / 100;
               });
+              // 官方账单对超出保留期的历史可能返回空列表：官方没有该日记录时不能把已缓存的真实消耗改写成 0。
+              // 同时把该日标记为已查完，否则每次「全部」都会重复拉取同一批过期日期。
+              const previous = cache.get(key(day.uid, day.date));
+              if (!recordedDays.has(day.date) && previous && (Number(previous.used) > 0 || Number(previous.count) > 0)) {
+                previous.final = true;
+                previous.queriedAt = range.endTime.getTime();
+                continue;
+              }
               cache.set(key(day.uid, day.date), day);
             }
             // 请求级明细同步写入 SQLite（含 credit_history_days 完成标记），长期保存不随 JSON 滚动丢失。

@@ -14,7 +14,6 @@ const test = require('node:test');
 const ROOT = path.join(__dirname, '..', '..');
 const { PROFILES } = require('../profiles.js');
 const automation = require('../automation.js');
-const persona = require('../persona.js');
 const secureTransfer = require('../secure-transfer.js');
 const { sanitizeSessionCopyError } = require('../session-copy-error.js');
 const boundary = require('../windows-process-boundary.js');
@@ -22,7 +21,6 @@ const boundary = require('../windows-process-boundary.js');
 // win-launcher.js 是有副作用的 CLI 入口（require 即执行启动流程），只做源码扫描。
 const SOURCE_FILES = [
   'scripts/automation.js',
-  'scripts/persona.js',
   'scripts/secure-transfer.js',
   'scripts/session-copy-error.js',
   'scripts/windows-process-boundary.js',
@@ -212,7 +210,7 @@ test('currentAppName 按显式 profile、环境变量与缺省回退解析', () 
   assert.equal(automation.currentAppName('workbuddy-ai'), 'WorkDaddy AI');
   assert.equal(automation.currentAppName('unknown-profile'), PROFILES['workbuddy-cn'].appName);
   // 四个模块共用同一条解析规则，不能各抄一份。
-  for (const api of [persona, secureTransfer, boundary]) {
+  for (const api of [secureTransfer, boundary]) {
     assert.equal(api.currentAppName('codebuddy-intl'), 'CodeDaddy');
     assert.equal(api.currentAppName('codebuddy-cn'), 'CodeDaddy CN');
     assert.equal(api.currentAppName('unknown-profile'), PROFILES['workbuddy-cn'].appName);
@@ -221,7 +219,6 @@ test('currentAppName 按显式 profile、环境变量与缺省回退解析', () 
   process.env.WBSWITCH_PROFILE = 'codebuddy-intl';
   try {
     assert.equal(automation.currentAppName(), 'CodeDaddy', '未显式传 profile 时必须按 WBSWITCH_PROFILE 解析');
-    assert.equal(persona.currentAppName(), 'CodeDaddy');
   } finally {
     if (previous === undefined) delete process.env.WBSWITCH_PROFILE;
     else process.env.WBSWITCH_PROFILE = previous;

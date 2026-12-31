@@ -388,7 +388,7 @@ test('首次安装弹出统计告知 更新版本不再重复提示', async (t) 
     api(p) { calls.push(p); return Promise.resolve(p === '/api/telemetry-settings' ? settings : { ok: true }); },
     wbsConfirm(o) { confirms.push(o); },
   };
-  vm.runInNewContext(inject.slice(iStart, inject.indexOf('// 关于页匿名使用统计开关', iStart)) + '\nthis.show = showTelemetryNoticeOnce;', is);
+  vm.runInNewContext(inject.slice(iStart, inject.indexOf('// 设置中心匿名使用统计开关', iStart)) + '\nthis.show = showTelemetryNoticeOnce;', is);
   settings = { noticePending: false, enabled: true }; is.show(); await tick();
   assert.equal(confirms.length, 0, '老用户升级不弹');
   settings = { noticePending: true, enabled: true }; is.show(); await tick();

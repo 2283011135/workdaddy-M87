@@ -58,13 +58,14 @@ function makeSandbox(opts = {}) {
     setTimeout: (fn, ms) => later(timers, fn, ms), clearTimeout: (id) => timers.delete(id), setInterval: (fn, ms) => later(intervals, fn, ms), clearInterval: (id) => intervals.delete(id),
     requestAnimationFrame: (fn) => later(rafs, fn, 0), cancelAnimationFrame: (id) => rafs.delete(id), setBuildTimeout: (fn, ms) => later(timers, fn, ms), setBuildInterval: (fn, ms) => later(intervals, fn, ms),
     PROFILE_ID: 'test-profile', root: {}, esc: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'), escAttr: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/"/g, '&quot;'),
-    sessTr: (v) => i18n.tr(v, state.lang), toast: (message, isErr) => calls.toast.push({ message, isErr: !!isErr }), sessionsState: { list: opts.list || [], syncSettings: opts.syncSettings || {}, syncSettingsAt: 99, uid: 'u1' },
+    sessTr: (v) => i18n.tr(v, state.lang), wbsTranslateString: (v) => i18n.tr(v, state.lang), WBS_LANGUAGE: state.lang, toast: (message, isErr) => calls.toast.push({ message, isErr: !!isErr }), sessionsState: { list: opts.list || [], syncSettings: opts.syncSettings || {}, syncSettingsAt: 99, uid: 'u1' },
     renderSessions: () => { calls.renderSessions += 1; }, loadSyncSettings: () => { calls.loadSyncSettings += 1; return Promise.resolve({ ok: true }); }, api: (url) => { calls.api.push(String(url || '')); return Promise.resolve({ ok: true }); }, renderSyncSettings() {},
     loadSessions: () => { calls.loadSessions += 1; return Promise.resolve({ ok: true }); }, refreshSessionsSilently() {}, renderConnGraph: () => { calls.renderConnGraph += 1; },
     submitSessConnection(ctxObj, enabled, uids, reqOpts) { calls.submit.push({ ctx: Object.assign({}, ctxObj), enabled, uids: Array.isArray(uids) ? Array.from(uids) : uids, quiet: !!(reqOpts && reqOpts.quiet) }); return Promise.resolve(true); },
     syncSettingsAccounts: () => opts.accounts || [{ uid: 'a' }, { uid: 'b' }], syncSettingsFingerprint: () => opts.fingerprint || 'fp', syncDefaultTargetUids: () => (opts.defaultUids === undefined ? ['a', 'b'] : opts.defaultUids),
     resolveAccountLabel: (account, fallback) => fallback || String((account && account.uid) || ''), canonicalWorkspaceUI: (cwd) => String(cwd || ''), shortWs: (cwd) => String(cwd || ''),
     isTaskSessionRecordUI: () => false, isSharedPoolEnabledUI: () => !!state.readOnly, Path2D: function Path2D() { this.moveTo = () => {}; this.bezierCurveTo = () => {}; }, MutationObserver: undefined, ResizeObserver: undefined };
+  vm.runInNewContext(sliceBetween('  // 二级界面统一返回按钮', '  // 脱敏小眼睛'), sandbox, { filename: 'inject-sub-back.js' });
   vm.runInNewContext(sliceBetween('/* ---------- 连接图：一个大窗口', '    function wireSessPop() {'), sandbox, { filename: 'inject-conn-graph.js' });
   const real = {};
   ['renderConnGraph', 'paintConnEdges', 'connRefreshSelectionVisual', 'connBuildModel', 'connGraphDisconnectSelected', 'connGraphClick', 'connRenderSelBar', 'connPruneSelections', 'connGraphHitEdge'].forEach((name) => { real[name] = sandbox[name]; });

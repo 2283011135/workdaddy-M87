@@ -18,7 +18,7 @@
 //   - 单附件上限 100MB
 //   - 单仓库附件总量 1GB，发行版附件计入这部分
 //   - 一个版本的三平台 24 个资产合计约 0.9GB，余量太小，不适合全量镜像
-// 因此默认镜像 Windows 12 个加 macOS 4 个 dmg 再加说明文件（约 610MB），
+// 因此默认镜像 Windows 12 个（含可选 4 个 Delta 增量包）加 macOS 4 个 dmg 再加说明文件（约 610MB），
 // Linux 的 8 个 deb 默认只在 GitHub 发布；并默认只保留最新一个发行版，
 // 旧版本整条删除，配额与下载入口都不留垃圾。
 //
@@ -57,7 +57,7 @@ const UPLOAD_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 const PAGE_SIZE = 100;
 const CHECKSUM_ASSET = 'SHA256SUMS.txt';
-const MIRROR_NOTICE = 'Gitee 镜像提供 Windows 与 macOS 安装包、SHA256SUMS.txt 与 update-manifest.json。Linux 安装包请在 GitHub Releases 下载。';
+const MIRROR_NOTICE = 'Gitee 镜像提供 Windows 与 macOS 安装包（含可选的 Windows 增量包）、SHA256SUMS.txt 与 update-manifest.json。Linux 安装包请在 GitHub Releases 下载。';
 
 const SUPPORTED_PLATFORMS = ['windows', 'linux', 'macos'];
 
@@ -66,11 +66,12 @@ function escapeRegExp(text) {
 }
 
 // 资产名与发布矩阵一一对应：Windows 是 `*-Setup-<ver>.exe` / `*-Portable-<ver>.zip` /
-// `*-Runtime-<ver>.zip`，Linux 是 `*_<ver>_<arch>.deb`，macOS 是 `*-<ver>.dmg`。
+// `*-Runtime-<ver>.zip` / 可选的 `*-Delta-<ver>.zip`，Linux 是 `*_<ver>_<arch>.deb`，
+// macOS 是 `*-<ver>.dmg`。
 function assetMatchers(version) {
   const escaped = escapeRegExp(version);
   return {
-    windows: new RegExp('-(?:Setup|Portable|Runtime)-' + escaped + '\\.(?:exe|zip)$', 'i'),
+    windows: new RegExp('-(?:Setup|Portable|Runtime|Delta)-' + escaped + '\\.(?:exe|zip)$', 'i'),
     linux: new RegExp('_' + escaped + '_(?:amd64|arm64)\\.deb$', 'i'),
     macos: new RegExp('-' + escaped + '\\.dmg$', 'i'),
   };

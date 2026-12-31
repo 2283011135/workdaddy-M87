@@ -8,7 +8,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const daemon = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-const source = daemon.match(/function httpsGet\(url, timeoutMs\) \{[\s\S]*?\n\}/);
+const source = daemon.match(/function httpsGet\(url, timeoutMs(?:, options)?\) \{[\s\S]*?\n\}/);
 assert.ok(source, 'daemon 必须保留 httpsGet 实现');
 
 function harness() {

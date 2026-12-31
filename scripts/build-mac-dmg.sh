@@ -92,6 +92,11 @@ while IFS= read -r f; do
   [ -n "$f" ] || continue
   cp "scripts/$f" "$APP/Contents/Resources/scripts/$f"
 done <<< "$RUNTIME_FILES"
+# 独立应用原生窗口壳（Cocoa + WKWebView 双窗口悬浮机器人）：编译失败时脚本只提示并以 0 退出，
+# 启动器找不到 workdaddy-shell 会自动回退到 Chromium 应用窗口。
+if [ -f scripts/native-shell/build.sh ]; then
+  bash scripts/native-shell/build.sh "$APP/Contents/Resources/scripts/workdaddy-shell" || true
+fi
 # 官方 CodeBuddy CLI 插件目录（并非单文件清单）整目录复制，供安装脚本注册到 CLI。
 rm -rf "$APP/Contents/Resources/scripts/codebuddy-cli-plugin"
 cp -R scripts/codebuddy-cli-plugin "$APP/Contents/Resources/scripts/codebuddy-cli-plugin"

@@ -15,6 +15,7 @@ const { spawn } = require('child_process');
 const { getProfile, profileDataDir } = require('./profiles.js');
 const exitIntent = require('./daemon-exit.js');
 const { failUpdateAttempt, isUpdateAttemptActive } = require('./update-service.js');
+const { isMaintenanceActive } = require('./update-maintenance-lock.js');
 
 const PROFILE_ID = process.env.WBSWITCH_PROFILE || 'workbuddy-cn';
 const PROFILE = getProfile(PROFILE_ID);
@@ -171,8 +172,19 @@ function reconcileUpdateAttempt() {
   return false;
 }
 
+function exitForMaintenance(reason) {
+  log('更新维护锁生效 ' + reason + ' watchdog 退出并释放单实例端口');
+  removePidFile();
+  try { lockServer.close(); } catch (_) {}
+  process.exit(0);
+}
+
 function startDaemon() {
   if (stopping) return;
+  if (isMaintenanceActive(DATA_DIR, { profile: PROFILE.id })) {
+    exitForMaintenance('拒绝启动 daemon');
+    return;
+  }
   const args = ['--experimental-sqlite', DAEMON_FILE];
   log('启动 daemon: ' + process.execPath + ' ' + args.join(' '));
   child = spawn(process.execPath, args, { stdio: 'ignore', windowsHide: true, env: process.env });
@@ -241,6 +253,10 @@ lockServer.once('error', (error) => {
   throw error;
 });
 lockServer.listen({ host: '127.0.0.1', port: LOCK_PORT, exclusive: true }, () => {
+  if (isMaintenanceActive(DATA_DIR, { profile: PROFILE.id })) {
+    exitForMaintenance('跳过启动');
+    return;
+  }
   writePidFile();
   log('watchdog 已获取回环单实例锁 port=' + LOCK_PORT + ' pid=' + process.pid);
   const activeAttempt = reconcileUpdateAttempt();

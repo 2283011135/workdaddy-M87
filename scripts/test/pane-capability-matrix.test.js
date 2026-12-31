@@ -23,6 +23,7 @@ const THEME_SOURCE = extractRegion('function buildThemePane()', 'function buildE
 const ENHANCE_SOURCE = extractRegion('function buildEnhancePane()', 'function buildPcPane()');
 const PC_SOURCE = extractRegion('function buildPcPane()', 'function wirePcPane()');
 const ABOUT_SOURCE = extractRegion('function buildAboutPane()', 'function wireStorageUsage()');
+const SETTINGS_SOURCE = extractRegion('function settingsCenterMarkup()', 'function setupCreditSummary()');
 
 function capsFor(id, overrides) {
   const profile = PROFILES[id];
@@ -50,10 +51,17 @@ function renderPcPane(caps, platform) {
 }
 function renderAboutPane(caps, platform) {
   const sandbox = { CAPS: caps, WDD_STANDALONE: false, WBS_BRAND: caps.appName || 'WorkDaddy', WBS_PLATFORM: platform || 'win32', WBS_VERSION: '1.2.34', WBS_LANGUAGE: 'zh', hiddenToolsUnlocked: false,
-    aboutPane: { dataset: {}, innerHTML: '', querySelector: () => null }, esc: String, escAttr: String, api: () => Promise.resolve({ ok: false }), setLanguage() {}, toast() {}, root: {}, resumePendingUpdateCheck() {}, wireClientLaunchSettings() {}, wireStorageUsage() {}, wireUsageAnalyticsSetting() {}, acRenderMonitorLogModal() {}, checkForUpdate() {} };
+    aboutPane: { dataset: {}, innerHTML: '', querySelector: () => null }, esc: String, escAttr: String, api: () => Promise.resolve({ ok: false }), setLanguage() {}, toast() {}, root: {}, resumePendingUpdateCheck() {}, hydrateUpdateAboutPane() {}, wireClientLaunchSettings() {}, wireStorageUsage() {}, wireUsageAnalyticsSetting() {}, acRenderMonitorLogModal() {}, checkForUpdate() {} };
   vm.createContext(sandbox);
   vm.runInContext(ABOUT_SOURCE + '\nbuildAboutPane();', sandbox);
   return sandbox.aboutPane.innerHTML;
+}
+
+function renderSettingsCenter(caps, platform) {
+  const sandbox = { CAPS: caps, WBS_PLATFORM: platform || 'win32', WBS_BRAND: caps.appName || 'WorkDaddy', esc: String, wbsSubBackButton: () => '<button data-order-close></button>' };
+  vm.createContext(sandbox);
+  vm.runInContext(SETTINGS_SOURCE + '\nsettingsCenterMarkup();', sandbox);
+  return sandbox.settingsCenterMarkup();
 }
 
 function hasSelector(html, selector) {
@@ -76,12 +84,14 @@ const EXPECTATIONS = [
   ['enhance', '#wbs-no-disturb-card', PRODUCTS], ['enhance', '#wbs-ac-card', PRODUCTS], ['enhance', '#wbs-sess-stash', PRODUCTS], ['enhance', '#wbs-sess-phrase', PRODUCTS], ['enhance', '#wbs-devtools-card', PRODUCTS],
   ['pc', '#wbs-storage-card', PRODUCTS], ['pc', '#wbs-storage-refresh', PRODUCTS], ['pc', '#wbs-storage-total', PRODUCTS], ['pc', '#wbs-storage-breakdown', PRODUCTS], ['pc', '#wbs-storage-bar', PRODUCTS],
   ['pc', '#wbs-storage-cleanrows', PRODUCTS], ['pc', '#wbs-storage-row-temp', PRODUCTS], ['pc', '#wbs-storage-row-logs', PRODUCTS], ['pc', '#wbs-storage-row-backups', PRODUCTS], ['pc', '#wbs-storage-client-data', PRODUCTS], ['pc', '#wbs-storage-goto-sessions', PRODUCTS],
-  ['about', '#wbs-software-rendering', ['workbuddy-ai'], 'softwareRendering', 'win32'], ['about', '.wbs-rendering-card', ['workbuddy-ai'], 'softwareRendering', 'win32'],
-  ['about', '#wbs-background-throttling', PRODUCTS, null, 'win32'], ['about', '#wbs-update-check-card', PRODUCTS, null, 'win32'], ['about', '.wbs-language-card', PRODUCTS, null, 'win32'], ['about', '#wbs-usage-analytics', PRODUCTS, null, 'win32'],
-  ['about', '#wbs-software-rendering', [], null, 'darwin'], ['about', '#wbs-background-throttling', [], null, 'darwin'], ['about', '#wbs-storage-card', [], null, 'win32'],
+  ['about', '#wbs-update-check-card', PRODUCTS, null, 'win32'], ['about', '#wbs-software-rendering', [], null, 'win32'], ['about', '#wbs-background-throttling', [], null, 'win32'], ['about', '#wbs-usage-analytics', [], null, 'win32'], ['about', '.wbs-lang-seg', [], null, 'win32'],
+  ['about', '#wbs-storage-card', [], null, 'win32'],
+  ['settings', '.wbs-settings-center', PRODUCTS], ['settings', '.wbs-lang-seg', PRODUCTS], ['settings', '#wbs-usage-analytics', PRODUCTS],
+  ['settings', '#wbs-software-rendering', ['workbuddy-ai'], 'softwareRendering', 'win32'], ['settings', '#wbs-software-rendering', [], null, 'darwin'],
+  ['settings', '#wbs-background-throttling', PRODUCTS, null, 'win32'], ['settings', '#wbs-background-throttling', [], null, 'darwin'],
 ];
 
-const PANES = { theme: renderThemePane, enhance: renderEnhancePane, pc: renderPcPane, about: renderAboutPane };
+const PANES = { theme: renderThemePane, enhance: renderEnhancePane, pc: renderPcPane, about: renderAboutPane, settings: renderSettingsCenter };
 function renderPane(pane, productId, platform) {
   const render = PANES[pane];
   assert.ok(render, `未登记 pane: ${pane}`);
@@ -224,7 +234,7 @@ test('立即休眠已下线，会话结束后自动睡眠不依赖运行中会�
   assert.equal(/method:\s*'POST'/.test(body), false);
   assert.ok(body.includes("api('/api/sleep-mode')") && body.includes('已自动睡眠 当前为允许电脑睡眠') && body.includes('本次未主动睡眠'));
   const wireStart = injectSource.indexOf('function wireStorageUsage() {');
-  const wireEnd = injectSource.indexOf('function wireClientLaunchSettings() {', wireStart);
+  const wireEnd = injectSource.indexOf('function wireClientLaunchSettings(scope) {', wireStart);
   const wire = injectSource.slice(wireStart, wireEnd);
   assert.ok(wire.includes('openStorageConfirm(row.kind, r.clean)') && wire.includes('function openStorageConfirm(kind, button)'));
   for (const copy of ['仅清理 7 天未修改的临时项目 保留近期文件和更新缓存', '仅清理旧轮转日志和过期更新日志', '保留待恢复的备份和最近一份同步备份 其余已结束或超过 30 天的旧备份会被清理']) assert.ok(wire.includes(copy));

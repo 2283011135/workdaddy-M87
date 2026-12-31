@@ -1,5 +1,5 @@
 'use strict';
-// 积分历史同步：365 天范围、任意日期区间、按月分块拉取、缓存命中与上一周期汇总。
+// 积分历史同步：3650 天范围、任意日期区间、按月分块拉取、缓存命中与上一周期汇总。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -13,23 +13,25 @@ function tempDir(t) {
   return dir;
 }
 
-test('积分历史支持 365 天与任意自然日区间 超出范围被拒绝', () => {
+test('积分历史支持超过一年的任意自然日区间 超出 3650 天被拒绝', () => {
   const now = new Date(2026, 11, 28, 10, 0, 0);
   const year = historyRange(365, now);
-  assert.equal(MAX_HISTORY_DAYS, 365);
+  assert.equal(MAX_HISTORY_DAYS, 3650);
   assert.equal(year.days, 365);
   assert.equal(year.to, '2026-12-28');
   assert.equal(year.from, '2025-12-29');
-  assert.equal(historyRange(400, now).days, 365, '超过 365 天按 365 天截断');
+  assert.equal(historyRange(400, now).days, 400, '超过一年不再按 365 天截断');
   const fullNow = new Date(2027, 0, 2, 10, 0, 0);
   const range = rangeFromDates('2026-01-01', '2026-12-31', fullNow);
   assert.equal(range.from, '2026-01-01');
   assert.equal(range.to, '2026-12-31');
   assert.equal(range.days, 365);
+  const multiYear = rangeFromDates('2023-01-01', '2026-12-28', now);
+  assert.equal(multiYear.days, 1458, '跨年区间完整保留');
   const partial = rangeFromDates('2026-01-01', '2026-12-31', now);
   assert.equal(partial.to, '2026-12-28', '结束日期超过当前时刻时截到今天');
   assert.throws(() => rangeFromDates('2026-01-01', '2026-02-30', now), /用量日期范围无效/);
-  assert.throws(() => rangeFromDates('2025-01-01', '2026-12-31', now), /不能超过 365 天/);
+  assert.throws(() => rangeFromDates('2010-01-01', '2026-12-28', now), /不能超过 3650 天/);
   assert.throws(() => historyRange(0, now), /用量日期范围无效/);
 });
 
@@ -121,4 +123,30 @@ test('近 365 天查询按 31 天分块 不触发官方分页上限', async (t) 
   assert.equal(calls.length, Math.ceil(365 / 31));
   assert.equal(sync.status().daily.length, 365);
   assert.ok(calls.every((call) => call.end - call.start <= 31 * 86400000));
+});
+
+test('官方对超出保留期的历史返回空列表时 不把已缓存的真实消耗改写成 0', async (t) => {
+  const dir = tempDir(t);
+  const cacheFile = path.join(dir, 'credit-cache.json');
+  const now = new Date(2026, 11, 28, 10, 0, 0);
+  fs.writeFileSync(cacheFile, JSON.stringify({ version: 2, daily: [
+    { uid: 'u1', date: '2026-12-20', used: 12.5, count: 3, models: {}, queriedAt: 1, final: false },
+  ] }));
+  const sync = createCreditHistorySync({
+    cacheFile,
+    now: () => now,
+    getAccessToken: async () => 'token',
+    apiHost: 'https://api.example.test',
+    fetchUsage: async () => ({ records: [] }),
+  });
+  sync.start({ accounts: [{ uid: 'u1', nickname: '主账号' }], from: '2026-12-20', to: '2026-12-28' });
+  await sync.wait();
+  const row = sync.status().daily.find(item => item.date === '2026-12-20');
+  assert.equal(row.used, 12.5, '历史非零消耗不被空账单清零');
+  assert.equal(row.count, 3);
+  const persisted = JSON.parse(fs.readFileSync(cacheFile, 'utf8')).daily.find(item => item.date === '2026-12-20');
+  assert.equal(persisted.final, true, '超保留期日期标记已查完 避免每次全部周期重复拉取');
+  sync.start({ accounts: [{ uid: 'u1', nickname: '主账号' }], from: '2026-12-20', to: '2026-12-28' });
+  await sync.wait();
+  assert.equal(sync.status().cacheHit, true, '再次查询直接命中缓存');
 });

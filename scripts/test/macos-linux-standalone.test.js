@@ -5,6 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -61,4 +62,59 @@ test('macOS 与 Linux 同样以独立应用窗口启动 不再依赖调试端口
   assert.ok(desktop.includes('StartupWMClass=$wm') && desktop.includes('workdaddy-workbuddy-cn'), 'Linux 桌面快捷方式需声明窗口 WM_CLASS');
   const workflow = fs.readFileSync(path.join(ROOT, '..', '.github', 'workflows', 'release-windows.yml'), 'utf8');
   assert.ok(workflow.includes('缺少 standalone-window.js') && workflow.includes('缺少窗口图标'), 'macOS 发布校验需覆盖独立窗口模块与图标');
+});
+
+test('macOS 与 Linux 独立应用优先启动原生窗口壳 缺失或失败时回退浏览器应用窗口', () => {
+  const read = (name) => fs.readFileSync(path.join(ROOT, name), 'utf8');
+  const win = require('../standalone-window.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wdd-native-shell-'));
+  try {
+    const fakeShell = path.join(tmp, 'workdaddy-shell');
+    fs.writeFileSync(fakeShell, '#!/bin/sh\nexit 0\n');
+    try { fs.chmodSync(fakeShell, 0o755); } catch (_) {}
+    // 仅 macOS 与 Linux 使用原生壳，Windows 继续由 windows-native 启动器负责
+    assert.equal(win.findNativeShell({ platform: 'win32', nativeShellPath: fakeShell }), '');
+    assert.equal(win.findNativeShell({ platform: 'darwin', nativeShellPath: fakeShell }), fakeShell);
+    assert.equal(win.findNativeShell({ platform: 'linux', nativeShellPath: fakeShell }), fakeShell);
+    assert.equal(win.findNativeShell({ platform: 'darwin', nativeShellPath: path.join(tmp, 'missing') }), '', '原生壳缺失时回退 Chromium 应用窗口');
+    const args = win.buildNativeShellArgs({ profileId: 'codebuddy-cn', dataDir: '/tmp/wdd-data', port: 47834, iconPath: '/tmp/WorkDaddy.ico' });
+    assert.deepEqual(args, ['--profile', 'codebuddy-cn', '--data-dir', '/tmp/wdd-data', '--port', '47834', '--icon', '/tmp/WorkDaddy.ico']);
+    const dry = win.openStandaloneWindow({ port: 47832, dataDir: tmp, profileId: 'workbuddy-ai', platform: 'darwin', nativeShellPath: fakeShell, dryRun: true, iconPath: '' });
+    assert.equal(dry.ok, true);
+    assert.equal(dry.native, true);
+    assert.equal(dry.executable, fakeShell);
+    assert.ok(dry.args.includes('--profile') && dry.args.includes('workbuddy-ai'));
+    assert.ok(dry.url.includes('http://127.0.0.1:47832/panel?window=1'));
+    // 原生壳源码与共享状态机存在，页面桥接与 Windows 保持同名绑定
+    const shellDir = path.join(ROOT, 'native-shell');
+    for (const name of ['go.mod', 'main.go', 'shell.go', 'bridge.go', 'shell_test.go', 'shell_darwin.go', 'platform_darwin.m', 'shell_linux.go', 'platform_linux.c', 'build.sh']) {
+      assert.ok(fs.existsSync(path.join(shellDir, name)), `缺少原生壳文件 ${name}`);
+    }
+    const core = fs.readFileSync(path.join(shellDir, 'shell.go'), 'utf8');
+    for (const marker of ['PanelRectForRobot', 'RobotPosition', 'RobotAnchorFromWindow', 'RobotDockedRect', 'OwnerProfile', 'wddWindowAction']) {
+      if (marker === 'wddWindowAction') continue;
+      assert.ok(core.includes(marker), `原生壳共享逻辑缺少 ${marker}`);
+    }
+    const bridge = fs.readFileSync(path.join(shellDir, 'bridge.go'), 'utf8');
+    for (const marker of ['wddWindowAction', 'wddSetRobotAutoDock', 'wddSetRobotStyle', 'wddRobotState', 'wddRobotPointerDown']) {
+      assert.ok(bridge.includes(marker), `页面桥接缺少 ${marker}`);
+    }
+    // 打包脚本编译原生壳（失败时回退），CI 提供 Go 与 Linux GTK/WebKit 开发包
+    const mac = read('build-mac-dmg.sh');
+    const deb = read('build-linux-deb.sh');
+    assert.ok(mac.includes('native-shell/build.sh') && mac.includes('scripts/workdaddy-shell'), 'macOS 打包需编译原生窗口壳');
+    assert.ok(deb.includes('native-shell/build.sh') && deb.includes('COMMON_SCRIPTS/workdaddy-shell'), 'Linux 打包需编译原生窗口壳');
+    const workflow = fs.readFileSync(path.join(ROOT, '..', '.github', 'workflows', 'release-windows.yml'), 'utf8');
+    assert.ok(workflow.includes('libgtk-3-dev') && workflow.includes('libwebkit2gtk-4.1-dev'), 'Linux 构建需安装 GTK/WebKit 开发包');
+    assert.match(deb, /SHELL_RECOMMENDS="libgtk-3-0"/, '原生壳运行库只能声明为 Recommends，缺库时回退浏览器窗口');
+    assert.doesNotMatch(deb, /SHELL_RUNTIME_DEPS/, '原生壳运行库不能写成 Depends，否则 dpkg -i 覆盖更新会因缺库失败');
+    assert.match(deb, /Recommends: \$SHELL_RECOMMENDS/, 'deb control 必须写入 Recommends 字段');
+    assert.match(workflow, /apt-get install -y -qq "\$PWD\/artifacts\/WorkDaddy-CN_\$\{VERSION\}_amd64\.deb"/, 'Linux 冒烟必须走 apt 安装本地 deb 解析依赖');
+    const linuxApply = read('apply-update-linux.sh');
+    assert.match(linuxApply, /DEBIAN_FRONTEND=noninteractive "\$apt_bin" install -y "\$stage\/package\.deb"/, 'Linux 自动更新需优先 apt 安装以补齐依赖');
+    assert.match(linuxApply, /"\$dpkg_bin" -i "\$stage\/package\.deb"/, 'apt 不可用或失败时需回退 dpkg 覆盖安装');
+    assert.ok((workflow.match(/Setup Go for native shell/g) || []).length >= 2, 'macOS 与 Linux 构建任务需安装 Go');
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) {}
+  }
 });

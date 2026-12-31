@@ -126,6 +126,23 @@ elif [ -f scripts/WorkDaddy-1.2.23.ico ]; then
 fi
 cp scripts/assets/workdaddy-icon-foreground.png \
   "$COMMON/usr/share/icons/hicolor/1024x1024/apps/workdaddy.png"
+# 独立应用原生窗口壳（GTK3 + WebKit2GTK 双窗口悬浮机器人）：仅在构建机架构与目标一致且装有开发包时编译，
+# 其余情况跳过，启动器找不到 workdaddy-shell 会自动回退到 Chromium 应用窗口。
+if [ "$CAN_RUN_BUNDLED" = 1 ] && [ -f scripts/native-shell/build.sh ]; then
+  WDD_SHELL_GOARCH="$DEB_ARCH" bash scripts/native-shell/build.sh "$COMMON_SCRIPTS/workdaddy-shell" || true
+fi
+# 原生壳动态链接 GTK3 与 WebKit2GTK：只在编译出二进制时声明为 Recommends。
+# 不能写成 Depends：缺库时原生壳会启动失败并回退浏览器窗口，写成硬依赖会让
+# dpkg -i 覆盖安装（Linux 自动更新）因依赖未满足直接失败，或被旧发行版挡在门外。
+SHELL_RECOMMENDS=""
+if [ -f "$COMMON_SCRIPTS/workdaddy-shell" ]; then
+  SHELL_RECOMMENDS="libgtk-3-0"
+  if pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
+    SHELL_RECOMMENDS="$SHELL_RECOMMENDS, libwebkit2gtk-4.1-0"
+  elif pkg-config --exists webkit2gtk-4.0 2>/dev/null; then
+    SHELL_RECOMMENDS="$SHELL_RECOMMENDS, libwebkit2gtk-4.0-0"
+  fi
+fi
 chmod 755 "$COMMON_SCRIPTS/"*-linux.sh
 
 BUILD_NODE="$COMMON_SCRIPTS/runtime/node/node"
@@ -214,6 +231,11 @@ Provides: $old_list
 "
   fi
 
+  local recommends_line=""
+  if [ -n "$SHELL_RECOMMENDS" ]; then
+    recommends_line="Recommends: $SHELL_RECOMMENDS
+"
+  fi
   cat > "$stage/DEBIAN/control" <<EOF
 Package: $package_name
 Version: $VERSION
@@ -222,7 +244,7 @@ Priority: optional
 Architecture: $DEB_ARCH
 Maintainer: WorkDaddy Maintainers <2283011135@users.noreply.github.com>
 Depends: libc6 (>= 2.28), libstdc++6, bash, curl, ca-certificates, procps, util-linux, xdg-utils, zenity
-${control_extra}Description: $display_name standalone desktop panel for WorkBuddy
+${recommends_line}${control_extra}Description: $display_name standalone desktop panel for WorkBuddy
  Standalone desktop window for the separately installed $display_name client.
 EOF
 

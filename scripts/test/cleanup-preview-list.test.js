@@ -70,62 +70,6 @@ test('不支持的平台或目标不扫描目录', async (t) => {
     assert.equal(data.cleanableItems, undefined);
   }
 });
-function cleanupEmptyHarness(options = {}) {
-  const calls = { api: [], toasts: [], confirms: [] };
-  const button = makeElement();
-  button.textContent = '清理空壳会话';
-  const select = makeElement();
-  select.value = 'off';
-  const sandbox = {
-    cleanEmptyButton: button, retentionSelect: select, retentionBusy: false,
-    retentionIsCodeDaddy: options.codeDaddy === true,
-    automationState: { retentionValue: options.retentionValue || 'off' },
-    wbsCleanupTr: (value) => value,
-    api(url, opts) {
-      const body = opts && opts.body ? JSON.parse(opts.body) : null;
-      calls.api.push({ url, body });
-      if (options.fail) return Promise.reject(new Error('网络断开'));
-      if (url === '/api/automations/session-retention') return Promise.resolve(body && body.preview ? options.retentionPreview || {} : options.retentionConfirm || { ok: true });
-      if (body && body.preview) return Promise.resolve(options.preview || {});
-      return Promise.resolve(options.confirm || { deleted: 2 });
-    },
-    toast(msg, isError) { calls.toasts.push({ msg, isError }); }, root: {},
-    previewEnsureAccounts: accounts, previewAccountLabel: accountLabel, wbsFormatListTime: listTime,
-    wbsConfirm: (opts) => calls.confirms.push(opts), refreshSessionsSilently() {}, ...BUILTINS,
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(sliceInject('function applyRetentionState() {', "if (retentionSelect) retentionSelect.addEventListener('change', saveAutomationRetention);"), sandbox, { filename: 'inject-cleanup-empty.js' });
-  return { sandbox, calls };
-}
-
-test('空壳会话清理先预览再确认，空清单或失败不弹确认', async () => {
-  const h = cleanupEmptyHarness({
-    preview: { items: [{ id: 's1', userId: 'U1', createdAt: 1764554400000 }], total: 12, hasMore: true },
-    confirm: { deleted: 3 },
-  });
-  h.sandbox.cleanupEmptySessions();
-  await flush();
-  assert.deepEqual(h.calls.api[0], { url: '/api/sessions/cleanup-empty', body: { preview: true } });
-  const confirm = h.calls.confirms[0];
-  assert.equal(confirm.title, '清理空壳会话');
-  assert.ok(confirm.lines[0].includes('回收站 7 天后永久删除') && confirm.lines.includes('将清理 12 个空壳会话'));
-  assert.equal(confirm.listMore, '仅列出前 1 个 共 12 个');
-  assert.match(confirm.list[0].sub, /所属账号 甲 创建于 2026\/12\/01 10:00/);
-  assert.equal(h.calls.api.length, 1);
-  confirm.onConfirm();
-  await flush();
-  assert.deepEqual(h.calls.api[1], { url: '/api/sessions/cleanup-empty', body: { confirm: true } });
-  assert.equal(h.calls.toasts[0].msg, '已清理 3 个空壳会话');
-  const code = cleanupEmptyHarness({ codeDaddy: true, preview: { items: [{ id: 's1', userId: 'U1', createdAt: 1764554400000 }], total: 1, hasMore: true } });
-  code.sandbox.cleanupEmptySessions(); await flush();
-  assert.ok(code.calls.confirms[0].lines[0].includes('删除后无法恢复')); assert.equal(code.calls.confirms[0].listMore, '本批之后还有更多空壳会话');
-  const empty = cleanupEmptyHarness({ preview: { items: [], total: 0 } });
-  empty.sandbox.cleanupEmptySessions(); await flush();
-  assert.equal(empty.calls.confirms.length, 0); assert.equal(empty.calls.toasts[0].msg, '没有可清理的空壳会话');
-  const failed = cleanupEmptyHarness({ fail: true });
-  failed.sandbox.cleanupEmptySessions(); await flush();
-  assert.equal(failed.calls.confirms.length, 0); assert.equal(failed.calls.toasts[0].isError, true);
-});
 function pruneHarness(options = {}) {
   const calls = { api: [], toasts: [], confirms: [], loaded: 0, rendered: [] };
   const mask = makeElement();

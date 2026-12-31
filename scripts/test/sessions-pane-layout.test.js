@@ -302,3 +302,13 @@ test('同步档位切换与目标账号应用都走二次确认', () => {
   const disconnect = sliceSource('    function disconnectSessPop() {', '    function submitSessConnection(', 'disconnectSessPop');
   assert.match(disconnect, /confirmSessRisk\(\{/);
 });
+
+test('会话页不向用户展示会话来源与云端会话入口', () => {
+  const bar = sliceSource('class="wbs-sess-filters"', 'id="wbs-sess-linkbar"', 'filters');
+  for (const id of ['wbs-sess-account-select', 'wbs-sess-range-select', 'wbs-sess-size-select']) assert.match(bar, new RegExp('id="' + id + '"'));
+  for (const token of ['会话来源', 'wbs-sess-cloud', 'data-cloud-view', '云端会话读取失败', '/api/cloud-sessions']) {
+    assert.ok(!injectSource.includes(token), `会话页不再展示 ${token}`);
+  }
+  const css = fs.readFileSync(path.join(__dirname, '..', 'daddy-ui.css'), 'utf8');
+  assert.ok(!css.includes('wbs-sess-cloud'), '会话页不再保留云端会话分区样式');
+});

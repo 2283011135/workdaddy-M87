@@ -35,6 +35,8 @@ const {
   DEFAULT_REPO,
   DEFAULT_PLATFORMS,
   DEFAULT_MAX_BYTES,
+  HARD_ATTACH_LIMIT_BYTES,
+  SINGLE_ASSET_LIMIT_BYTES,
   CHECKSUM_ASSET,
   selectAssets,
   parsePlatforms,
@@ -46,8 +48,10 @@ const {
   redact,
 } = require('./gitee-release-sync.js');
 const { releaseVersion, compareVersions } = require('./update-service.js');
+const { BUILD_PRODUCTS } = require('./profiles.js');
 const { checkBuildMatrix } = require('./check-build-matrix.js');
-const { MANIFEST_ASSET, buildUpdateManifest } = require('./update-manifest.js');
+const { MANIFEST_ASSET, PRODUCT_IDS, VERSION_PATTERN, buildUpdateManifest, deltaSlotName } = require('./update-manifest.js');
+const { selectPreviousRelease, runDeltaBuild } = require('./build-win-delta.js');
 
 const ROOT = path.join(__dirname, '..');
 const GITHUB_REPO = 'M87shaonv/workdaddy-M87';
@@ -168,9 +172,156 @@ async function fetchGithubRelease({ repo = GITHUB_REPO, tag, fetchImpl = fetch, 
   return json;
 }
 
+// 判断 GitHub Release 是否带齐 4 个 Delta 资产（只有 Windows 平台、按构建矩阵前缀推导）。
+function releaseDeltaNames(release, version, platforms) {
+  const platformList = parsePlatforms(Array.isArray(platforms) ? platforms.join(',') : platforms);
+  if (!platformList.includes('windows')) return [];
+  const assets = Array.isArray(release && release.assets) ? release.assets.filter((asset) => asset && asset.name) : [];
+  const byName = new Set(assets.map((asset) => asset.name));
+  const expected = PRODUCT_IDS
+    .map((id) => BUILD_PRODUCTS[id] && BUILD_PRODUCTS[id].assetPrefix)
+    .filter(Boolean)
+    .map((prefix) => deltaSlotName(prefix, version));
+  const present = expected.filter((name) => byName.has(name)).sort();
+  if (present.length !== 0 && present.length !== 4) {
+    throw new Error('GitHub Release delta 资产必须为 0 或 4 个，实际 ' + present.length + ' 个');
+  }
+  return present;
+}
+
+// 从 GitHub Release 的 update-manifest.json 读取 delta.from（Gitee 清单重建时保留）。
+async function resolveGithubDeltaFrom({ release, version, fetchImpl = fetch, env = process.env, log = () => {} }) {
+  const assets = Array.isArray(release && release.assets) ? release.assets : [];
+  const manifestAsset = assets.find((asset) => asset && asset.name === MANIFEST_ASSET);
+  const url = manifestAsset && (manifestAsset.browser_download_url || manifestAsset.url);
+  if (!url) return '';
+  try {
+    const headers = githubHeaders(env);
+    headers.Accept = 'application/octet-stream';
+    const response = await fetchImpl(url, { headers, signal: AbortSignal.timeout(30000) });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const manifest = JSON.parse(await response.text());
+    const froms = new Set();
+    for (const id of PRODUCT_IDS) {
+      const product = manifest && manifest.products && manifest.products[id];
+      const delta = product && product.windows && product.windows.delta;
+      if (delta && typeof delta.from === 'string') froms.add(delta.from.trim());
+    }
+    if (froms.size !== 1) return '';
+    const from = Array.from(froms)[0];
+    if (!VERSION_PATTERN.test(from) || compareVersions(from, version) >= 0) return '';
+    return from;
+  } catch (error) {
+    if (log) log('[gitee] 无法读取 GitHub 清单的 delta.from，按无 delta 处理: ' + (error && error.message ? error.message : String(error)));
+    return '';
+  }
+}
+
+// 读取 GitHub Release 列表（本地重建发布时选择上一版 Runtime 基线）。
+async function fetchGithubReleases({ repo = GITHUB_REPO, fetchImpl = fetch, env = process.env } = {}) {
+  const url = 'https://api.github.com/repos/' + repo + '/releases?per_page=100';
+  const response = await fetchImpl(url, {
+    headers: githubHeaders(env),
+    signal: AbortSignal.timeout(30000),
+  });
+  const text = await response.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch (_) { json = null; }
+  if (!response.ok || !Array.isArray(json)) {
+    const message = json && json.message ? ': ' + json.message : '';
+    throw new Error('读取 GitHub Release 列表失败，HTTP ' + response.status + message);
+  }
+  return json;
+}
+
+function findCurrentRuntimeDir(assetDirs, version) {
+  const prefixes = PRODUCT_IDS
+    .map((id) => BUILD_PRODUCTS[id] && BUILD_PRODUCTS[id].assetPrefix)
+    .filter(Boolean);
+  for (const dir of assetDirs) {
+    const complete = prefixes.every((prefix) => {
+      try { return fs.statSync(path.join(dir, prefix + '-Runtime-' + version + '.zip')).size > 0; } catch (_) { return false; }
+    });
+    if (complete) return dir;
+  }
+  return '';
+}
+
+async function preparePreviousRuntimes({ version, cacheDir, fetchImpl = fetch, env = process.env, repo = GITHUB_REPO, log = () => {} }) {
+  const releases = await fetchGithubReleases({ repo, fetchImpl, env });
+  const picked = selectPreviousRelease(releases, { version });
+  if (!picked) return null;
+  const previousDir = path.join(cacheDir, 'previous-runtime', picked.version);
+  const ids = Object.keys(picked.runtimeAssets);
+  const isComplete = () => ids.length === PRODUCT_IDS.length && ids.every((id) => {
+    try { return fs.statSync(path.join(previousDir, picked.runtimeAssets[id].name)).size > 0; } catch (_) { return false; }
+  });
+  if (isComplete()) return { version: picked.version, tag: picked.tag, previousDir };
+  fs.mkdirSync(previousDir, { recursive: true });
+  for (const id of ids) {
+    const info = picked.runtimeAssets[id];
+    if (!info || !info.url) return null;
+    const dest = path.join(previousDir, info.name);
+    try {
+      const existing = fs.statSync(dest);
+      if (existing.size > 0 && (!info.size || existing.size === info.size)) continue;
+    } catch (_) {}
+    await downloadToFile(info.url, dest, fetchImpl, { expectedSize: info.size, name: info.name, log });
+    const stat = fs.statSync(dest);
+    if (info.size && stat.size !== info.size) {
+      fs.rmSync(dest, { force: true });
+      throw new Error('上一版 Runtime 体积不符: ' + info.name);
+    }
+    const digestMatch = String(info.digest || '').match(/^sha256:([a-f0-9]{64})$/i);
+    if (digestMatch && (await sha256File(dest)) !== digestMatch[1].toLowerCase()) {
+      fs.rmSync(dest, { force: true });
+      throw new Error('上一版 Runtime 摘要不符: ' + info.name);
+    }
+  }
+  if (!isComplete()) return null;
+  return { version: picked.version, tag: picked.tag, previousDir };
+}
+
+// 本地重新构建的 Windows 包与 GitHub 字节不同：用 Gitee 侧的上一版 Runtime 基线
+// （拿不到则用 GitHub 上一版的 Runtime 资产）重新生成 delta；拿不到基线就跳过。
+async function generateLocalDeltaForPublish({ version, platforms, assetDirs, cacheDir, log = () => {}, fetchImpl = fetch, env = process.env, repo = GITHUB_REPO }) {
+  const platformList = parsePlatforms(Array.isArray(platforms) ? platforms.join(',') : platforms);
+  if (!platformList.includes('windows')) return { generated: false, reason: 'windows-not-in-platforms' };
+  const currentDir = findCurrentRuntimeDir(assetDirs, version);
+  if (!currentDir) return { generated: false, reason: 'missing-current-runtime' };
+  let previous = null;
+  try {
+    previous = await preparePreviousRuntimes({ version, cacheDir, fetchImpl, env, repo, log });
+  } catch (error) {
+    log('[gitee] 读取上一版 Runtime 失败，跳过本地增量包: ' + (error && error.message ? error.message : String(error)));
+    return { generated: false, reason: 'previous-unavailable' };
+  }
+  if (!previous) return { generated: false, reason: 'no-previous-release' };
+  try {
+    const result = runDeltaBuild({
+      version,
+      from: previous.version,
+      currentDir,
+      previousDir: previous.previousDir,
+      outDir: currentDir,
+    });
+    if (!result.generated) {
+      log('[gitee] 本地增量包跳过: ' + result.reason);
+      return result;
+    }
+    log('[gitee] 已生成本地增量包（from ' + previous.version + '）');
+    return result;
+  } catch (error) {
+    log('[gitee] 本地增量包生成失败，跳过: ' + (error && error.message ? error.message : String(error)));
+    return { generated: false, reason: 'build-failed' };
+  }
+}
+
 // 以构建矩阵为准列出该版本应上 Gitee 的安装包，再核对 GitHub Release 是否齐全。
 // 不能只从 Release 现有资产反推期望列表：少传了一个包时反推集合也会跟着缩小。
-function planGiteeAssets({ release, version, platforms, tag = 'v' + version }) {
+// delta 资产（4 个）在生成清单与上传之前做 0/4 与容量预算判断：超预算丢弃全部 delta，
+// 清单不写 delta 槽位，绝不阻断基础同步。
+function planGiteeAssets({ release, version, platforms, tag = 'v' + version, maxBytes, includeDelta = true, deltaFrom = '', deltaSizes } = {}) {
   if (!release || typeof release !== 'object') throw new Error('GitHub Release 数据为空');
   if (release.draft) {
     throw new Error('GitHub Release ' + tag + ' 仍是草稿，等 CI 发布完成后再上传 Gitee');
@@ -180,23 +331,68 @@ function planGiteeAssets({ release, version, platforms, tag = 'v' + version }) {
     throw new Error('版本 ' + version + ' 未通过构建矩阵校验: ' + (matrix.errors || []).join('；'));
   }
   const selected = selectAssets(matrix.allAssets, { version, platforms });
-  const names = selected.uploads
+  const baseNames = selected.uploads
     .filter((name) => name !== CHECKSUM_ASSET && name !== MANIFEST_ASSET)
     .sort();
-  if (!names.length) throw new Error('构建矩阵没有匹配的平台资产: ' + platforms);
+  if (!baseNames.length) throw new Error('构建矩阵没有匹配的平台资产: ' + platforms);
   const assets = Array.isArray(release.assets) ? release.assets.filter((asset) => asset && asset.name) : [];
   const assetsByName = new Map(assets.map((asset) => [asset.name, asset]));
   // GitHub Release 必须同时带校验文件与更新清单（清单由 Gitee 按实际上传文件重新生成，
   // 这里只核对 GitHub 侧产物齐全，确保发布链路完整）。
-  const expected = names.concat(CHECKSUM_ASSET, MANIFEST_ASSET);
+  const expected = baseNames.concat(CHECKSUM_ASSET, MANIFEST_ASSET);
   const missing = expected.filter((name) => !assetsByName.has(name));
   if (missing.length) {
     throw new Error('GitHub Release ' + tag + ' 资产不完整，缺少: ' + missing.slice(0, 8).join(', ') +
       (missing.length > 8 ? ' 等 ' + missing.length + ' 个' : ''));
   }
+  const sizeFromAsset = (name) => Number((assetsByName.get(name) || {}).size) || 0;
+  const deltaSizeOf = (name) => {
+    if (deltaSizes && Object.prototype.hasOwnProperty.call(deltaSizes, name)) {
+      const value = Number(deltaSizes[name]);
+      if (Number.isFinite(value) && value >= 0) return value;
+    }
+    return sizeFromAsset(name);
+  };
+  let deltaNames = [];
+  let deltaDropped = false;
+  let deltaReason = '';
+  const resolvedDeltaFrom = String(deltaFrom || '').trim();
+  const candidateDeltas = includeDelta === false ? [] : releaseDeltaNames(release, version, platforms);
+  if (candidateDeltas.length === 4) {
+    if (!VERSION_PATTERN.test(resolvedDeltaFrom) || compareVersions(resolvedDeltaFrom, version) >= 0) {
+      deltaDropped = true;
+      deltaReason = 'delta-from-invalid';
+    } else {
+      const limit = Math.min(Number(maxBytes) || DEFAULT_MAX_BYTES, HARD_ATTACH_LIMIT_BYTES);
+      let baseBytes = 0;
+      for (const name of expected) baseBytes += sizeFromAsset(name);
+      let deltaBytes = 0;
+      let deltaTooLarge = false;
+      for (const name of candidateDeltas) {
+        const size = deltaSizeOf(name);
+        deltaBytes += size;
+        if (size > SINGLE_ASSET_LIMIT_BYTES) deltaTooLarge = true;
+      }
+      if (deltaTooLarge) {
+        deltaDropped = true;
+        deltaReason = 'delta-single-asset-limit';
+      } else if (baseBytes + deltaBytes > limit) {
+        deltaDropped = true;
+        deltaReason = 'delta-budget-exceeded';
+      } else {
+        deltaNames = candidateDeltas.slice().sort();
+      }
+    }
+  }
+  const names = baseNames.concat(deltaNames).sort();
   return {
     version,
     names,
+    baseNames,
+    deltaNames,
+    deltaDropped,
+    deltaReason,
+    deltaFrom: deltaNames.length ? resolvedDeltaFrom : '',
     assetsByName,
     body: String(release.body || ''),
     prerelease: !!release.prerelease,
@@ -554,13 +750,34 @@ async function resolvePublishAssets({ options, plan, tag, assetDirs, cacheDir, l
       return { name: match[2], size: sizeByName.get(match[2]) || 0, sha256: match[1] };
     })
     .filter(Boolean);
+  const manifestVersion = plan.version || String(options.version || '').replace(/^v/i, '') || releaseVersion(tag);
+  let deltaMeta = null;
+  if (Array.isArray(plan.deltaNames) && plan.deltaNames.length === PRODUCT_IDS.length && plan.deltaFrom) {
+    const byName = new Map(manifestFiles.map((file) => [file.name, file]));
+    const deltaProducts = {};
+    let complete = true;
+    for (const id of PRODUCT_IDS) {
+      const product = BUILD_PRODUCTS[id];
+      const name = product && product.assetPrefix ? deltaSlotName(product.assetPrefix, manifestVersion) : '';
+      const file = name ? byName.get(name) : null;
+      if (!file) { complete = false; break; }
+      deltaProducts[id] = { asset: name, size: file.size, sha256: file.sha256 };
+    }
+    if (complete) deltaMeta = { schema: 1, from: plan.deltaFrom, to: manifestVersion, products: deltaProducts };
+  }
   let manifest = null;
   let manifestPath = '';
   try {
-    manifest = buildUpdateManifest({
-      version: plan.version || String(options.version || '').replace(/^v/i, '') || releaseVersion(tag),
-      files: manifestFiles,
-    });
+    if (deltaMeta) {
+      try {
+        manifest = buildUpdateManifest({ version: manifestVersion, files: manifestFiles, deltaMeta });
+      } catch (deltaError) {
+        if (log) log('[gitee] 清单省略 delta 槽位: ' + (deltaError && deltaError.message ? deltaError.message : String(deltaError)));
+        manifest = buildUpdateManifest({ version: manifestVersion, files: manifestFiles });
+      }
+    } else {
+      manifest = buildUpdateManifest({ version: manifestVersion, files: manifestFiles });
+    }
     manifestPath = path.join(cacheDir, MANIFEST_ASSET);
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   } catch (error) {
@@ -594,7 +811,8 @@ function runGit(args, { cwd = ROOT, env = process.env } = {}) {
     }).trim();
   } catch (error) {
     const stderr = error && error.stderr ? String(error.stderr).trim() : '';
-    const shown = args.filter((arg) => !/Authorization: Basic/i.test(arg)).slice(0, 4).join(' ');
+    const visible = args.filter((arg) => !/Authorization: Basic/i.test(arg));
+    const shown = visible.slice(0, 4).join(' ') + (visible.length > 4 ? ' ...(' + visible.length + ' args)' : '');
     throw new Error('git ' + shown + ' 失败: ' + (stderr || describeError(error)));
   }
 }
@@ -614,20 +832,43 @@ function parseRemoteTagMap(text) {
   return map;
 }
 
-// 生成推送 refspecs 并保持 CI 原有的两条硬约束：
+// 生成推送 refspecs 并保持 CI 原有的硬约束：
 //   1. tag 在 Gitee 与本地指向同一提交（按解引用后的提交比对）就跳过；
-//   2. 指向不同提交直接失败，绝不覆盖。
-function buildMirrorRefspecs({ remoteTags, branchRefs, tagNames, localPeel, log }) {
+//   2. 指向不同提交直接失败，绝不覆盖；
+//   3. 分支同提交或 Gitee 已领先本地（本地是远端祖先）就跳过，避免非快进整批拒绝；
+//   4. 分支双方分叉直接失败，绝不强推覆盖。
+function buildMirrorRefspecs({ remoteTags, branchRefs, tagNames, localPeel, remoteBranches = new Map(), localBranchOid = () => '', isAncestor = () => false, log }) {
   const refspecs = [];
   const skippedTags = [];
+  const skippedBranches = [];
   for (const ref of branchRefs) {
     const remoteBranch = ref.match(/^refs\/remotes\/origin\/(.+)$/);
+    let target = '';
     if (remoteBranch) {
       if (remoteBranch[1] === 'HEAD') continue;
-      refspecs.push(ref + ':refs/heads/' + remoteBranch[1]);
+      target = 'refs/heads/' + remoteBranch[1];
     } else if (ref.startsWith('refs/heads/')) {
-      refspecs.push(ref + ':' + ref);
+      target = ref;
     }
+    if (!target || target === 'refs/heads/HEAD') continue;
+    const remoteOid = remoteBranches.get(target);
+    const localOid = localBranchOid(ref);
+    if (remoteOid && localOid) {
+      if (remoteOid === localOid) {
+        skippedBranches.push(target);
+        if (log) log('[gitee] 分支 ' + target + ' 已在 Gitee 且指向同一提交，跳过');
+        continue;
+      }
+      if (isAncestor(localOid, remoteOid)) {
+        skippedBranches.push(target);
+        if (log) log('[gitee] 分支 ' + target + ' 在 Gitee 已领先本地，跳过以免回退');
+        continue;
+      }
+      if (!isAncestor(remoteOid, localOid)) {
+        throw new Error('分支 ' + target + ' 在 Gitee 与本地分叉，拒绝覆盖');
+      }
+    }
+    refspecs.push(ref + ':' + target);
   }
   for (const tag of tagNames) {
     const local = localPeel(tag);
@@ -641,7 +882,7 @@ function buildMirrorRefspecs({ remoteTags, branchRefs, tagNames, localPeel, log 
       throw new Error('tag ' + tag + ' 在 Gitee 指向 ' + remote + '，本地是 ' + local + '，拒绝覆盖');
     }
   }
-  return { refspecs, skippedTags };
+  return { refspecs, skippedTags, skippedBranches };
 }
 
 function mirrorRefsToGitee({ repoUrl, login, token, cwd = ROOT, log = console.log, env = process.env }) {
@@ -662,20 +903,38 @@ function mirrorRefsToGitee({ repoUrl, login, token, cwd = ROOT, log = console.lo
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  const remoteOutput = runGit(gitAuth.concat(['ls-remote', '--tags', repoUrl]), { cwd, env: gitEnv });
-  const remoteTags = parseRemoteTagMap(remoteOutput);
-  const peek = (tag) => runGit(['rev-parse', tag + '^{}'], { cwd, env: gitEnv });
-  const { refspecs, skippedTags } = buildMirrorRefspecs({
+  const remoteMap = parseRemoteTagMap(runGit(gitAuth.concat(['ls-remote', '--heads', '--tags', repoUrl]), { cwd, env: gitEnv }));
+  const remoteTags = new Map();
+  const remoteBranches = new Map();
+  for (const [ref, oid] of remoteMap) {
+    if (ref.startsWith('refs/tags/') || ref.endsWith('^{}')) remoteTags.set(ref.replace(/\^\{\}$/, ''), oid);
+    else if (ref.startsWith('refs/heads/')) remoteBranches.set(ref, oid);
+  }
+  const hasCommit = (oid) => {
+    try { runGit(['cat-file', '-e', oid + '^{commit}'], { cwd, env: gitEnv }); return true; } catch (_) { return false; }
+  };
+  for (const [target, oid] of remoteBranches) {
+    if (!hasCommit(oid)) runGit(gitAuth.concat(['fetch', '--no-tags', repoUrl, target]), { cwd, env: gitEnv });
+  }
+  const isAncestor = (older, newer) => {
+    try { runGit(['merge-base', '--is-ancestor', older, newer], { cwd, env: gitEnv }); return true; } catch (_) { return false; }
+  };
+  const { refspecs, skippedTags, skippedBranches } = buildMirrorRefspecs({
     remoteTags,
+    remoteBranches,
     branchRefs,
     tagNames,
-    localPeel: peek,
+    localPeel: (tag) => runGit(['rev-parse', tag + '^{}'], { cwd, env: gitEnv }),
+    localBranchOid: (ref) => {
+      try { return runGit(['rev-parse', '--verify', ref], { cwd, env: gitEnv }); } catch (_) { return ''; }
+    },
+    isAncestor,
     log,
   });
   if (refspecs.length) {
     runGit(gitAuth.concat(['push', repoUrl], refspecs), { cwd, env: gitEnv });
   }
-  return { pushed: refspecs.length, skippedTags };
+  return { pushed: refspecs.length, skippedTags, skippedBranches };
 }
 
 function resolveTargetCommit(tag, { cwd = ROOT, log = console.log } = {}) {
@@ -750,11 +1009,71 @@ async function main(argv = process.argv.slice(2), deps = {}) {
       fetchImpl,
       env: deps.env || process.env,
     });
-    const plan = planGiteeAssets({ release, version, platforms, tag });
+    const platformList = parsePlatforms(options.platforms);
     const assetDirs = options.assetDirs.length
       ? options.assetDirs.map((dir) => path.resolve(dir))
       : [path.join(ROOT, 'release', 'windows'), path.join(ROOT, 'release', 'macos')];
     const cacheDir = path.join(CACHE_ROOT, tag);
+    const env = deps.env || process.env;
+    const sourceDeltas = releaseDeltaNames(release, version, platformList);
+    let plan;
+    if (options.fromGithub) {
+      const deltaFrom = sourceDeltas.length
+        ? await resolveGithubDeltaFrom({ release, version, fetchImpl, env, log })
+        : '';
+      plan = planGiteeAssets({
+        release, version, platforms: options.platforms, tag,
+        maxBytes: options.maxBytes, includeDelta: true, deltaFrom,
+      });
+    } else if (!sourceDeltas.length) {
+      plan = planGiteeAssets({
+        release, version, platforms: options.platforms, tag,
+        maxBytes: options.maxBytes, includeDelta: false,
+      });
+    } else if (options.dryRun) {
+      log('[gitee] 预演不生成也不下载本地增量包，按无 delta 预演');
+      plan = planGiteeAssets({
+        release, version, platforms: options.platforms, tag,
+        maxBytes: options.maxBytes, includeDelta: false,
+      });
+    } else if (!options.assetDirs.length) {
+      // 未显式指定 --asset-dir 时本地重编译的 delta 会在摘要/体积校验处被拒绝并重新下载官方包，
+      // 这里跳过本地生成，直接按 GitHub 官方资产镜像（清单的 delta.from 取自官方清单）。
+      const deltaFrom = await resolveGithubDeltaFrom({ release, version, fetchImpl, env, log });
+      log('[gitee] 未指定 --asset-dir，跳过本地增量包生成并按 GitHub 官方资产镜像');
+      plan = planGiteeAssets({
+        release, version, platforms: options.platforms, tag,
+        maxBytes: options.maxBytes, includeDelta: true, deltaFrom,
+      });
+    } else {
+      const generated = await generateLocalDeltaForPublish({
+        version,
+        platforms: platformList,
+        assetDirs,
+        cacheDir,
+        log,
+        fetchImpl,
+        env,
+        repo: options.githubRepo,
+      });
+      if (generated && generated.generated) {
+        const deltaSizes = {};
+        for (const product of generated.products) deltaSizes[product.asset] = product.size;
+        plan = planGiteeAssets({
+          release, version, platforms: options.platforms, tag,
+          maxBytes: options.maxBytes, includeDelta: true, deltaFrom: generated.from, deltaSizes,
+        });
+      } else {
+        log('[gitee] 未生成本地增量包（' + (generated && generated.reason ? generated.reason : 'unavailable') + '），按无 delta 发布');
+        plan = planGiteeAssets({
+          release, version, platforms: options.platforms, tag,
+          maxBytes: options.maxBytes, includeDelta: false,
+        });
+      }
+    }
+    if (plan.deltaDropped) {
+      log('[gitee] 丢弃全部 delta 资产（' + (plan.deltaReason || 'delta-dropped') + '），清单不写 delta 槽位');
+    }
 
     let target = options.target;
     if (!options.dryRun) {
@@ -768,7 +1087,7 @@ async function main(argv = process.argv.slice(2), deps = {}) {
           token,
           log,
         });
-        log('[gitee] 引用同步完成：推送 ' + synced.pushed + ' 个引用，跳过 ' + synced.skippedTags.length + ' 个已有 tag');
+        log('[gitee] 引用同步完成：推送 ' + synced.pushed + ' 个引用，跳过 ' + synced.skippedTags.length + ' 个已有 tag、' + synced.skippedBranches.length + ' 个已同步或领先的分支');
       } else {
         log('[gitee] 已跳过分支与标签同步（--skip-refs）');
       }
@@ -851,6 +1170,12 @@ module.exports = {
   resolveToken,
   fetchGithubRelease,
   planGiteeAssets,
+  releaseDeltaNames,
+  resolveGithubDeltaFrom,
+  fetchGithubReleases,
+  findCurrentRuntimeDir,
+  preparePreviousRuntimes,
+  generateLocalDeltaForPublish,
   assetDigest,
   buildLocalIndex,
   sha256File,

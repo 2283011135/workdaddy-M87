@@ -43,7 +43,8 @@ Stop-VerifiedWorkDaddyLifecycle `
   -DataDir $dataDir `
   -Port $port `
   -ExpectedWatchdogScript (Join-Path $AppDir 'scripts\watchdog.js') `
-  -ExpectedDaemonScript (Join-Path $AppDir 'scripts\daemon.js')
+  -ExpectedDaemonScript (Join-Path $AppDir 'scripts\daemon.js') `
+  -ExpectedNativeLauncher (Resolve-ExpectedNativeLauncher -AppDir $AppDir -Profile $Profile)
 
 # 2) 移除登录自启（兼容 WorkDaddy / WorkDaddy AI 两个 profile）
 try {
@@ -79,9 +80,18 @@ if (-not $SkipAppRemoval -and (Test-Path $AppDir)) {
 # 4) 数据目录（可选）
 if ($RemoveData) {
   if (Test-Path $dataDir) {
-    Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction Stop
-    if (Test-Path -LiteralPath $dataDir) { throw "数据目录删除失败: $dataDir" }
-    Write-Host ('  已删除数据目录（含账号备份）: ' + $dataDir)
+    if ($Profile -eq 'workbuddy-cn') {
+      # CN 数据目录是四产品共享根：profiles\ 下存放其它产品账号与备份，卸载 CN 不能一并删除。
+      foreach ($item in @(Get-ChildItem -LiteralPath $dataDir -Force)) {
+        if ($item.Name -ieq 'profiles') { continue }
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+      }
+      Write-Host ('  已删除数据目录（含账号备份，保留其它产品数据）: ' + $dataDir)
+    } else {
+      Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction Stop
+      if (Test-Path -LiteralPath $dataDir) { throw "数据目录删除失败: $dataDir" }
+      Write-Host ('  已删除数据目录（含账号备份）: ' + $dataDir)
+    }
   }
 } else {
   Write-Host ('  已保留备份数据（含账号备份）: ' + $dataDir)

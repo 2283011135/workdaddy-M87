@@ -65,7 +65,7 @@ test('旧静态报表模板已移除，导出改走离线运行时接口与本�
   assert.ok(injectSource.includes("wbsUsageTrack('feature', 'usage_export')"), '保留导出成功功能埋点');
   assert.ok(injectSource.includes("wbsUsageTrack('feature', 'token_stats')"), '保留打开看板埋点');
   assert.ok(injectSource.includes('data-usage-export'), '保留导出入口按钮');
-  assert.ok(injectSource.includes('data-export-titles'), '导出弹窗提供会话标题隐私开关');
+  assert.ok(injectSource.includes('data-export-mask'), '导出弹窗提供敏感信息脱敏开关');
   assert.ok(profiles.BUILD_RUNTIME_FILES.includes('usage-export-pack.js'), '打包器必须进入四个产品的运行时清单');
   assert.ok(daemonSource.includes("p === '/api/usage-export-pack'"), '守护进程提供只读离线打包接口');
 });
@@ -172,7 +172,7 @@ test('导出新增中英文案都有完整英文译文且无中文残留', () =>
   vm.createContext(sandbox);
   vm.runInContext(injectSource.slice(i18nStart, i18nEnd), sandbox);
   for (const text of ['导出交互用量看板', '与软件内一致的交互看板', '单文件离线 HTML 打开即可使用', '页签与周期切换', '图表与热力悬浮',
-    '徽章与巅峰日下钻', '会话搜索与排序', '包含会话标题', '取消勾选后会话标题显示为未命名会话 方便对外分享',
+    '徽章与巅峰日下钻', '会话搜索与排序', '脱敏敏感信息', '勾选后手机号 会话标题 工作区名称与路径替换为占位符 方便对外分享',
     '正在汇总本地用量快照', '正在等待积分任务空闲', '正在同步积分数据', '正在生成离线看板文件', '导出资源不可用 请重启软件后重试',
     '未在工作区', '非工作区', '未绑定项目目录的会话', '已删除工作区', '已删除工作区 保留近一年用量']) {
     const en = sandbox.wbsTranslateString(text, 'en');

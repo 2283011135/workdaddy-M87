@@ -2,14 +2,14 @@
 
 **给 WorkDaddy / CodeDaddy 的独立桌面面板**：多账号切换、会话同步、签到与自动化、主题外观和电脑管理都在一个窗口里。四个产品共用一套面板，分别适配 WorkBuddy、WorkBuddy AI、WorkBuddy Code CN（原 CodeBuddy CN）与 WorkBuddy Code（原 CodeBuddy）。
 
-![version](https://img.shields.io/badge/version-5.2.0.24-2f6feb) ![license](https://img.shields.io/badge/license-AGPL--3.0--or--later-3fb950) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
+![version](https://img.shields.io/badge/version-5.2.0.25-2f6feb) ![license](https://img.shields.io/badge/license-AGPL--3.0--or--later-3fb950) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
 > **非官方开源项目**：WorkDaddy-M87 是 WorkDaddy / CodeDaddy 桌面端增强工具的社区维护版，与 WorkBuddy、WorkBuddy Code 官方及其团队无隶属关系，也未经其背书或赞助。项目以独立桌面应用运行面板，不向官方客户端注入脚本，不修改官方安装包；账号、会话与配置全部保存在本机。WorkBuddy、CodeBuddy 及相关名称、标识与资源归其权利人所有。
 
 [**下载最新版**](https://github.com/2283011135/workdaddy-M87/releases) · [Gitee 发行版](https://gitee.com/M87monster/workdaddy-M87/releases) · [CLI 插件](#官方-codebuddy-cli-插件) · [常见问题](#常见问题) · [开发与构建](#开发与构建)
 
 - 仓库 [2283011135/workdaddy-M87](https://github.com/2283011135/workdaddy-M87) · 镜像 [M87monster/workdaddy-M87](https://gitee.com/M87monster/workdaddy-M87)
-- 当前版本：`5.2.0.24`（`DAEMON_BUILD_ID = release-5.2.0.24-local.2`；版本号跟随上游，本地修订号放在 Release tag，更新检查跟随上游仓库）
+- 当前版本：`5.2.0.25`（`DAEMON_BUILD_ID = release-5.2.0.25-local.1`；版本号跟随上游，本地修订号放在 Release tag，更新检查跟随上游仓库）
 - 支持平台：Windows 10/11、macOS 11+、Linux amd64 / arm64
 - 支持产品：Workbuddy、Workbuddy国际版、Workbuddy Code、Workbuddy Code国际版、Workbuddy Code CLI
 
@@ -25,11 +25,11 @@
 | **账号面板** | 面板内直接切换、无需重启；扫码登录、加密备份与迁移导入、账号健康与签到状态、积分汇总、排序、备注与账号脱敏 |
 | **会话同步** | 关闭 / 同步会话 / 共享会话池；连接图、自动同步、删除同步、跨账号复制、会话搜索与加密导出导入 |
 | **自动化** | 静默签到、连续登录奖励、派猫猫旅行模板，按产品能力提供；定时调度、全局账号范围、纯 HTTP 与本地状态任务、公开任务发现与导入导出 |
-| **电脑与更新** | 允许 / 持续禁止 / 会话结束后自动睡眠；存储占用统计与预览清理；GitHub 与 Gitee 双源更新、SHA-256 校验、Windows 轻量运行时更新 |
+| **电脑与更新** | 允许 / 持续禁止 / 会话结束后自动睡眠；存储占用统计与预览清理；GitHub 与 Gitee 双源更新、SHA-256 校验、Windows 增量与轻量运行时更新 |
 
 ## 独立应用
 
-5.2.0.22 起面板由本机守护进程直接提供，以独立应用窗口运行，启动器在后台拉起对应官方客户端。悬浮形式与旧版注入宿主基本无区别，点击悬浮机器人展开面板窗口，切换账号更快。
+5.2.0.22 起面板由本机守护进程直接提供，以独立应用窗口运行，启动器在后台拉起对应官方客户端。悬浮形式与旧版注入宿主基本无区别，点击悬浮机器人展开面板窗口，切换账号更快。三大平台均使用原生窗口壳，同样提供面板与悬浮机器人双窗口、置顶、托盘与自动贴边；原生壳不可用时自动回退到浏览器的应用窗口。
 
 **覆盖升级**：安装目录、数据目录与资产命名保持不变，覆盖安装或解压覆盖后原有账号、备份、会话与配置继续沿用；凭据已被服务端判定失效的账号按提示重新登录即可。5.2.0.22 更换了启动器，只发布完整安装包，从更早版本升级请用 Setup 覆盖安装。
 
@@ -40,7 +40,7 @@
 
 | 平台 | 安装包 |
 | --- | --- |
-| Windows 10/11 | Setup 安装版与 Portable 便携版，4 个产品共 8 个文件；另附 4 个 Runtime 轻量更新包 |
+| Windows 10/11 | Setup 安装版与 Portable 便携版，4 个产品共 8 个文件；另附 4 个 Runtime 轻量更新包与 4 个 Delta 增量更新包 |
 | macOS 11+ | dmg，4 个产品 |
 | Linux amd64 / arm64 | deb，仅 GitHub 发布，4 个产品 |
 
@@ -48,7 +48,7 @@
 
 下载后先核对 `SHA256SUMS.txt`：Windows 用 `(Get-FileHash .\安装包文件名 -Algorithm SHA256).Hash`，macOS / Linux 用 `sha256sum 安装包文件名`。**Windows 与 macOS 安装包未签名**，首次运行可能被 SmartScreen 或系统拦截，确认来自发布页并核对摘要后继续；macOS 提示应用已损坏时可执行 `xattr -dr com.apple.quarantine /Applications/WorkDaddy.app`。
 
-Windows 5.2.0.20 起支持轻量运行时更新：清单提供 `runtime` 包时只替换运行文件并重启服务，失败自动回滚并改用完整安装包。5.2.0.22 更换启动器，该版本只发布完整安装包；5.2.0.23 起恢复轻量更新。
+Windows 5.2.0.20 起支持轻量更新：优先使用增量包或只替换运行文件的 Runtime 包，失败自动回滚并改用完整安装包。5.2.0.22 更换启动器，该版本只发布完整安装包；5.2.0.23 起恢复轻量更新；5.2.0.25 起提供 Delta 增量更新包。
 
 数据目录按产品独立保存，位于系统应用数据根目录下：WorkDaddy 为 `WorkDaddy/`，WorkDaddy AI 为 `WorkDaddy/profiles/workbuddy-ai/`，CodeDaddy CN 为 `WorkDaddy/profiles/codebuddy-cn/`，CodeDaddy 为 `WorkDaddy/profiles/codebuddy-intl/`；环境变量 `WBSWITCH_DATA_DIR` 可指定自定义目录。
 
@@ -98,12 +98,12 @@ GitHub 访问不畅时，可将地址中的 `raw.githubusercontent.com` 换成 `
 - **本地存储**：账号、会话、配置与备份仅保存在本机数据目录，不上传云端
 - **加密备份**：账号导出文件包含登录凭据，请妥善保存
 - **使用风险**：自动签到、自动化任务与账号切换会代替用户执行部分操作，请自行评估使用风险并遵守相关服务条款
-- **匿名使用统计**：默认开启，可在关于页关闭，关闭后立即停止上传并清空待发队列，详见[匿名使用统计](#匿名使用统计)
+- **匿名使用统计**：默认开启，可在设置中关闭，关闭后立即停止上传并清空待发队列，详见[匿名使用统计](#匿名使用统计)
 
 ## 匿名使用统计
 统计匿名安装标识、产品、版本、系统与架构、每日活跃、功能使用次数（首次安装启动后立即上报，不含页签点击、语言与主题）
 
-不包含账号、会话、提示词、文件路径与内容；安装标识为随机生成，可在关于页随时关闭统计
+不包含账号、会话、提示词、文件路径与内容；安装标识为随机生成，可在设置中随时关闭统计
 
 **仅用于后续功能优化优先级与开发优先级**
 
@@ -167,7 +167,7 @@ node --test --test-timeout=120000 scripts/test/*.test.js
 
 ```powershell
 powershell -File scripts/build-windows-native.ps1
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.24
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.25
 ```
 
 **单产品与其它平台构建**：

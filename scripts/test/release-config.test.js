@@ -194,6 +194,8 @@ test('发布计划按版本变化或资产不完整触发，CLI 输出机器可�
   assert.deepEqual(plan({ tagExists: false, assetCount: -1 }), { release: true, reason: 'version-changed' });
   assert.deepEqual(plan({ tagExists: true, assetCount: 24 }), { release: true, reason: 'incomplete-assets' });
   assert.deepEqual(plan({ tagExists: true, assetCount: 26 }), { release: false, reason: 'already-released' });
+  assert.deepEqual(plan({ tagExists: true, assetCount: 30 }), { release: false, reason: 'already-released' }, '带 4 个 delta 的 30 资产同样算已发布');
+  assert.deepEqual(plan({ tagExists: true, assetCount: 28 }), { release: true, reason: 'incomplete-assets' });
   assert.deepEqual(plan({ tagExists: true, assetCount: 26, force: true }), { release: true, reason: 'forced' });
   assert.throws(() => plan({ version: '', tagExists: true, assetCount: 26 }), /版本号无效/);
   const result = spawnSync(process.execPath, ['scripts/release-plan.js', '--version', '5.2.0.5', '--tag-exists', 'false', '--asset-count', '-1'], { cwd: ROOT, encoding: 'utf8' });

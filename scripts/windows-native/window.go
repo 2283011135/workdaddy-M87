@@ -146,9 +146,12 @@ const (
 	// 窗口标题栏配色：Windows 10 2004+ 支持深色标题栏，Windows 11 支持直接指定标题栏与文字颜色
 	dwmwaUseImmersiveDarkMode       = 20
 	dwmwaUseImmersiveDarkModeLegacy = 19
+	dwmwaWindowCornerPreference     = 33
+	dwmwaBorderColor                = 34
 	dwmwaCaptionColor               = 35
 	dwmwaTextColor                  = 36
 	dwmwaColorDefault               = 0xFFFFFFFF
+	dwmwcpDoNotRound                = 1
 	spiGetWorkArea                  = 0x0030
 	smCxScreen                      = 0
 	smCyScreen                      = 1
@@ -169,11 +172,18 @@ const (
 	standaloneTitlebarButtonCount = 2
 	// 面板四周可拖拽缩放边缘宽度（逻辑像素），由系统非客户区命中处理。
 	standaloneResizeBorder = 6
+	// 面板可见表面四周的透明边距（逻辑像素，与 standalone-app.js 的 --wdd-frame-inset 同源）：
+	// 窗口矩形不变，页面内缩这段距离绘制圆角、细边与投影，保留系统原生拖动缩放。
+	standalonePanelFrameInset = 12
 
 	// 窗口形态：robot 为只有悬浮机器人的小窗且不进任务栏；panel 为可缩放的面板窗口。
 	// 悬浮机器人小窗始终存在 面板窗口按需显示或隐藏 两者可同时可见。
 	standaloneModeRobot = "robot"
 	standaloneModePanel = "panel"
+
+	// 关闭窗口行为：exit 为退出程序，tray 为最小化到托盘只留托盘图标。
+	standaloneCloseExit = "exit"
+	standaloneCloseTray = "tray"
 
 	// 悬浮机器人窗口逻辑尺寸与外形（与旧版 82x64 的 .wbs-fab 按 0.5 缩放后的视觉尺寸一致）：
 	// 视觉占 41x41 窗口 57x57 四周留透明边距容纳投影；边距上 7 下 9 左 9 右 7，
@@ -317,6 +327,10 @@ var (
 	// 面板窗口是否显示与当前形态；面板隐藏时窗口不销毁 只收起为悬浮机器人。
 	standalonePanelVisible bool
 	standaloneWindowMode   string
+	// 最小化到托盘后连机器人也隐藏 只保留托盘图标 直到托盘打开面板。
+	standaloneMinimizedToTray bool
+	// 托盘菜单退出或宿主退出时主动结束程序 避免关闭消息再按偏好收进托盘。
+	standaloneQuitRequested bool
 
 	// 机器人外观 white/black（与面板设置同步）与面板关闭流程标记。
 	standaloneRobotStyle = "white"
@@ -459,6 +473,8 @@ type standaloneWindowPrefs struct {
 	RobotAutoDock bool   `json:"robotAutoDock"`
 	// RobotAutoDockSet 记录用户是否手动切换过自动贴边：没有切换过时默认关闭 机器人停在宿主右下角。
 	RobotAutoDockSet bool `json:"robotAutoDockSet"`
+	// CloseAction 记录关闭窗口时的行为 exit 为退出程序 tray 为最小化到托盘，默认 tray。
+	CloseAction string `json:"closeAction"`
 }
 
 // standaloneWindowSizeFile 返回保存上次窗口大小的文件路径（按产品数据目录隔离）。
@@ -1392,6 +1408,24 @@ func enableStandaloneTransparentWindow(hwnd uintptr) {
 	}
 }
 
+// configureStandalonePanelFrame 让面板窗口只保留系统可缩放矩形，不画系统直角边框与系统圆角裁剪：
+// 圆角、细边与投影全部由页面在透明边距内抗锯齿绘制；Win10 不支持这两个属性时忽略失败即可。
+func configureStandalonePanelFrame(hwnd uintptr) {
+	if hwnd == 0 || procDwmSetWindowAttribute.Find() != nil {
+		return
+	}
+	corner := uint32(dwmwcpDoNotRound)
+	procDwmSetWindowAttribute.Call(
+		hwnd, dwmwaWindowCornerPreference,
+		uintptr(unsafe.Pointer(&corner)), uintptr(unsafe.Sizeof(corner)),
+	)
+	border := uint32(dwmwaColorDefault)
+	procDwmSetWindowAttribute.Call(
+		hwnd, dwmwaBorderColor,
+		uintptr(unsafe.Pointer(&border)), uintptr(unsafe.Sizeof(border)),
+	)
+}
+
 // applyStandaloneWindowIcons 把窗口图标换成启动器自己的图标，任务栏与 Alt+Tab 显示产品图标。
 func applyStandaloneWindowIcons(hwnd uintptr) {
 	if exe, err := os.Executable(); err == nil {
@@ -1406,6 +1440,35 @@ func applyStandaloneWindowIcons(hwnd uintptr) {
 		if small != 0 {
 			procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, small)
 		}
+	}
+}
+
+// standaloneCloseAction 读取关闭窗口时的行为 默认 tray：点关闭最小化到托盘 选择 exit 后才退出程序 退出也可走托盘菜单。
+func standaloneCloseAction() string {
+	if prefs, ok := loadStandaloneWindowPrefs(standaloneWindowProfile); ok && prefs.CloseAction == standaloneCloseExit {
+		return standaloneCloseExit
+	}
+	return standaloneCloseTray
+}
+
+// standaloneHideToTray 关闭窗口时最小化到托盘：保存面板几何后隐藏面板与机器人 只保留托盘图标。
+func standaloneHideToTray() {
+	panel := standalonePanelHwnd
+	robot := standaloneRobotHwnd
+	if panel == 0 && robot == 0 {
+		return
+	}
+	if panel != 0 && standalonePanelVisible {
+		standalonePanelRect = windowScreenRect(panel)
+		saveStandaloneWindowSize(standaloneWindowProfile)
+		saveStandalonePanelPosition(standaloneWindowProfile, standalonePanelRect)
+		standalonePanelVisible = false
+		procShowWindow.Call(panel, swHide)
+	}
+	standaloneMinimizedToTray = true
+	standaloneWindowMode = standaloneModeRobot
+	if robot != 0 {
+		procShowWindow.Call(robot, swHide)
 	}
 }
 
@@ -1821,6 +1884,9 @@ func standaloneRefreshRobotOwner() {
 // 刚启动的一小段时间内也保持显示：把宿主带到前台可能要重试几次 这期间不闪现闪没。
 // 多个产品同时运行时只有归当前产品显示的那一个机器人才会显示。
 func standaloneRobotShouldShow() bool {
+	if standaloneMinimizedToTray {
+		return false
+	}
 	return standaloneRobotOwned && (standaloneHostActive || !standaloneHostTracked || time.Now().Before(standaloneStartupShowUntil))
 }
 
@@ -2100,6 +2166,14 @@ func standaloneExpandWindow() {
 	if panel == 0 || standalonePanelVisible {
 		return
 	}
+	if maintenanceLockActive(standaloneWindowProfile) {
+		if dir, err := dataDir(standaloneWindowProfile); err == nil {
+			if file := appendLog(dir, "update maintenance active, skip expand"); file != nil {
+				file.Close()
+			}
+		}
+		return
+	}
 	// 展开瞬间焦点可能先切到宿主或托盘 短时保护避免刚展开就被失焦检查收起
 	standaloneExpandGuardUntil = time.Now().Add(standaloneExpandGuard)
 	standaloneSetRobotDocked(false)
@@ -2142,6 +2216,7 @@ func standaloneCollapseWindow() {
 
 // standaloneRobotWindowClick 机器人小窗被单击（没有拖动）：贴边收起时先展开 否则在面板显示与收起之间切换。
 func standaloneRobotWindowClick() {
+	standaloneMinimizedToTray = false
 	if standaloneRobotDocked {
 		standaloneSetRobotDocked(false)
 		standaloneRobotLastActive = time.Now()
@@ -2374,6 +2449,7 @@ func standaloneBeginClose(hwnd uintptr) {
 
 // standaloneRequestQuit 请求退出整个独立应用：给面板窗口投递关闭消息 由关闭流程一起销毁两个窗口。
 func standaloneRequestQuit() {
+	standaloneQuitRequested = true
 	if standalonePanelHwnd != 0 {
 		procPostMessageW.Call(standalonePanelHwnd, wmClose, 0, 0)
 		return
@@ -2482,6 +2558,11 @@ func standaloneWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		// 标题栏与机器人上不弹系统菜单
 		return 0
 	case wmClose:
+		// Alt+F4 等系统关闭入口按同一设置分流；主动退出或已在关闭流程中才真正销毁窗口。
+		if isPanel && !standaloneClosing && !standaloneQuitRequested && standaloneCloseAction() == standaloneCloseTray {
+			standaloneHideToTray()
+			return 0
+		}
 		standaloneBeginClose(hwnd)
 	}
 	result := standaloneCallOriginal(hwnd, msg, wParam, lParam)
@@ -2640,6 +2721,15 @@ func standaloneShowPanelFromTray() {
 	if standalonePanelHwnd == 0 {
 		return
 	}
+	if maintenanceLockActive(standaloneWindowProfile) {
+		if dir, err := dataDir(standaloneWindowProfile); err == nil {
+			if file := appendLog(dir, "update maintenance active, skip tray open"); file != nil {
+				file.Close()
+			}
+		}
+		return
+	}
+	standaloneMinimizedToTray = false
 	// 先把对应宿主窗口带到前台 再展开面板 短时保护覆盖焦点从托盘切到宿主再切到面板的过渡
 	standaloneExpandGuardUntil = time.Now().Add(standaloneExpandGuard)
 	if standaloneActivateHostWindow(standaloneWindowProfile) != 0 {
@@ -2655,7 +2745,7 @@ func standaloneShowPanelFromTray() {
 	standaloneApplyPresence()
 }
 
-// standaloneWindowAction 处理面板页面的窗口操作：最小化收起为悬浮机器人 关闭退出 标题栏拖动与边缘缩放交给系统原生循环。
+// standaloneWindowAction 处理面板页面的窗口操作：最小化收起为悬浮机器人 关闭按设置退出或最小化到托盘 标题栏拖动与边缘缩放交给系统原生循环。
 func standaloneWindowAction(action string, payload ...string) map[string]interface{} {
 	if standalonePanelHwnd == 0 && standaloneRobotHwnd == 0 {
 		return map[string]interface{}{"ok": false}
@@ -2668,7 +2758,17 @@ func standaloneWindowAction(action string, payload ...string) map[string]interfa
 	case "expand":
 		standaloneExpandWindow()
 	case "close":
-		standaloneRequestQuit()
+		if standaloneCloseAction() == standaloneCloseTray {
+			standaloneHideToTray()
+		} else {
+			standaloneRequestQuit()
+		}
+	case "set-close-action":
+		if len(payload) > 0 && (payload[0] == standaloneCloseTray || payload[0] == standaloneCloseExit) {
+			updateStandaloneWindowPrefs(standaloneWindowProfile, func(prefs *standaloneWindowPrefs) {
+				prefs.CloseAction = payload[0]
+			})
+		}
 	case "drag":
 		if standalonePanelVisible {
 			startNativeWindowLoop(standalonePanelHwnd, htCaption)
@@ -2687,6 +2787,7 @@ func standaloneWindowState() map[string]interface{} {
 	return map[string]interface{}{
 		"ok": true, "mode": standaloneWindowMode, "autoDock": standaloneRobotAutoDock,
 		"docked": standaloneRobotDocked, "style": standaloneRobotStyle,
+		"closeAction": standaloneCloseAction(), "minimizedToTray": standaloneMinimizedToTray,
 	}
 }
 
@@ -3231,6 +3332,7 @@ func runStandaloneAppWindow(appDir, profile string) int {
 	disableStandaloneMaximizeBox(panelHandle)
 	disableStandaloneSnap(robotHandle)
 	enableStandaloneTransparentWindow(panelHandle)
+	configureStandalonePanelFrame(panelHandle)
 	enableStandaloneTransparentWindow(robotHandle)
 	setStandaloneToolWindow(panelHandle, false)
 	setStandaloneToolWindow(robotHandle, true)

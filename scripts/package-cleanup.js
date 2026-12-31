@@ -7,7 +7,8 @@
 // 2. 永久排除 runtime/、scripts 根目录 .exe/.ps1/.cmd/.vbs/.ico、apply-update* / launcher*、
 //    符号链接（含任一上级目录是符号链接的情况）与非 ASCII 路径。
 // 3. 先备份再删除（调用方声明已有完整备份 --no-backup 时除外）；备份失败则不删该文件。
-// 4. 清理本身永不阻断更新：所有单文件错误记入 failed 并继续，CLI 固定以 0 退出。
+// 4. 默认清理本身永不阻断更新：所有单文件错误记入 failed 并继续，CLI 固定以 0 退出。
+//    安装脚本传入 --force 跳过 already-cleaned 早退；传入 --strict 时清理失败非零退出或抛错。
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -222,18 +223,36 @@ function detectDaemonVersion(appDir) {
   }
 }
 
+function buildStrictCleanupError(message, result) {
+  const error = new Error(message);
+  error.code = 'strict-cleanup-failed';
+  error.result = result || null;
+  return error;
+}
+
+function applyStrictCleanupMode(options, result) {
+  if (!options || !options.strict) return result;
+  if (result && result.skipped && result.reason && result.reason !== 'already-cleaned') {
+    throw buildStrictCleanupError('旧脚本清理跳过 reason=' + result.reason, result);
+  }
+  if (result && Array.isArray(result.failed) && result.failed.length > 0) {
+    throw buildStrictCleanupError('旧脚本清理未完成 failed=' + result.failed.length, result);
+  }
+  return result;
+}
+
 async function cleanupStalePackageFiles(options = {}) {
   const appDir = options.appDir ? path.resolve(options.appDir) : '';
   const dataDir = options.dataDir ? path.resolve(options.dataDir) : '';
   const logger = typeof options.logger === 'function' ? options.logger : () => {};
   if (!appDir || !fs.existsSync(path.join(appDir, 'scripts'))) {
-    return { ok: true, skipped: true, reason: 'scripts-missing', removed: [], failed: [], removedCount: 0, failedCount: 0 };
+    return applyStrictCleanupMode(options, { ok: true, skipped: true, reason: 'scripts-missing', removed: [], failed: [], removedCount: 0, failedCount: 0 });
   }
   const scriptsDir = path.join(appDir, 'scripts');
   const newFiles = readManifestFiles(path.join(scriptsDir, MANIFEST_NAME));
   if (!newFiles) {
     logger('[cleanup] 新包缺少有效 package-manifest.json 跳过旧脚本清理');
-    return { ok: true, skipped: true, reason: 'manifest-unavailable', removed: [], failed: [], removedCount: 0, failedCount: 0 };
+    return applyStrictCleanupMode(options, { ok: true, skipped: true, reason: 'manifest-unavailable', removed: [], failed: [], removedCount: 0, failedCount: 0 });
   }
 
   const version = String(options.currentVersion || detectDaemonVersion(appDir) || '').trim();
@@ -241,7 +260,7 @@ async function cleanupStalePackageFiles(options = {}) {
   const statePath = path.join(stateDir, STATE_FILE_NAME);
   const previousState = readStateFile(statePath);
   if (previousState && version && previousState.version === version && !options.force) {
-    return { ok: true, skipped: true, reason: 'already-cleaned', removed: [], failed: [], removedCount: 0, failedCount: 0 };
+    return applyStrictCleanupMode(options, { ok: true, skipped: true, reason: 'already-cleaned', removed: [], failed: [], removedCount: 0, failedCount: 0 });
   }
 
   const previousManifestPath = options.previousManifestPath || '';
@@ -311,22 +330,23 @@ async function cleanupStalePackageFiles(options = {}) {
   logger('[cleanup] 旧脚本清理完成 mode=' + (options.mode || 'auto')
     + ' removed=' + removed.length + ' failed=' + failed.length
     + (failed.length ? '（未删除项已保留原文件）' : ''));
-  return {
-    ok: true,
+  return applyStrictCleanupMode(options, {
+    ok: failed.length === 0,
     skipped: false,
     removed,
     failed,
     removedCount: removed.length,
     failedCount: failed.length,
-  };
+  });
 }
 
 function parseCliArgs(argv) {
-  const out = { noBackup: false, force: false };
+  const out = { noBackup: false, force: false, strict: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--no-backup') out.noBackup = true;
     else if (arg === '--force') out.force = true;
+    else if (arg === '--strict') out.strict = true;
     else if (arg === '--app-dir') out.appDir = argv[++i];
     else if (arg === '--data-dir') out.dataDir = argv[++i];
     else if (arg === '--mode') out.mode = argv[++i];
@@ -337,18 +357,25 @@ function parseCliArgs(argv) {
 }
 
 if (require.main === module) {
-  // 即使参数或清理过程出现意外，也只打日志并以 0 退出，绝不能让安装脚本因清理失败而回滚更新。
+  // 默认即使参数或清理过程出现意外也只打日志并以 0 退出；--strict 下清理失败以非零退出。
   (async () => {
+    const cliArgs = parseCliArgs(process.argv.slice(2));
+    let exitCode = 0;
     try {
       const result = await cleanupStalePackageFiles({
-        ...parseCliArgs(process.argv.slice(2)),
+        ...cliArgs,
         logger: (line) => process.stdout.write(line + '\n'),
       });
       process.stdout.write('[cleanup-result] ' + JSON.stringify(result) + '\n');
     } catch (error) {
-      process.stdout.write('[cleanup] 清理异常已忽略: ' + String(error && error.message || error) + '\n');
+      if (cliArgs.strict) {
+        process.stdout.write('[cleanup] 严格模式清理失败: ' + String(error && error.message || error) + '\n');
+        exitCode = 1;
+      } else {
+        process.stdout.write('[cleanup] 清理异常已忽略: ' + String(error && error.message || error) + '\n');
+      }
     }
-    process.exitCode = 0;
+    process.exitCode = exitCode;
   })();
 }
 

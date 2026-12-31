@@ -13,6 +13,12 @@ const {
 // reset_at 为 NULL 的限流记录没有到期时间，只能按最后观察时间兜底过期；
 // 否则健康徽标会永久显示「模型限流」。6 小时远超单次真实限流的合理持续时长。
 const UNKNOWN_RESET_RATE_LIMIT_TTL_MS = 6 * 60 * 60 * 1000;
+// 免费额度是账号级共享额度，与具体模型无关：用固定哨兵键落独立记录，
+// 通过 scope 区分「模型维度」与「免费额度」，两者共存且互不覆盖、互不误清。
+const FREE_QUOTA_LIMIT_MODEL_ID = '__free_quota__';
+const FREE_QUOTA_LIMIT_NAME = '免费额度';
+const RATE_LIMIT_SCOPE_MODEL = 'model';
+const RATE_LIMIT_SCOPE_FREE = 'free';
 
 const INSERT_USAGE_SQL = `
   INSERT INTO credit_usage_records
@@ -140,6 +146,7 @@ function createCreditUsageStore(options = {}) {
           observed_at INTEGER NOT NULL,
           source TEXT NOT NULL DEFAULT '',
           reason_code INTEGER,
+          scope TEXT NOT NULL DEFAULT 'model',
           PRIMARY KEY (profile_id, uid, model_id)
         )
       `);
@@ -147,6 +154,11 @@ function createCreditUsageStore(options = {}) {
         CREATE INDEX IF NOT EXISTS idx_model_rate_limit_uid_reset
         ON model_rate_limit_records (profile_id, uid, reset_at)
       `);
+      // 旧库补列：原有记录全部是模型维度，默认 'model'，新增账号级免费额度记录用 'free'。
+      const rateLimitColumns = await db.all('PRAGMA table_info(model_rate_limit_records)');
+      if (!rateLimitColumns.some((column) => String(column && column.name) === 'scope')) {
+        await db.run("ALTER TABLE model_rate_limit_records ADD COLUMN scope TEXT NOT NULL DEFAULT 'model'");
+      }
       // 模型额度估算：官方只对免费行给百分比，其余模型命中 6000 用量限制时，
       // 把触发前一天的积分消耗记成该模型的额度估值，之后按这个值推算剩余。
       // 每次新的 6000 事件都会用更大的 window_end 覆盖，官方额度变化能跟上。
@@ -240,7 +252,7 @@ function createCreditUsageStore(options = {}) {
     const accountUid = validIdentity(uid, 'uid');
     const start = localDayRange(validDate(from)).start;
     const end = localDayRange(validDate(to)).start;
-    if (start > end || end - start > 365 * 86400000) throw new Error('用量日期范围无效');
+    if (start > end || end - start > 3650 * 86400000) throw new Error('用量日期范围无效');
     if (!Number.isSafeInteger(syncedAt) || syncedAt < 0) throw new Error('同步时间无效');
     await saveRecords(accountUid, records);
     // markThrough 用于限制 credit_history_days 完成标记的截止自然日：当天仍在产生请求，
@@ -315,6 +327,19 @@ function createCreditUsageStore(options = {}) {
     const accountUid = validIdentity(uid, 'uid');
     const summaries = await listDailyUsage([accountUid], date);
     return summaries[accountUid] || null;
+  }
+
+  // 本机永久明细与历史日标记的最早日期，供「全部」周期确定起点，不做按年截断。
+  async function earliestUsageDate() {
+    await initialize();
+    const rows = await db.all(`SELECT MIN(usage_date) AS d FROM credit_usage_records WHERE profile_id = ?
+      UNION ALL SELECT MIN(usage_date) AS d FROM credit_history_days WHERE profile_id = ?`, [profileId, profileId]);
+    let earliest = '';
+    for (const row of rows) {
+      const day = String((row && row.d) || '');
+      if (/^\d{4}-\d\d-\d\d$/.test(day) && (!earliest || day < earliest)) earliest = day;
+    }
+    return earliest || '';
   }
 
   async function listDailyUsageRange(uids, fromDate, toDate) {
@@ -610,11 +635,22 @@ function createCreditUsageStore(options = {}) {
     try { fs.chmodSync(dbPath, 0o600); } catch (_) {}
   }
 
-  async function saveModelRateLimit({ uid, modelId, modelName, resetAt, observedAt, source, reasonCode }) {
+  function normalizeRateLimitScope(scope) {
+    const value = scope === undefined || scope === null || scope === '' ? RATE_LIMIT_SCOPE_MODEL : String(scope);
+    if (value !== RATE_LIMIT_SCOPE_MODEL && value !== RATE_LIMIT_SCOPE_FREE) throw new Error('限流范围无效');
+    return value;
+  }
+
+  async function saveModelRateLimit({ uid, modelId, modelName, resetAt, observedAt, source, reasonCode, scope }) {
     await initialize();
     const accountUid = validIdentity(uid, 'uid');
-    const id = validIdentity(modelId, 'model id');
-    const name = String(modelName || '').slice(0, 256);
+    const limitScope = normalizeRateLimitScope(scope);
+    const id = limitScope === RATE_LIMIT_SCOPE_FREE ? FREE_QUOTA_LIMIT_MODEL_ID : validIdentity(modelId, 'model id');
+    // 免费额度记录的哨兵主键固定，但 model_name 要保留官方目录里的具体模型展示名，
+    // 这样限流弹窗能写清楚是哪个模型耗尽，不会只剩「免费额度」四个字。
+    const name = limitScope === RATE_LIMIT_SCOPE_FREE
+      ? String(modelName || '').trim().slice(0, 256) || FREE_QUOTA_LIMIT_NAME
+      : String(modelName || '').slice(0, 256);
     const observed = Number(observedAt);
     if (!Number.isSafeInteger(observed) || observed < 0) throw new Error('限流观察时间无效');
     let reset = resetAt === null || resetAt === undefined || resetAt === '' ? null : Number(resetAt);
@@ -624,9 +660,10 @@ function createCreditUsageStore(options = {}) {
     if (reason !== 6000 && reason !== 6004) throw new Error('不支持的模型限制 code');
     await db.run(
       `INSERT INTO model_rate_limit_records
-         (profile_id, uid, model_id, model_name, reset_at, observed_at, source, reason_code)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         (profile_id, uid, model_id, model_name, reset_at, observed_at, source, reason_code, scope)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(profile_id, uid, model_id) DO UPDATE SET
+         scope = excluded.scope,
          model_name = excluded.model_name,
          -- 生效中的 6004 额度耗尽 不能被后到的 6000 请求受限 降级 降级会让耗尽灯 
          -- 重置倒计时与跨账号去重一起失效 6004 已过期或新记录也是 6004 时才覆盖 
@@ -638,7 +675,12 @@ function createCreditUsageStore(options = {}) {
              AND model_rate_limit_records.reset_at IS NOT NULL
              AND model_rate_limit_records.reset_at > excluded.observed_at
              THEN model_rate_limit_records.reset_at
-           WHEN excluded.reset_at IS NULL THEN model_rate_limit_records.reset_at
+           -- 新记录没有解封时间时 只有旧的解封时间仍在未来才保留 过期的不能沿用
+           -- 否则 listModelRateLimits 会立刻按过期 reset_at 删掉刚写入的耗尽记录
+           WHEN excluded.reset_at IS NULL THEN
+             CASE WHEN model_rate_limit_records.reset_at IS NOT NULL
+               AND model_rate_limit_records.reset_at > excluded.observed_at
+               THEN model_rate_limit_records.reset_at END
            ELSE excluded.reset_at
          END,
          -- 观察时间只前进不后退 避免迟到的旧日志把记录改成更早的时间 
@@ -668,7 +710,7 @@ function createCreditUsageStore(options = {}) {
              THEN model_rate_limit_records.reason_code
            ELSE excluded.reason_code
          END`,
-      [profileId, accountUid, id, name, reset, observed, String(source || '').slice(0, 80), reason]
+      [profileId, accountUid, id, name, reset, observed, String(source || '').slice(0, 80), reason, limitScope]
     );
     try { fs.chmodSync(dbPath, 0o600); } catch (_) {}
   }
@@ -696,16 +738,17 @@ function createCreditUsageStore(options = {}) {
   // 成功回执：渲染端看到该模型刚刚跑完一次正常回复，说明这条限流记录已经不成立
   // （切号时把上个账号的 429 记到新账号、官方提前解封都会这样）。只删除不晚于回执
   // 时间的记录，避免把回执之后新出现的 429 一起抹掉。
-  async function clearModelRateLimit({ uid, modelId, clearedAt }) {
+  async function clearModelRateLimit({ uid, modelId, clearedAt, scope }) {
     await initialize();
     const accountUid = validIdentity(uid, 'uid');
-    const id = validIdentity(modelId, 'model id');
+    const limitScope = normalizeRateLimitScope(scope);
+    const id = limitScope === RATE_LIMIT_SCOPE_FREE ? FREE_QUOTA_LIMIT_MODEL_ID : validIdentity(modelId, 'model id');
     const timestamp = Number(clearedAt === undefined ? Date.now() : clearedAt);
     if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new Error('限流解除时间无效');
     const result = await db.run(
       `DELETE FROM model_rate_limit_records
-       WHERE profile_id = ? AND uid = ? AND model_id = ? AND observed_at <= ?`,
-      [profileId, accountUid, id, timestamp]
+       WHERE profile_id = ? AND uid = ? AND model_id = ? AND scope = ? AND observed_at <= ?`,
+      [profileId, accountUid, id, limitScope, timestamp]
     );
     return Number(result && result.changes) || 0;
   }
@@ -724,15 +767,16 @@ function createCreditUsageStore(options = {}) {
            OR (reset_at IS NULL AND observed_at <= ?)
            -- 官方成功用量晚于观察时间 说明这个账号在这个模型上确实跑通过 
            -- 这条 429 已不成立 切号错记 官方提前解封都走这里 
-           OR EXISTS (SELECT 1 FROM credit_usage_records
+           -- 免费额度是账号级记录 不能按某个模型的成功用量自愈 只认官方额度进度与解封时间
+           OR (model_rate_limit_records.scope <> 'free' AND EXISTS (SELECT 1 FROM credit_usage_records
                        WHERE credit_usage_records.profile_id = model_rate_limit_records.profile_id
                          AND credit_usage_records.uid = model_rate_limit_records.uid
                          AND credit_usage_records.model = model_rate_limit_records.model_id
-                         AND credit_usage_records.request_time > model_rate_limit_records.observed_at))`,
+                         AND credit_usage_records.request_time > model_rate_limit_records.observed_at)))`,
       [profileId, ...accountUids, timestamp, timestamp - UNKNOWN_RESET_RATE_LIMIT_TTL_MS]
     );
     const rows = await db.all(
-      `SELECT uid, model_id, model_name, reset_at, observed_at, source, reason_code
+      `SELECT uid, model_id, model_name, reset_at, observed_at, source, reason_code, scope
        FROM model_rate_limit_records
        WHERE profile_id = ? AND uid IN (${placeholders})
        ORDER BY uid ASC, observed_at DESC, model_id ASC`,
@@ -747,6 +791,7 @@ function createCreditUsageStore(options = {}) {
         resetAt: row.reset_at === null ? null : Number(row.reset_at),
         observedAt: Number(row.observed_at), source: String(row.source || ''),
         reasonCode: row.reason_code === null ? null : Number(row.reason_code),
+        scope: String(row.scope || RATE_LIMIT_SCOPE_MODEL),
       });
     }
     return result;
@@ -980,6 +1025,7 @@ function createCreditUsageStore(options = {}) {
 
   return {
     dailyUsageForUid,
+    earliestUsageDate,
     listDailyUsageRange,
     listRequestRows,
     listSyncedDayKeys,
@@ -1011,4 +1057,10 @@ function createCreditUsageStore(options = {}) {
   };
 }
 
-module.exports = { createCreditUsageStore };
+module.exports = {
+  createCreditUsageStore,
+  FREE_QUOTA_LIMIT_MODEL_ID,
+  FREE_QUOTA_LIMIT_NAME,
+  RATE_LIMIT_SCOPE_MODEL,
+  RATE_LIMIT_SCOPE_FREE,
+};

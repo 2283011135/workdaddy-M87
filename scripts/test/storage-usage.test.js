@@ -174,6 +174,97 @@ test('CodeDaddy 多根目录独立统计，清理摘要与磁盘信息按契约�
   assert.equal(plain(create().getOverview()).categories.logs.lastResult, null, '损坏的摘要文件按无记录处理');
 });
 
+// 直接执行 storage-usage.js 中安装回滚点分类的真实源码切片，避免以桩函数替代实现。
+const storageUsageSource = read('scripts/storage-usage.js');
+function setupBackupSlice() {
+  const start = storageUsageSource.indexOf('function resolveSetupBackupOptions(');
+  const end = storageUsageSource.indexOf('async function inspectBackupsDetailed(', start);
+  assert.ok(start > 0 && end > start, '安装回滚点分类源码必须可定位');
+  const sandbox = { setupBackupCleanup: require('../setup-backup-cleanup.js'), absolutePath: (v) => typeof v === 'string' && v && path.isAbsolute(v) ? path.resolve(v) : '', PREVIEW_ITEMS_LIMIT: 100 };
+  vm.createContext(sandbox);
+  return vm.runInContext(storageUsageSource.slice(start, end) + '\n({ inspectSetupBackupItems, previewSetupBackupCleanup, runSetupBackupCleanup });', sandbox, { filename: 'storage-usage-setup-backup.js' });
+}
+function makeSetupBackup(parent, appBase, name, profileId, bytes, options = {}) {
+  const dir = path.join(parent, name); fs.mkdirSync(dir, { recursive: true });
+  if (profileId !== null) { touch(path.join(dir, 'scripts', 'profile-id.txt'), 0); fs.writeFileSync(path.join(dir, 'scripts', 'profile-id.txt'), profileId); }
+  if (bytes > 0) touch(path.join(dir, 'payload.bin'), bytes);
+  if (options.readOnlyFile) fs.chmodSync(path.join(dir, 'payload.bin'), 0o444);
+  if (options.innerLinkTarget) assert.equal(linkDir(options.innerLinkTarget, path.join(dir, 'linked')), true);
+  return dir;
+}
+const setupBackupFixture = (t, appBase = 'WorkDaddy', profileId = 'workbuddy-cn') => {
+  const parent = tempDir(t), dataDir = tempDir(t), appDir = path.join(parent, appBase), external = tempDir(t);
+  fs.mkdirSync(appDir, { recursive: true });
+  touch(path.join(appDir, 'scripts', 'current.txt'), 11); touch(path.join(dataDir, 'appdata-keep', 'user.json'), 77); touch(path.join(external, 'sentinel.bin'), 333);
+  const eligibleA = makeSetupBackup(parent, appBase, `${appBase}.setup-backup-20261201120000`, profileId, 120);
+  const eligibleB = makeSetupBackup(parent, appBase, `${appBase}.setup-failed-20261202120000-new`, profileId, 80, { readOnlyFile: true, innerLinkTarget: external });
+  const active = makeSetupBackup(parent, appBase, `${appBase}.old-20261203120000`, profileId, 60);
+  const foreign = makeSetupBackup(parent, appBase, `${appBase}.setup-backup-20261204120000`, 'codebuddy-cn', 999);
+  assert.equal(linkDir(external, path.join(parent, `${appBase}.setup-backup-20261205120000`)), true);
+  for (const name of [`${appBase}.setup-backup-notastamp`, `${appBase}.setup-backup-20261206120000-extra`, 'OtherApp.setup-backup-20261207120000']) {
+    fs.mkdirSync(path.join(parent, name), { recursive: true }); touch(path.join(parent, name, 'keep.bin'), 400);
+  }
+  return { parent, appDir, dataDir, external, eligibleA, eligibleB, active, foreign };
+};
+
+test('setupBackup 分类：未传 appDir 不变，传入后仅列严格白名单并排除活跃回滚点', async (t) => {
+  const f = setupBackupFixture(t), base = { dataDir: f.dataDir, profile: WB, platform: 'win32', sharedDataDir: f.dataDir };
+  const without = storageUsage.createStorageUsageService(base);
+  const plainOverview = plain(without.getOverview());
+  assert.deepEqual(Object.keys(plainOverview.categories), ['clientTemp', 'logs', 'backups', 'clientData']); assert.equal(plainOverview.cleanableBytes, 0);
+  assert.equal(without.previewSetupBackupCleanup().supported, false); assert.equal(without.previewSetupBackupCleanup().cleanableCount, 0);
+  assert.deepEqual(plain(await without.runSetupBackupCleanup()), { removed: 0, removedBytes: 0, skipped: 0, failed: 0, scanned: 0, kept: [], failures: [], markerWritten: false });
+  assert.equal(fs.existsSync(f.eligibleA), true);
+  const slice = setupBackupSlice(), sliceItems = slice.inspectSetupBackupItems({ appDir: f.appDir, profileId: WB.id, activeBackupDir: f.active, includeSize: true });
+  assert.deepEqual(plain(sliceItems.items.map((item) => item.name)), [
+    'WorkDaddy.setup-backup-20261205120000', 'WorkDaddy.setup-backup-20261204120000', 'WorkDaddy.old-20261203120000',
+    'WorkDaddy.setup-failed-20261202120000-new', 'WorkDaddy.setup-backup-20261201120000',
+  ]);
+  const slicePreview = slice.previewSetupBackupCleanup({ appDir: f.appDir, profileId: WB.id, activeBackupDir: f.active });
+  assert.equal(slicePreview.cleanableCount, 2); assert.equal(slicePreview.cleanableBytes, 224); assert.equal(slicePreview.activeCount, 1);
+  assert.doesNotMatch(JSON.stringify(slicePreview), /WorkDaddy\.setup-backup|WorkDaddy\.old|path/);
+
+  const withApp = storageUsage.createStorageUsageService({ ...base, appDir: f.appDir, activeBackupDir: f.active });
+  await withApp.refresh();
+  const overview = plain(withApp.getOverview()), category = overview.categories.setupBackup;
+  assert.equal(category.supported, true); assert.equal(category.bytes, 1307);
+  assert.equal(category.cleanableBytes, 224); assert.equal(category.cleanableCount, 2);
+  assert.equal(category.activeCount, 1); assert.equal(category.activeBytes, 72);
+  assert.equal(category.retainedCount, 3); assert.equal(category.retainedBytes, 1083);
+  assert.ok(overview.cleanableBytes >= 224, '安装回滚点可清理体积计入总可清理合计');
+  assert.deepEqual(category.items.map((item) => [item.eligible, item.reason]), [
+    [false, 'reparse-point'], [false, 'profile-mismatch'],
+    [false, 'active-rollback'], [true, ''], [true, ''],
+  ]);
+  assert.equal(category.items.some((item) => item.name || item.path), false, '分类数据不得落目录名与路径');
+  assert.doesNotMatch(JSON.stringify(category), /WorkDaddy|appdata-keep/);
+  const preview = withApp.previewSetupBackupCleanup();
+  assert.equal(preview.cleanableCount, 2); assert.equal(preview.activeCount, 1); assert.equal(preview.totalCount, 5);
+  assert.doesNotMatch(JSON.stringify(preview), /WorkDaddy|appdata-keep/);
+});
+
+test('setupBackup 清理：只读文件与 junction 不误删，失败降级与清理结果如实返回', async (t) => {
+  const f = setupBackupFixture(t), base = { dataDir: f.dataDir, profile: WB, platform: 'win32', sharedDataDir: f.dataDir, appDir: f.appDir, activeBackupDir: f.active };
+  const service = storageUsage.createStorageUsageService(base);
+  const failed = plain(await service.runSetupBackupCleanup({ rmSync: () => { throw new Error('EBUSY'); }, maxAttempts: 1, retryDelayMs: 0 }));
+  assert.equal(failed.removed, 0); assert.equal(failed.failed, 2); assert.equal(failed.markerWritten, false); assert.equal(failed.failures.length, 2);
+  assert.ok(failed.failures.every((item) => item.reason.includes('EBUSY'))); assert.equal(fs.existsSync(f.eligibleA), true); assert.equal(fs.existsSync(f.eligibleB), true);
+  assert.equal(service.getOverview().categories.setupBackup.lastResult.failed, 2);
+  const done = plain(await service.runSetupBackupCleanup({ maxAttempts: 1, retryDelayMs: 0 }));
+  assert.equal(done.removed, 2); assert.equal(done.removedBytes, 224); assert.equal(done.failed, 0); assert.equal(done.scanned, 5); assert.equal(done.markerWritten, true);
+  assert.deepEqual(done.kept.map((item) => item.reason), ['reparse-point', 'profile-mismatch', 'active-rollback']);
+  assert.equal(fs.existsSync(f.eligibleA), false); assert.equal(fs.existsSync(f.eligibleB), false);
+  assert.equal(fs.existsSync(f.active), true); assert.equal(fs.existsSync(f.foreign), true);
+  assert.equal(fs.existsSync(path.join(f.appDir, 'scripts', 'current.txt')), true); assert.equal(fs.existsSync(path.join(f.dataDir, 'appdata-keep', 'user.json')), true);
+  assert.equal(fs.existsSync(path.join(f.external, 'sentinel.bin')), true, '备份内外 junction 目标均不得被跟随删除');
+  assert.equal(fs.existsSync(path.join(f.dataDir, 'update', 'setup-backup-cleanup.json')), true);
+  await service.refresh();
+  const after = plain(service.getOverview()).categories.setupBackup;
+  assert.equal(after.cleanableCount, 0); assert.equal(after.activeCount, 1); assert.equal(after.cleanableBytes, 0);
+  assert.equal(after.lastResult.removed, 2); assert.equal(after.lastResult.removedBytes, 224); assert.equal(after.lastResult.retainedRecovery, 1);
+  assert.doesNotMatch(JSON.stringify(after.lastResult), /WorkDaddy|appdata-keep/);
+});
+
 function uiEl() {
   return { textContent: '', innerHTML: '', className: '', disabled: false, style: {}, handlers: {}, children: [], addEventListener(type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); }, removeEventListener() {}, click() { for (const fn of this.handlers.click || []) fn({ stopPropagation() {}, target: this }); }, focus() {}, appendChild(node) { this.children.push(node); return node; }, remove() {} };
 }
@@ -207,7 +298,7 @@ function uiHarness(options = {}) {
     Promise, JSON, Number, String, Array, Object, Error, Math,
   };
   vm.createContext(sandbox);
-  const start = injectSource.indexOf('function wireStorageUsage() {'), end = injectSource.indexOf('function wireClientLaunchSettings() {', start);
+  const start = injectSource.indexOf('function wireStorageUsage() {'), end = injectSource.indexOf('function wireClientLaunchSettings(scope) {', start);
   vm.runInContext(injectSource.slice(start, end), sandbox, { filename: 'inject-storage-usage.js' });
   return { sandbox, calls, elements, rows };
 }

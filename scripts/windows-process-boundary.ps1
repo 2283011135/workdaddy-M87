@@ -474,6 +474,7 @@ function Stop-VerifiedProcess {
       -not [StringComparer]::Ordinal.Equals([string]$current.CommandLine, [string]$Process.CommandLine)) {
     throw "PID $targetPid 在终止前发生身份变化"
   }
+  Assert-SameProcessOwner -Process $current
   $taskkill = Join-Path ([Environment]::SystemDirectory) 'taskkill.exe'
   & $taskkill /F /PID $targetPid 2>$null | Out-Null
   $taskkillFailed = $LASTEXITCODE -ne 0
@@ -497,14 +498,141 @@ function Stop-VerifiedProcess {
   throw "已验证进程 PID=$targetPid 未退出"
 }
 
+function Resolve-ExpectedNativeLauncher {
+  param(
+    [Parameter(Mandatory = $true)][string]$AppDir,
+    [Parameter(Mandatory = $true)][string]$Profile
+  )
+  $fileBase = @{
+    'workbuddy-cn' = 'WorkDaddy'
+    'workbuddy-ai' = 'WorkDaddyAI'
+    'codebuddy-cn' = 'CodeDaddyCN'
+    'codebuddy-intl' = 'CodeDaddy'
+  }[$Profile]
+  if ([string]::IsNullOrWhiteSpace($fileBase)) { throw "不支持的 profile: $Profile" }
+  $primary = Join-Path $AppDir ($fileBase + 'Launcher.exe')
+  if (Test-Path -LiteralPath $primary -PathType Leaf) { return $primary }
+  # 动态拼接旧名，避免打包脚本的品牌字符串替换把回退分支改写成产品专属名。
+  $legacyName = 'WorkDaddy' + 'Launcher.exe'
+  $legacy = Join-Path $AppDir $legacyName
+  $profileIdFile = Join-Path $AppDir 'scripts\profile-id.txt'
+  $profileId = if (Test-Path -LiteralPath $profileIdFile -PathType Leaf) {
+    (Get-Content -LiteralPath $profileIdFile -Raw -ErrorAction Stop).Trim()
+  } else { '' }
+  if (Test-Path -LiteralPath $legacy -PathType Leaf) {
+    if ([string]::IsNullOrWhiteSpace($profileId) -or $profileId -ieq $Profile) { return $legacy }
+  }
+  return $primary
+}
+
+function Assert-ExpectedNativeLauncherPath {
+  param(
+    [Parameter(Mandatory = $true)][string]$ExpectedLauncher,
+    [Parameter(Mandatory = $true)][string]$AppDir
+  )
+  # 纯字符串路径比较：回滚时 $AppDir 可能已被移入 .old，不能要求文件当前存在。
+  $allowedNames = @('WorkDaddy', 'WorkDaddyAI', 'CodeDaddyCN', 'CodeDaddy') | ForEach-Object { $_ + 'Launcher.exe' }
+  $name = [IO.Path]::GetFileName($ExpectedLauncher)
+  if ($name -notin $allowedNames) {
+    throw "不允许的原生启动器镜像名: $name"
+  }
+  if (-not [IO.Path]::IsPathRooted($ExpectedLauncher)) {
+    throw "原生启动器路径不是绝对路径: $ExpectedLauncher"
+  }
+  $parent = [IO.Path]::GetFullPath((Split-Path -Parent $ExpectedLauncher)).TrimEnd('\', '/')
+  $app = [IO.Path]::GetFullPath($AppDir).TrimEnd('\', '/')
+  if (-not [StringComparer]::OrdinalIgnoreCase.Equals($parent, $app)) {
+    throw "原生启动器不在目标安装目录内: $ExpectedLauncher"
+  }
+  return $ExpectedLauncher
+}
+
+function Get-NativeLauncherHelperArguments {
+  # 常驻原生启动器命令行只有 EXE 自身，偶尔带 --desktop-shell-relaunch 或 --profile/--app-dir；
+  # 同镜像 helper 属于停止、安装或诊断流程，不能当作常驻宿主终止。
+  return @(
+    '--stop-lifecycle', '--self-test', '--check-workbuddy', '--list-workbuddy',
+    '--check-elevated-session', '--terminate-workbuddy', '--desktop-token-status',
+    '--elevated-session-consent', '--relaunch-workbuddy',
+    '--accept-elevated-session', '--file-version', '--launch-context', '--target-info'
+  )
+}
+
+function Test-NativeLauncherIdentity {
+  param(
+    [Parameter(Mandatory = $true)]$Process,
+    [Parameter(Mandatory = $true)][string]$ExpectedLauncher
+  )
+  $helperArguments = Get-NativeLauncherHelperArguments
+  $expectedName = [IO.Path]::GetFileName($ExpectedLauncher)
+  if ([string]$Process.Name -ine $expectedName) { return $false }
+  if (-not (Test-SameWindowsPath -Left ([string]$Process.ExecutablePath) -Right $ExpectedLauncher)) { return $false }
+  $arguments = @($Process.Arguments)
+  if ($arguments.Count -eq 0) { return $false }
+  if (-not (Test-StrictCommandTokenPath -Token $arguments[0] -ExpectedPath $ExpectedLauncher)) { return $false }
+  for ($index = 1; $index -lt $arguments.Count; $index++) {
+    if ($helperArguments -contains [string]$arguments[$index]) { return $false }
+  }
+  # 路径与镜像都已精确匹配当前安装的启动器，属主不同必须失败关闭而不能静默忽略，
+  # 否则残留的跨用户句柄会让整目录 Move-Item 持续失败。
+  Assert-SameProcessOwner -Process $Process
+  return $true
+}
+
+function Get-VerifiedNativeLaunchers {
+  param([Parameter(Mandatory = $true)][string]$ExpectedLauncher)
+  $name = [IO.Path]::GetFileName($ExpectedLauncher).Replace("'", "''")
+  $sessionId = [int](Get-Process -Id $PID -ErrorAction Stop).SessionId
+  $rows = @(Get-CimInstance Win32_Process `
+    -Filter ("Name = '{0}' AND SessionId = {1}" -f $name, $sessionId) -ErrorAction Stop)
+  $helperArguments = Get-NativeLauncherHelperArguments
+  $matches = @()
+  foreach ($row in $rows) {
+    # 先按镜像路径与 helper 参数过滤，再读取属主，避免同会话其它用户或提权 helper 触发 GetOwner 拒绝访问。
+    if (-not (Test-SameWindowsPath -Left ([string]$row.ExecutablePath) -Right $ExpectedLauncher)) { continue }
+    $tokens = @(ConvertTo-WindowsCommandLineArgs -CommandLine ([string]$row.CommandLine))
+    if ($tokens.Count -eq 0 -or ($tokens.Count -gt 1 -and ($helperArguments -contains [string]$tokens[1]))) { continue }
+    $record = Get-StrictProcessRecord -ProcessId ([int]$row.ProcessId)
+    if ($null -eq $record) { continue }   # 进程刚退出，非错误
+    if (Test-NativeLauncherIdentity -Process $record -ExpectedLauncher $ExpectedLauncher) {
+      $matches += ,$record
+    }
+  }
+  return $matches
+}
+
+function Stop-VerifiedNativeLauncher {
+  param([Parameter(Mandatory = $true)][string]$ExpectedLauncher)
+  # 停止前先尽量温和关闭顶层窗口，失败不阻塞，随后仍由精确身份校验强制兜底。
+  foreach ($windowProcess in @(Get-VerifiedNativeLaunchers -ExpectedLauncher $ExpectedLauncher)) {
+    try {
+      $nativeProcess = Get-Process -Id ([int]$windowProcess.ProcessId) -ErrorAction SilentlyContinue
+      if ($nativeProcess) { [void]$nativeProcess.CloseMainWindow() }
+    } catch {}
+  }
+  foreach ($p in @(Get-VerifiedNativeLaunchers -ExpectedLauncher $ExpectedLauncher)) {
+    Stop-VerifiedProcess -Process $p
+  }
+  $left = @(Get-VerifiedNativeLaunchers -ExpectedLauncher $ExpectedLauncher)
+  if ($left.Count -gt 0) { throw "原生启动器终止后复活: PID=$($left[0].ProcessId)" }
+}
+
 function Stop-VerifiedWorkDaddyLifecycle {
   param(
     [Parameter(Mandatory = $true)][string]$DataDir,
     [Parameter(Mandatory = $true)][int]$Port,
     [Parameter(Mandatory = $true)][string]$ExpectedWatchdogScript,
-    [Parameter(Mandatory = $true)][string]$ExpectedDaemonScript
+    [Parameter(Mandatory = $true)][string]$ExpectedDaemonScript,
+    [string]$ExpectedNativeLauncher = ''
   )
   $scriptsDir = Split-Path -Parent $ExpectedDaemonScript
+  $appDir = Split-Path -Parent $scriptsDir
+  if (-not [string]::IsNullOrWhiteSpace($ExpectedNativeLauncher)) {
+    [void](Assert-ExpectedNativeLauncherPath -ExpectedLauncher $ExpectedNativeLauncher -AppDir $appDir)
+    # 必须先停常驻原生启动器：它在 daemon/watchdog 被杀后会重新拉起 win-launcher.js，
+    # 且其自身镜像句柄会锁住安装目录，使整目录 Move-Item 必然失败。
+    Stop-VerifiedNativeLauncher -ExpectedLauncher $ExpectedNativeLauncher
+  }
   $expectedLauncherScript = Join-Path $scriptsDir 'win-launcher.js'
   # The launcher itself runs from the packaged Node runtime and can keep
   # runtime\node\node.exe locked while it waits for CDP or a retry window.
@@ -604,8 +732,7 @@ function Stop-VerifiedWorkDaddyLifecycle {
   if ($null -ne (Get-UniqueListeningProcessId -Port $Port)) {
     throw "端口 $Port 未释放"
   }
-  if ($staleWatchdogPidFile) {
-    if (-not (Test-Path -LiteralPath $pidFile)) { return }
+  if ($staleWatchdogPidFile -and (Test-Path -LiteralPath $pidFile)) {
     $currentPidText = (Get-Content -LiteralPath $pidFile -Raw -ErrorAction Stop).Trim()
     if ($currentPidText -cne [string]$watchdogPid) {
       throw 'watchdog.pid 在清理前发生变化'
@@ -617,6 +744,19 @@ function Stop-VerifiedWorkDaddyLifecycle {
     Remove-Item -LiteralPath $pidFile -Force -ErrorAction Stop
   }
   [void](Wait-VerifiedFileUnlocked -Path (Join-Path $scriptsDir 'runtime\node\node.exe'))
+  if (-not [string]::IsNullOrWhiteSpace($ExpectedNativeLauncher)) {
+    [void](Wait-VerifiedFileUnlocked -Path $ExpectedNativeLauncher)
+    # 等待并检查原生启动器是否被托盘或快捷方式重新拉起，避免进入 backup 后再锁住目录。
+    Stop-VerifiedNativeLauncher -ExpectedLauncher $ExpectedNativeLauncher
+    [void](Wait-VerifiedFileUnlocked -Path $ExpectedNativeLauncher)
+  }
+  if ($null -ne (Get-UniqueNodeProcessForScript -ExpectedScript $ExpectedWatchdogScript) -or
+      $null -ne (Get-UniqueNodeProcessForScript -ExpectedScript $ExpectedDaemonScript)) {
+    throw 'stop 阶段结束后 watchdog/daemon 再次启动，拒绝进入 backup'
+  }
+  if ($null -ne (Get-UniqueListeningProcessId -Port $Port)) {
+    throw "stop 阶段结束后端口 $Port 被重新监听，拒绝进入 backup"
+  }
 }
 
 function Assert-DaemonStatusIdentity {
@@ -713,9 +853,103 @@ function Release-VerifiedLauncherLock {
   throw "launcher.cmd 文件锁未释放: $LauncherPath"
 }
 
-function Stop-VerifiedWorkBuddyProcesses {
-  param([Parameter(Mandatory = $true)][string]$ProcessName)
-  if ($ProcessName -notmatch '^(?i:WorkBuddy Code CN|WorkBuddy Code|WorkBuddyAI|WorkBuddy|CodeBuddy CN|CodeBuddy)\.exe$') {
+function Test-OfficialStubHelperCommandLine {
+  param([AllowNull()][string]$CommandLine)
+  $text = [string]$CommandLine
+  # 5.14.2 官方自更新会保留 --wb-activation-tray-host 托盘宿主与 wb-stub-heal-*.cjs
+  # 自愈进程；它们不是用户主窗口，也不该触发「多个安装目录」误判或被当作待停主进程。
+  return ($text -match '--wb-activation-tray-host' -or
+    $text -match 'wb-stub-heal-[^"''\s]*\.cjs\b')
+}
+
+function Get-WorkBuddyProcessNamesForProfile {
+  param([Parameter(Mandatory = $true)][string]$Profile)
+  $nameMap = @{
+    'workbuddy-cn' = @('WorkBuddy.exe', 'WorkBuddy-app.exe')
+    'workbuddy-ai' = @('WorkBuddyAI.exe', 'WorkBuddyAI-app.exe', 'WorkBuddy-app.exe')
+    'codebuddy-cn' = @('WorkBuddy Code CN.exe', 'CodeBuddy CN.exe', 'CodeBuddy.exe')
+    'codebuddy-intl' = @('WorkBuddy Code.exe', 'CodeBuddy.exe')
+  }
+  if (-not $nameMap.ContainsKey($Profile)) { throw "不支持的 profile: $Profile" }
+  return @($nameMap[$Profile])
+}
+
+function Get-WorkBuddyExclusiveBinaryNames {
+  return @{
+    'workbuddy-cn' = @('WorkBuddy.exe')
+    'workbuddy-ai' = @('WorkBuddyAI.exe', 'WorkBuddyAI-app.exe')
+    'codebuddy-cn' = @('WorkBuddy Code CN.exe', 'CodeBuddy CN.exe')
+    'codebuddy-intl' = @('WorkBuddy Code.exe')
+  }
+}
+
+function Get-WorkDaddyInstallRoot {
+  param([Parameter(Mandatory = $true)][string]$BinaryPath)
+  $full = [IO.Path]::GetFullPath($BinaryPath)
+  $dir = [IO.Path]::GetDirectoryName($full)
+  if ([string]::IsNullOrEmpty($dir)) { return $full }
+  $dir = $dir.TrimEnd('\', '/')
+  $parent = [IO.Path]::GetDirectoryName($dir)
+  if ($parent) {
+    $parentTrim = $parent.TrimEnd('\', '/')
+    if ([IO.Path]::GetFileName($parentTrim) -ieq 'versions') {
+      $root = [IO.Path]::GetDirectoryName($parentTrim)
+      if ($root) { return $root.TrimEnd('\', '/') }
+    }
+  }
+  return $dir
+}
+
+function Test-WorkBuddyProcessOwnedByInstall {
+  param(
+    [Parameter(Mandatory = $true)]$Process,
+    [string]$AppDir = '',
+    [string]$Profile = ''
+  )
+  $exeRaw = [string]$Process.ExecutablePath
+  if ([string]::IsNullOrWhiteSpace($exeRaw) -or -not [IO.Path]::IsPathRooted($exeRaw)) { return $false }
+  $exe = [IO.Path]::GetFullPath($exeRaw).TrimEnd('\', '/')
+  if (-not [string]::IsNullOrWhiteSpace($AppDir)) {
+    $appRoot = [IO.Path]::GetFullPath($AppDir).TrimEnd('\', '/')
+    if ([StringComparer]::OrdinalIgnoreCase.Equals($exe, $appRoot) -or
+        $exe.StartsWith($appRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+      return $true
+    }
+  }
+  $installRoot = Get-WorkDaddyInstallRoot -BinaryPath $exe
+  $exclusive = Get-WorkBuddyExclusiveBinaryNames
+  $owners = 0
+  $belongs = $false
+  foreach ($profileKey in @($exclusive.Keys)) {
+    $present = $false
+    foreach ($binaryName in @($exclusive[$profileKey])) {
+      $candidate = Join-Path $installRoot $binaryName
+      if (Test-Path -LiteralPath $candidate -PathType Leaf) { $present = $true; break }
+    }
+    if ($present) {
+      $owners++
+      if ($profileKey -ieq $Profile) { $belongs = $true }
+    }
+  }
+  if ($owners -gt 0) { return $belongs }
+  if ([string]::IsNullOrWhiteSpace($Profile)) { return $false }
+  # 安装根没有独占文件证据时只信任本产品独占的可执行文件名，共用实体名 WorkBuddy-app.exe 不误杀。
+  $exeName = [IO.Path]::GetFileName($exe)
+  if ($exclusive.ContainsKey($Profile)) {
+    foreach ($ownName in @($exclusive[$Profile])) {
+      if ([StringComparer]::OrdinalIgnoreCase.Equals($exeName, $ownName)) { return $true }
+    }
+  }
+  return $false
+}
+
+function Get-VerifiedWorkBuddyProcessRecords {
+  param(
+    [Parameter(Mandatory = $true)][string]$ProcessName,
+    [string]$AppDir = '',
+    [string]$Profile = ''
+  )
+  if ($ProcessName -notmatch '^(?i:WorkBuddy Code CN|WorkBuddy Code|WorkBuddyAI-app|WorkBuddyAI|WorkBuddy-app|WorkBuddy|CodeBuddy CN|CodeBuddy)\.exe$') {
     throw "不允许的 WorkBuddy profile 进程名: $ProcessName"
   }
   $rows = @(Get-CimInstance Win32_Process -Filter ("Name = '{0}'" -f $ProcessName) -ErrorAction Stop)
@@ -725,8 +959,25 @@ function Stop-VerifiedWorkBuddyProcesses {
     if ($null -eq $record) { throw "WorkBuddy PID=$($row.ProcessId) 在身份验证期间消失" }
     if ([string]$record.Name -ine $ProcessName) { throw "WorkBuddy PID=$($record.ProcessId) 镜像名不匹配" }
     Assert-SameProcessOwner -Process $record
+    if (Test-OfficialStubHelperCommandLine -CommandLine ([string]$record.CommandLine)) { continue }
+    if (-not [string]::IsNullOrWhiteSpace($AppDir) -or -not [string]::IsNullOrWhiteSpace($Profile)) {
+      if (-not (Test-WorkBuddyProcessOwnedByInstall -Process $record -AppDir $AppDir -Profile $Profile)) { continue }
+    }
     $records += ,$record
   }
+  return $records
+}
+
+function Stop-VerifiedWorkBuddyProcesses {
+  param(
+    [Parameter(Mandatory = $true)][string]$ProcessName,
+    [string]$AppDir = '',
+    [string]$Profile = ''
+  )
+  if ($ProcessName -notmatch '^(?i:WorkBuddy Code CN|WorkBuddy Code|WorkBuddyAI-app|WorkBuddyAI|WorkBuddy-app|WorkBuddy|CodeBuddy CN|CodeBuddy)\.exe$') {
+    throw "不允许的 WorkBuddy profile 进程名: $ProcessName"
+  }
+  $records = @(Get-VerifiedWorkBuddyProcessRecords -ProcessName $ProcessName -AppDir $AppDir -Profile $Profile)
   if ($records.Count -eq 0) { return 0 }
   $paths = @($records | ForEach-Object { (Resolve-StrictWindowsPath -Path ([string]$_.ExecutablePath)).ToLowerInvariant() } | Sort-Object -Unique)
   if ($paths.Count -ne 1) {
@@ -736,4 +987,41 @@ function Stop-VerifiedWorkBuddyProcesses {
     Stop-VerifiedProcess -Process $record
   }
   return $records.Count
+}
+
+function Stop-VerifiedWorkBuddyForUpdate {
+  param(
+    [Parameter(Mandatory = $true)][string]$AppDir,
+    [Parameter(Mandatory = $true)][string]$Profile,
+    [int]$GraceSeconds = 8
+  )
+  $processNames = @(Get-WorkBuddyProcessNamesForProfile -Profile $Profile)
+  $records = @()
+  foreach ($processName in $processNames) {
+    $records += @(Get-VerifiedWorkBuddyProcessRecords -ProcessName $processName -AppDir $AppDir -Profile $Profile)
+  }
+  if ($records.Count -eq 0) { return 0 }
+  $paths = @($records | ForEach-Object { (Resolve-StrictWindowsPath -Path ([string]$_.ExecutablePath)).ToLowerInvariant() } | Sort-Object -Unique)
+  if ($paths.Count -ne 1) {
+    throw "检测到当前 profile 的多个 WorkBuddy 安装正在运行，拒绝自动停止"
+  }
+  # 先对归属当前产品与安装根的宿主窗口发送关闭请求，关闭到托盘不算退出，仍以进程存活为准。
+  foreach ($record in $records) {
+    try {
+      $hostProcess = Get-Process -Id ([int]$record.ProcessId) -ErrorAction Stop
+      [void]$hostProcess.CloseMainWindow()
+    } catch {}
+  }
+  $graceDeadline = (Get-Date).AddSeconds([Math]::Max(0, $GraceSeconds))
+  while ($true) {
+    $alive = @($records | Where-Object { $null -ne (Get-Process -Id ([int]$_.ProcessId) -ErrorAction SilentlyContinue) })
+    if ($alive.Count -eq 0) { return $records.Count }
+    if ((Get-Date) -ge $graceDeadline) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  $stopped = 0
+  foreach ($processName in $processNames) {
+    $stopped += [int](Stop-VerifiedWorkBuddyProcesses -ProcessName $processName -AppDir $AppDir -Profile $Profile)
+  }
+  return $stopped
 }

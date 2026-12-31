@@ -46,6 +46,11 @@ test('资产筛选按平台与版本，只取受管文件', () => {
   const filtered = selectAssets(extra, { version: VERSION, platforms: 'windows' });
   assert.ok(!filtered.uploads.includes('workdaddy-Setup-5.2.0.9.exe') && !filtered.uploads.includes('build-win.log'));
   assert.ok(filtered.ignored.includes('M87shaonv-workdaddy-M87-v5.2.0.10.zip'));
+  const delta = PRODUCTS.map((p) => p + '-Delta-' + VERSION + '.zip');
+  const withDelta = selectAssets(ALL_ASSETS.concat(delta), { version: VERSION, platforms: 'windows' });
+  assert.equal(withDelta.uploads.filter((name) => name.includes('-Delta-')).length, 4, 'Delta 资产纳入 Gitee 镜像');
+  for (const name of delta) assert.equal(isManagedAssetName(name, VERSION), true);
+  assert.ok(withDelta.uploads.includes(delta[0]));
 });
 test('配额守卫按实际体积拦截超额上传', () => {
   const files = ALL_ASSETS.map((name) => ({
@@ -66,13 +71,13 @@ test('清理旧版本整条发行版，保留当前版本与源码包', () => {
   const downloadRoot = giteeDownloadRoot(DEFAULT_REPO, TAG);
   const releases = [
     { id: 10, tag_name: 'v5.2.0.10', assets: [{ id: 1, name: 'workdaddy-Setup-5.2.0.10.exe', browser_download_url: downloadRoot + '/workdaddy-Setup-5.2.0.10.exe' }] },
-    { id: 9, tag_name: 'v5.2.0.9', assets: [{ id: 2, name: 'workdaddy-Setup-5.2.0.9.exe' }, { id: 3, name: 'SHA256SUMS.txt' }, { id: 4, name: 'M87monster-workdaddy-M87-v5.2.0.9.zip' }] },
+    { id: 9, tag_name: 'v5.2.0.9', assets: [{ id: 2, name: 'workdaddy-Setup-5.2.0.9.exe' }, { id: 3, name: 'SHA256SUMS.txt' }, { id: 6, name: 'WorkDaddy-CN-Delta-5.2.0.9.zip' }, { id: 4, name: 'M87monster-workdaddy-M87-v5.2.0.9.zip' }] },
     { id: 8, tag_name: 'v5.2.0.8', assets: [{ id: 5, name: 'workdaddy-Portable-5.2.0.8.zip' }] },
   ];
   const opts = { keep: 1, currentReleaseId: 10, versionOf: releaseVersion, compareVersions };
   const deletions = planPrune(releases, opts);
   assert.deepEqual(deletions.map((item) => item.tag), ['v5.2.0.9', 'v5.2.0.8']);
-  assert.deepEqual(deletions[0].assets.map((asset) => asset.name), ['workdaddy-Setup-5.2.0.9.exe', 'SHA256SUMS.txt']);
+  assert.deepEqual(deletions[0].assets.map((asset) => asset.name), ['workdaddy-Setup-5.2.0.9.exe', 'SHA256SUMS.txt', 'WorkDaddy-CN-Delta-5.2.0.9.zip']);
   assert.deepEqual(planPrune(releases, { ...opts, keep: 2 }).map((item) => item.tag), ['v5.2.0.8']);
 });
 test('说明、参数与脱敏', () => {

@@ -79,7 +79,8 @@ try {
     -DataDir $dataDir `
     -Port $uiPort `
     -ExpectedWatchdogScript (Join-Path $AppDir 'scripts\watchdog.js') `
-    -ExpectedDaemonScript (Join-Path $AppDir 'scripts\daemon.js')
+    -ExpectedDaemonScript (Join-Path $AppDir 'scripts\daemon.js') `
+    -ExpectedNativeLauncher (Resolve-ExpectedNativeLauncher -AppDir $AppDir -Profile $Profile)
   Write-InstallLine '  已停止并清理当前 profile 的旧守护进程。'
 } catch {
   $stopError = $_.Exception.Message

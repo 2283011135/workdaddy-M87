@@ -61,7 +61,12 @@ test('发布前校验 12 个包与 ZIP 运行时文件', () => {
   assert.match(publishZip, /Start-\$base\.cmd/, '必需清单必须按包名前缀推导');
   assert.match(publishZip, /\$profileMapJson[\s\S]*?BUILD_PRODUCTS/, '产品与 fileBase 的映射必须取自 profiles.js');
   assert.match(publishZip, /的 profile-id 是/, 'profile-id 内容必须与包名对应，防止装错产品');
-  assert.match(workflow, /SHA256SUMS\.txt 必须覆盖 24 个三平台发布资产/);
+  assert.match(workflow, /SHA256SUMS\.txt 必须覆盖 \$expectedCount 个三平台发布资产/);
+  assert.match(workflow, /Build Windows delta packages/);
+  assert.match(workflow, /--select-previous/);
+  assert.match(workflow, /gh release download/);
+  assert.match(workflow, /--delta-meta/);
+  assert.match(workflow, /\*-Delta-\*\.zip/);
 });
 
 test('发布流水线同时构建 Linux 与 macOS 安装包', () => {
@@ -97,9 +102,20 @@ test('macOS DMG 创建对 hdiutil Resource busy 抖动做有限重试', () => {
   assert.doesNotMatch(mac, /^hdiutil create /m, '不能保留无重试的裸 hdiutil create');
 });
 
+test('macOS DMG 校验卸载失败不阻断发布', () => {
+  assert.match(workflow, /detach_dmg\(\) \{/, '校验步骤必须集中封装 DMG 卸载');
+  assert.match(workflow, /hdiutil detach -force "\$target" >\/dev\/null 2>&1 && return 0/, '普通卸载失败后要强制卸载');
+  assert.match(workflow, /忽略清理失败继续校验/, '重试仍失败时不能把已通过的校验判成失败');
+});
+
 test('发布后核对 Release 资产数量与名单', () => {
   assert.match(workflow, /Verify published release assets/);
-  assert.match(workflow, /应有 26 个资产（24 包 \+ SHA256SUMS \+ update-manifest\.json）/);
+  assert.match(workflow, /expectedReleaseAssetCounts/, '资产总数必须集中由 expectedReleaseAssetCounts 给出');
+  assert.match(workflow, /应有 \$\(\$counts\.assets\) 个资产/, '不能写死 26，需按资产计数校验 26/30');
+  assert.match(workflow, /--expected-count/);
+  assert.match(workflow, /--with-delta/);
+  assert.match(workflow, /deltaNames/);
+  assert.doesNotMatch(workflow, /\$assets\.Count -ne 26/, '发布后校验不能写死 26 个资产');
   assert.match(workflow, /update-manifest\.json/);
   assert.match(workflow, /出现未登记资产/);
   assert.match(workflow, /GITHUB_STEP_SUMMARY/, '发布结果要写进 job summary');
@@ -158,7 +174,7 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   assert.equal(inventory.MAX_TEST_LINES, 400, '单文件测试行数上限固定为 400');
   // 基线数量必须写死：只断言 >0 时，删掉一整个测试文件仍然全绿，
   // 覆盖会静默退化。新增/删除测试文件时同步改这个数字。
-  assert.equal(result.count, 160, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
+  assert.equal(result.count, 180, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
 
   // .gitignore 必须保留白名单与临时脚本前缀，否则规则随一次提交失效。
   const ignore = read('.gitignore');

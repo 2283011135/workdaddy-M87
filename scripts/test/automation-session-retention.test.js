@@ -127,68 +127,6 @@ test('清理空壳会话：只读预览列清单并截断 100 条，确认后才
   assert.equal(big.calls.softDelete[0].reason, '清理空壳会话'); assert.equal(big.calls.recordPruned.length, 1, '登记回收站账本');
 });
 
-function retentionUiSandbox(initial = 'off') {
-  const calls = { api: [], toasts: [], confirms: [], refreshed: 0 };
-  const select = { value: initial, disabled: false };
-  const cleanBtn = { disabled: false };
-  let apiImpl = () => Promise.resolve({ ok: true });
-  const sandbox = {
-    retentionSelect: select, cleanEmptyButton: cleanBtn, retentionBusy: false, retentionIsCodeDaddy: false,
-    automationState: { retentionValue: initial }, wbsCleanupTr: (value) => value,
-    previewEnsureAccounts: () => Promise.resolve([{ uid: 'U1', nickname: '甲' }]),
-    previewAccountLabel: (uid, accounts) => { const hit = accounts.find((item) => item.uid === uid); return hit ? hit.nickname : '未知账号'; },
-    wbsFormatListTime: (ms) => (ms ? '2026/12/01 10:00' : ''),
-    wbsConfirm: (opts) => { calls.confirms.push(opts); },
-    toast: (msg, isError) => calls.toasts.push({ msg, isError }),
-    root: {}, refreshSessionsSilently: () => { calls.refreshed += 1; },
-    api: (url, opts) => { const body = opts && opts.body ? JSON.parse(opts.body) : null; calls.api.push({ url, body }); return apiImpl(url, body); },
-    Promise, JSON, Error, Object, Number, String, Array,
-  };
-  vm.createContext(sandbox);
-  const start = injectSource.indexOf('      function applyRetentionState() {');
-  const end = injectSource.indexOf("      if (retentionSelect) retentionSelect.addEventListener('change', saveAutomationRetention);", start);
-  assert.ok(start > 0 && end > start, '自动化保留 UI 函数必须可定位');
-  vm.runInContext(injectSource.slice(start, end), sandbox, { filename: 'inject-retention-ui.js' });
-  return { sandbox, select, cleanBtn, calls, setApi: (fn) => { apiImpl = fn; } };
-}
-
-test('自动化会话保留 UI：先预览再确认，取消恢复原档，无待清理与失败有明确状态', async () => {
-  const h = retentionUiSandbox();
-  h.setApi((url, body) => {
-    if (body && body.preview) return Promise.resolve({ ok: true, total: 12, items: [{ id: 's1', userId: 'U1', updatedAt: 1764554400000, cascade: true }, { id: 's2', userId: 'U1' }] });
-    if (body && body.confirm) return Promise.resolve({ ok: true, pruned: 3 });
-    return Promise.resolve({ ok: true });
-  });
-  h.select.value = '2'; h.sandbox.saveAutomationRetention();
-  assert.equal(h.sandbox.retentionBusy, true); assert.equal(h.select.disabled, true); assert.equal(h.cleanBtn.disabled, true);
-  await flush();
-  assert.deepEqual(h.calls.api[0], { url: '/api/automations/session-retention', body: { enabled: true, keep: 2, preview: true } });
-  const confirm = h.calls.confirms[0]; assert.equal(h.calls.confirms.length, 1);
-  assert.equal(confirm.title, '调整自动化会话保留'); assert.equal(confirm.okText, '清理并保存'); assert.ok(confirm.lines.includes('将清理 12 个旧会话'));
-  assert.deepEqual(confirm.list.map((item) => item.title), ['自动化任务会话 s1', '自动化任务会话 s2']);
-  assert.match(confirm.list[0].sub, /所属账号 甲 修改于 2026\/12\/01 10:00 同源副本/); assert.equal(confirm.listMore, '仅列出前 2 个 共 12 个');
-  confirm.onCancel();
-  assert.equal(h.select.value, 'off', '取消恢复原档位'); assert.equal(h.sandbox.retentionBusy, false);
-  h.select.value = '2'; h.sandbox.saveAutomationRetention(); await flush();
-  const confirmPromise = h.calls.confirms[1].onConfirm();
-  assert.ok(confirmPromise && typeof confirmPromise.then === 'function');
-  await confirmPromise; await flush();
-  assert.deepEqual(h.calls.api[2].body, { enabled: true, keep: 2, confirm: true });
-  assert.equal(h.calls.toasts[0].msg, '自动化会话保留最近 2 次'); assert.equal(h.calls.toasts[1].msg, '已清理 3 个旧会话'); assert.equal(h.calls.refreshed, 1);
-
-  const direct = retentionUiSandbox();
-  direct.setApi((url, body) => Promise.resolve(body && body.preview ? { ok: true, items: [], total: 0 } : { ok: true }));
-  direct.select.value = '3'; direct.sandbox.saveAutomationRetention(); await flush();
-  assert.equal(direct.calls.confirms.length, 0, '没有待清理项不弹确认'); assert.deepEqual(direct.calls.api[1].body, { enabled: true, keep: 3 });
-
-  const failed = retentionUiSandbox();
-  failed.setApi(() => Promise.resolve({ ok: false }));
-  failed.select.value = '2'; failed.sandbox.saveAutomationRetention(); await flush();
-  assert.equal(failed.select.value, 'off'); assert.equal(failed.sandbox.retentionBusy, false); assert.equal(failed.calls.toasts[0].msg, '读取清理清单失败 请稍后重试');
-  const busy = retentionUiSandbox(); busy.sandbox.retentionBusy = true; busy.select.value = '4'; busy.sandbox.saveAutomationRetention();
-  assert.equal(busy.select.value, 'off'); assert.equal(busy.calls.api.length, 0, '忙碌时不发请求');
-});
-
 function transcriptSandbox(options = {}) {
   const start = daemonSource.indexOf('async function transcriptFileState(file) {');
   const end = daemonSource.indexOf('function startAutomationRun(task, event = null) {', start);
@@ -265,8 +203,58 @@ test('daemon 与面板接线：记录、清理、回收站到期删除与 CodeDa
   assert.match(daemonSource, /!result\.hard\) \{[\s\S]{0,160}recordPruned/);
   const purgeBlock = daemonSource.slice(daemonSource.indexOf('async function purgeSoftDeletedSessions'), daemonSource.indexOf('async function purgeSoftDeletedSessions') + 1600);
   assert.match(purgeBlock, /跳过归属不明的回收站会话[\s\S]{0,160}?continue;/);
-  assert.match(injectSource, /id="wbs-auto-retention-select"/); assert.match(injectSource, /id="wbs-auto-clean-empty"/);
-  for (const value of ['off', '0', '1', '2', '3', '4', '5']) assert.match(injectSource, new RegExp('<option value="' + value + '">'));
-  assert.match(injectSource, /api\('\/api\/automations\/session-retention'\)/); assert.match(injectSource, /api\('\/api\/sessions\/cleanup-empty', \{/);
-  assert.match(injectSource, /retentionIsCodeDaddy[\s\S]{0,220}该客户端没有回收站/); assert.match(injectSource, /7 天后永久删除/);
+  assert.doesNotMatch(injectSource, /wbs-auto-retention-select|wbs-auto-clean-empty/, '注入式自动化会话保留与空壳清理入口已移除');
+  assert.doesNotMatch(injectSource, /retentionIsCodeDaddy/, '不再保留注入式会话保留文案分支');
+  assert.match(daemonSource, /cleanupRoutineCloudSessionsForRun\(id\)/, '运行结束自动清理本次新建的云端会话');
+});
+
+function cloudCleanupSandbox() {
+  const start = daemonSource.indexOf('/** 用账号备份凭据删除一个云端会话');
+  const end = daemonSource.indexOf('\nlet accountSwitchInProgress = false;', start);
+  assert.ok(start > 0 && end > start, '云端会话清理函数必须可定位');
+  const calls = { deleted: [], removed: [], logs: [] };
+  let entries = [
+    { id: 'u1:conv-1', accountUid: 'u1', conversationId: 'conv-1', runId: 'run-1' },
+    { id: 'u2:conv-2', accountUid: 'u2', conversationId: 'conv-2', runId: 'run-1' },
+    { id: 'u3:conv-3', accountUid: 'u3', conversationId: 'conv-3', runId: 'run-2' },
+  ];
+  const sandbox = {
+    DATA_DIR: '/data',
+    fs: { existsSync: () => true },
+    accountBackupFile: (uid) => 'backup-' + uid,
+    readAccountBackupToken: () => ({ token: 'tk' }),
+    credentialRejectionKnown: () => false,
+    recoverRejectedAccountFromLocalChain: () => false,
+    PROFILE: { apiHost: 'https://www.workbuddy.cn' },
+    apiHostForToken: (token, fallback) => fallback,
+    withAccountAuthRetry: async (uid, token, run) => run(token),
+    deleteGrowthCloudConversation: async (token, options) => {
+      calls.deleted.push({ token, ...options });
+      if (options.conversationId === 'conv-2') throw new Error('删除失败');
+      return { ok: true, alreadyDeleted: false };
+    },
+    listCloudSessions: () => entries.slice(),
+    deleteCloudSession: (dir, id) => { calls.removed.push(id); entries = entries.filter((e) => e.id !== id); return { removed: true }; },
+    log: (line) => calls.logs.push(String(line)),
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(daemonSource.slice(start, end) +
+    '\nthis.deleteRoutineCloudConversation = deleteRoutineCloudConversation;' +
+    '\nthis.cleanupRoutineCloudSessionsForRun = cleanupRoutineCloudSessionsForRun;', sandbox);
+  return { sandbox, calls, getEntries: () => entries };
+}
+
+test('运行结束自动清理本次新建的云端会话 失败保留账本条目', async () => {
+  const h = cloudCleanupSandbox();
+  const result = await h.sandbox.cleanupRoutineCloudSessionsForRun('run-1');
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { cleaned: 1, failed: 1 });
+  assert.deepEqual(h.calls.deleted.map((c) => [c.apiHost, c.conversationId, c.token]), [
+    ['https://www.workbuddy.cn', 'conv-1', 'tk'],
+    ['https://www.workbuddy.cn', 'conv-2', 'tk'],
+  ], '只清理本次运行创建的云端会话');
+  assert.deepEqual(h.calls.removed, ['u1:conv-1'], '删除成功才移除账本 失败保留');
+  assert.deepEqual(h.getEntries().map((e) => e.id), ['u2:conv-2', 'u3:conv-3']);
+  assert.ok(h.calls.logs.some((line) => /自动清理云端会话失败/.test(line)) && h.calls.logs.some((line) => /已删除=1 失败=1/.test(line)));
+  assert.deepEqual(JSON.parse(JSON.stringify(await h.sandbox.cleanupRoutineCloudSessionsForRun(''))), { cleaned: 0, failed: 0 });
+  await assert.rejects(() => h.sandbox.deleteRoutineCloudConversation('u1', ''), /云端会话 ID 无效/);
 });

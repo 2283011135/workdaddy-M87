@@ -295,3 +295,41 @@ test('打包与接线：三平台携带插件目录，daemon 提供 CLI 端点',
   const cmdSource = fs.readFileSync(path.join(rootDir, 'Install-CodeBuddy-Plugin.cmd'), 'utf8');
   assert.doesNotMatch(cmdSource, /[^\x00-\x7F]/);
 });
+test('桥接：较新 CLI 登录文件与 daemon 切号失败都不得被旧链覆盖', async (t) => {
+  const dir = tempDir(t, 'wdd-cli-guard-');
+  const source = path.join(dir, 'wdd.info'), target = path.join(dir, 'cli.info');
+  const older = { account: { uid: 'u1' }, auth: { accessToken: 'a-old', refreshToken: 'r-old', lastRefreshTime: 1000, expiresAt: 5000 } };
+  const newer = { account: { uid: 'u1' }, auth: { accessToken: 'a-new', refreshToken: 'r-new', lastRefreshTime: 2000, expiresAt: 6000 } };
+  fs.writeFileSync(source, JSON.stringify(older));
+  fs.writeFileSync(target, JSON.stringify(newer));
+  const guarded = bridge.syncCliAuthFile({ source, target });
+  assert.equal(guarded.synced, false);
+  assert.equal(guarded.reason, 'target-newer');
+  assert.equal(fs.readFileSync(target, 'utf8'), JSON.stringify(newer), '较新 CLI 登录文件不得被旧链覆盖');
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/accounts') { res.end(JSON.stringify({ ok: true, current: { uid: 'u1' }, accounts: [{ uid: 'u1', nickname: '小红' }] })); return; }
+    res.end(JSON.stringify({ ok: false, error: 'switch failed' }));
+  });
+  const port = await listen(server, t);
+  const ctx = { port, token: 'test-token', dataDir: dir, ping: { authFile: source }, cliAuthTarget: target };
+  await assert.rejects(bridge.runSwitch(ctx, { uid: 'u1' }), /switch failed/);
+  assert.equal(fs.readFileSync(target, 'utf8'), JSON.stringify(newer), 'daemon 切号失败不得覆盖 CLI 登录文件');
+});
+test('桥接：新版 daemon 明确 cliAuthSynced false 时不退回原始字节覆盖', async (t) => {
+  const dir = tempDir(t, 'wdd-cli-synced-false-');
+  const wddAuth = path.join(dir, 'wdd.info'), cliTarget = path.join(dir, 'cli.info');
+  const original = JSON.stringify({ account: { uid: 'u1' }, auth: { refreshToken: 'r-original', lastRefreshTime: 9000 }, id: 'Tencent-Cloud.genie-ide-cn' });
+  fs.writeFileSync(cliTarget, original);
+  fs.writeFileSync(wddAuth, JSON.stringify({ account: { uid: 'u2' }, auth: { refreshToken: 'r-host', lastRefreshTime: 1000 } }));
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/accounts') { res.end(JSON.stringify({ ok: true, current: { uid: 'u1' }, accounts: [{ uid: 'u1', nickname: '小红' }] })); return; }
+    res.end(JSON.stringify({ ok: true, uid: 'u1', cliAuthSynced: false, cliAuthFile: cliTarget, cliAuthError: 'current-newer' }));
+  });
+  const port = await listen(server, t);
+  const ctx = { port, token: 'test-token', dataDir: dir, ping: { authFile: wddAuth }, cliAuthTarget: cliTarget };
+  const out = await bridge.runSwitch(ctx, { uid: 'u1' });
+  assert.equal(out.cliAuthSynced, false);
+  assert.equal(fs.readFileSync(cliTarget, 'utf8'), original, '新 daemon 报未同步时不得用宿主镜像覆盖 CLI 登录文件');
+});

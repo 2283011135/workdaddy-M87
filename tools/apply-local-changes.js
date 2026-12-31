@@ -245,6 +245,19 @@ replaceOnce(
   "test('桥接：解析并同步官方 CLI 登录文件，切号保留 daemon 对齐格式', { skip: process.platform !== 'win32' ? '仅 Windows 路径语义适用' : false }, async (t) => {",
   'Windows 路径语义跳过: 桥接脚本 CLI 登录文件路径'
 );
+
+replaceOnce(
+  'scripts/test/gitee-publish-local.test.js',
+  "  git(dir, ['init', '-q', '--bare', bare]);",
+  "  // 系统 git 默认分支为 main 时 bare 仓库 HEAD 会悬空：固定 master 与测试推送的分支一致。\n  git(dir, ['-c', 'init.defaultBranch=master', 'init', '-q', '--bare', bare]);",
+  'Gitee 测试 bare 默认分支'
+);
+replaceOnce(
+  'scripts/test/update-maintenance-lock.test.js',
+  "test('5.14.2 官方 stub-heal 辅助进程不阻塞启动与更新停止，回滚先校验备份', () => {",
+  "test('5.14.2 官方 stub-heal 辅助进程不阻塞启动与更新停止，回滚先校验备份', { skip: process.platform !== 'win32' ? '仅 Windows PowerShell 语义适用' : false }, () => {",
+  'Windows PowerShell 跳过: stub-heal 辅助进程'
+);
 // 9) 本仓库最新版入口：关于页「下载本仓库最新版」查询自有仓库的 local 修订 Release。
 function insertWithGuard(rel, anchor, addition, guard, label, before) {
   const text = read(rel);
@@ -302,7 +315,7 @@ async function queryLocalRelease(force) {
 insertWithGuard('scripts/daemon.js', 'function handleApi(req, res) {', LOCAL_RELEASE_FN, 'async function queryLocalRelease(force) {', '本仓库 Release 查询函数', true);
 insertWithGuard(
   'scripts/daemon.js',
-  '  // 自动更新：检查（GET /api/update-check，force=1 手动刷新，受 60 秒最小间隔约束）→ 下载（POST /api/update-download）→ 状态（GET /api/update-status）→ 安装（POST /api/update-apply）',
+  '  // 自动更新：检查（GET /api/update-check，force=1 手动刷新，受 60 秒最小间隔约束）→ 状态（GET /api/update-status）→ 一键安装（POST /api/update-install，服务端计划 delta → runtime → full）；旧 POST /api/update-download、/api/update-apply 保留兼容',
   String.raw`  // 本仓库最新版：查询 2283011135 的 local 修订 Release，供关于页「下载本仓库最新版」按钮使用。
   if (req.method === 'GET' && p === '/api/local-release') {
     const forceLocal = url.searchParams.get('force') === '1';

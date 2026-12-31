@@ -3,6 +3,7 @@
 // 本地 Gitee 发布：资产核对、摘要复用/回退、上传顺序、标签安全与分片下载。
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -10,7 +11,7 @@ const path = require('node:path');
 const test = require('node:test');
 const {
   parseArgs, resolveToken, fetchGithubRelease, planGiteeAssets, resolvePublishAssets,
-  parseRemoteTagMap, buildMirrorRefspecs, fetchGiteeLogin, main, downloadToFile,
+  parseRemoteTagMap, buildMirrorRefspecs, mirrorRefsToGitee, fetchGiteeLogin, main, downloadToFile,
 } = require('../gitee-publish-local.js');
 const { CHECKSUM_ASSET } = require('../gitee-release-sync.js');
 
@@ -151,6 +152,74 @@ test('标签与分支同步：同提交跳过、缺失推送、不同提交拒�
   assert.throws(() => buildMirrorRefspecs({ remoteTags: remote, branchRefs: [], tagNames: ['v2'], localPeel }), /拒绝覆盖/);
 });
 
+test('分支同步：远端领先与同提交跳过、分叉拒绝覆盖', () => {
+  const older = '1'.repeat(40); const ahead = '2'.repeat(40); const forked = '3'.repeat(40);
+  const common = {
+    remoteTags: new Map(), tagNames: ['v3'], localPeel: () => '5'.repeat(40),
+    branchRefs: ['refs/remotes/origin/master', 'refs/remotes/origin/m87', 'refs/remotes/origin/HEAD'],
+  };
+  const { refspecs, skippedBranches } = buildMirrorRefspecs({
+    ...common,
+    remoteBranches: new Map([['refs/heads/master', ahead], ['refs/heads/m87', older]]),
+    localBranchOid: () => older,
+    isAncestor: (a, b) => a === older && b === ahead,
+  });
+  assert.deepEqual(skippedBranches, ['refs/heads/master', 'refs/heads/m87']);
+  assert.deepEqual(refspecs, ['refs/tags/v3:refs/tags/v3']);
+  assert.throws(() => buildMirrorRefspecs({
+    ...common, branchRefs: ['refs/remotes/origin/master'], tagNames: [],
+    remoteBranches: new Map([['refs/heads/master', ahead]]),
+    localBranchOid: () => forked, isAncestor: () => false,
+  }), /分支 refs\/heads\/master 在 Gitee 与本地分叉，拒绝覆盖/);
+});
+
+test('镜像同步遇到 Gitee 已领先的分支跳过回退并继续推送标签', (t) => {
+  const dir = tempDir(t);
+  const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const bare = path.join(dir, 'gitee.git');
+  const local = path.join(dir, 'local');
+  const other = path.join(dir, 'other');
+  fs.mkdirSync(local); fs.mkdirSync(other);
+  // 系统 git 默认分支为 main 时 bare 仓库 HEAD 会悬空：固定 master 与测试推送的分支一致。
+  git(dir, ['-c', 'init.defaultBranch=master', 'init', '-q', '--bare', bare]);
+  const initWork = (cwd) => {
+    git(cwd, ['init', '-q']);
+    git(cwd, ['config', 'user.email', 'test@example.test']);
+    git(cwd, ['config', 'user.name', 'Test']);
+  };
+  const commit = (cwd, name) => {
+    fs.writeFileSync(path.join(cwd, 'file.txt'), name);
+    git(cwd, ['add', 'file.txt']);
+    git(cwd, ['commit', '-q', '-m', name]);
+    return git(cwd, ['rev-parse', 'HEAD']);
+  };
+  initWork(local);
+  const base = commit(local, 'base');
+  git(local, ['push', '-q', bare, 'HEAD:refs/heads/master', 'HEAD:refs/heads/m87']);
+  git(local, ['update-ref', 'refs/remotes/origin/master', base]);
+  git(local, ['update-ref', 'refs/remotes/origin/m87', base]);
+  git(local, ['tag', 'v1', base]);
+  git(other, ['clone', '-q', bare, '.']);
+  git(other, ['config', 'user.email', 'test@example.test']);
+  git(other, ['config', 'user.name', 'Test']);
+  const ahead = commit(other, 'gitee-ahead');
+  git(other, ['push', '-q', 'origin', 'HEAD:master']);
+
+  const synced = mirrorRefsToGitee({ repoUrl: bare, login: 'x', token: 'y', cwd: local, log: () => {} });
+  assert.equal(synced.pushed, 1, '只推送本地缺失的 tag');
+  assert.deepEqual(new Set(synced.skippedBranches), new Set(['refs/heads/master', 'refs/heads/m87']));
+  assert.equal(git(bare, ['rev-parse', 'refs/heads/master']), ahead, 'Gitee 领先分支未被回退');
+  assert.equal(git(bare, ['rev-parse', 'refs/tags/v1']), base, '缺失标签已推送');
+
+  const forked = commit(local, 'local-fork');
+  git(local, ['update-ref', 'refs/remotes/origin/master', forked]);
+  assert.throws(
+    () => mirrorRefsToGitee({ repoUrl: bare, login: 'x', token: 'y', cwd: local, log: () => {} }),
+    /分支 refs\/heads\/master 在 Gitee 与本地分叉，拒绝覆盖/
+  );
+  assert.equal(git(bare, ['rev-parse', 'refs/heads/master']), ahead);
+});
+
 test('远端校验：Gitee 令牌属主与 GitHub Release 错误', async () => {
   const login = await fetchGiteeLogin({
     api: 'https://gitee.test/api/v5', token: 'tok',
@@ -263,4 +332,67 @@ test('服务器不支持 Range 时回退整文件单连接下载', async (t) => 
   assert.ok(seen.some((item) => item.startsWith('bytes=')));
   assert.equal(seen[seen.length - 1], 'no-range');
   assert.deepEqual(fs.readdirSync(dir), ['asset.bin']);
+});
+test('Delta 资产：来源校验 0/4、预算在清单前裁剪全部 delta、清单保留 from 并按实际文件重算', async (t) => {
+  const deltaNames = PRODUCTS.map((p) => `${p}-Delta-${VERSION}.zip`);
+  const baseAssets = ASSETS.map((name) => ({ name, size: 100, digest: 'sha256:' + '0'.repeat(64), browser_download_url: 'https://example.test/' + name }));
+  const deltaAssets = deltaNames.map((name) => ({ name, size: 1024, digest: 'sha256:' + '0'.repeat(64), browser_download_url: 'https://example.test/' + name }));
+  const release = fakeRelease({ assets: baseAssets.concat(deltaAssets) });
+  const plan = planGiteeAssets({ release, version: VERSION, platforms: 'windows,macos', deltaFrom: '5.2.0.9' });
+  assert.equal(plan.names.length, 20, '16 基础 + 4 delta');
+  assert.deepEqual(plan.deltaNames, deltaNames.slice().sort());
+  assert.equal(plan.deltaFrom, '5.2.0.9');
+  const partial = fakeRelease({ assets: release.assets.filter((asset) => asset.name !== deltaNames[0]) });
+  assert.throws(() => planGiteeAssets({ release: partial, version: VERSION, platforms: 'windows,macos', deltaFrom: '5.2.0.9' }), /0 或 4/);
+  const noFrom = planGiteeAssets({ release, version: VERSION, platforms: 'windows,macos' });
+  assert.deepEqual([noFrom.deltaNames.length, noFrom.deltaDropped, noFrom.deltaReason], [0, true, 'delta-from-invalid']);
+  const tight = planGiteeAssets({ release, version: VERSION, platforms: 'windows,macos', deltaFrom: '5.2.0.9', maxBytes: 2000 });
+  assert.deepEqual([tight.deltaNames.length, tight.deltaDropped, tight.deltaReason, tight.names.length], [0, true, 'delta-budget-exceeded', 16]);
+  const hugeRelease = fakeRelease({ assets: release.assets.map((asset) => asset.name === deltaNames[0] ? { ...asset, size: 101 * 1024 * 1024 } : asset) });
+  const perAsset = planGiteeAssets({ release: hugeRelease, version: VERSION, platforms: 'windows,macos', deltaFrom: '5.2.0.9', maxBytes: 2 * 1024 * 1024 * 1024 });
+  assert.deepEqual([perAsset.deltaNames.length, perAsset.deltaReason], [0, 'delta-single-asset-limit']);
+  const dir = tempDir(t);
+  const localDir = path.join(dir, 'local');
+  fs.mkdirSync(localDir);
+  const payloads = new Map(plan.names.map((name) => [name, Buffer.from('gitee-local-delta:' + name)]));
+  for (const name of plan.names) fs.writeFileSync(path.join(localDir, name), payloads.get(name));
+  const assetsByName = new Map(plan.names.map((name) => [name, {
+    name, size: payloads.get(name).length + 7, digest: 'sha256:' + 'f'.repeat(64), browser_download_url: 'https://example.test/' + name,
+  }]));
+  const result = await resolvePublishAssets({
+    options: { assetDirs: [localDir], fromGithub: false, dryRun: false },
+    plan: { ...plan, assetsByName }, tag: TAG, assetDirs: [localDir], cacheDir: path.join(dir, 'cache'), log: () => {},
+    fetchImpl: async () => { throw new Error('显式本地目录不应下载'); },
+  });
+  const manifest = JSON.parse(fs.readFileSync(result.manifestPath, 'utf8'));
+  const cnDelta = manifest.products['workbuddy-cn'].windows.delta;
+  assert.equal(cnDelta.asset, deltaNames[0]);
+  assert.equal(cnDelta.from, '5.2.0.9');
+  assert.equal(cnDelta.sha256, sha256(payloads.get(deltaNames[0])), 'delta 摘要按 Gitee 实际上传文件重算');
+  assert.equal(cnDelta.size, payloads.get(deltaNames[0]).length);
+  assert.equal(result.files.length, 22, '20 个包 + update-manifest + SHA256SUMS');
+  assert.ok(fs.readFileSync(result.checksumPath, 'utf8').includes(sha256(payloads.get(deltaNames[0])) + '  ' + deltaNames[0]));
+});
+test('--from-github 镜像 4 个 Delta 资产：字节原样下载，Gitee 清单保留 from 并重算摘要', async (t) => {
+  const dir = tempDir(t);
+  const setup = `WorkDaddy-CN-Setup-${VERSION}.exe`;
+  const deltaNames = PRODUCTS.map((p) => `${p}-Delta-${VERSION}.zip`);
+  const names = [setup].concat(deltaNames);
+  const payloads = new Map(names.map((name) => [name, Buffer.from('github-mirror:' + name)]));
+  const assetsByName = new Map(names.map((name) => [name, {
+    name, size: payloads.get(name).length, digest: 'sha256:' + sha256(payloads.get(name)),
+    browser_download_url: 'https://example.test/release/' + name,
+  }]));
+  const plan = { version: VERSION, names: names.slice().sort(), baseNames: [setup], deltaNames: deltaNames.slice().sort(), deltaFrom: '5.2.0.9', assetsByName };
+  const downloads = [];
+  const result = await resolvePublishAssets({
+    options: { assetDirs: [], fromGithub: true, dryRun: false }, plan, tag: TAG, assetDirs: [], cacheDir: path.join(dir, 'cache'), log: () => {},
+    fetchImpl: async (url) => { downloads.push(path.basename(String(url))); return new Response(payloads.get(path.basename(String(url))), { status: 200 }); },
+  });
+  assert.equal(downloads.length, 5, '基础 Setup 与 4 个 Delta 全部从 GitHub 下载');
+  for (const name of deltaNames) assert.ok(fs.readFileSync(path.join(dir, 'cache', name)).equals(payloads.get(name)), '镜像字节与来源一致: ' + name);
+  const manifest = JSON.parse(fs.readFileSync(result.manifestPath, 'utf8'));
+  assert.equal(manifest.products['codebuddy-intl'].windows.delta.from, '5.2.0.9');
+  assert.equal(manifest.products['workbuddy-cn'].windows.delta.sha256, sha256(payloads.get(deltaNames[0])));
+  assert.equal(result.files.length, 7, '5 个下载包 + update-manifest + SHA256SUMS');
 });

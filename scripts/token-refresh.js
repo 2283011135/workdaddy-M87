@@ -24,9 +24,23 @@ function shouldRefreshAccessToken(auth, now = Date.now(), thresholdMs = DAY_MS) 
 
 // 服务端明确拒绝这份凭据：重试没有意义，只能重新登录。
 // 官方返回形如 `12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)`。
-const AUTH_REJECTED_PATTERN = /(^|\D)(401|403)(\D|$)|invalid_grant|revoked|unauthorized/i;
-function isAuthRejectedError(message) {
-  return AUTH_REJECTED_PATTERN.test(String(message || ''));
+// 只有 HTTP 401/403 或明确的服务端拒绝语义才算吊销；网络错误、超时、429 限流与 5xx
+// 即使消息里偶然出现 401/403（端口、重试秒数）也不能升级为永久吊销。
+const AUTH_REJECTED_STATUS = new Set([401, 403]);
+const EXPLICIT_REVOCATION = /invalid_grant|refresh token revoked|token revoked|invalid refresh token|token expired|unauthorized/i;
+const STATUS_REJECTION = /\bhttp\s+(401|403)\b|(?:^|\D)(401|403)(?![0-9a-zA-Z])/i;
+const TRANSIENT_ERROR_PATTERN = /(econn|etimedout|enotfound|eai_again|socket hang up|fetch failed|aborted|timeout|超时|网络|retry in \d+\s*s|too many requests|rate limit|限流|429)/i;
+function isAuthRejectedError(message, status, code) {
+  const text = String(message || '');
+  const codes = [status, code].map(Number).filter((value) => Number.isFinite(value) && value > 0);
+  const rejectedCode = codes.find((value) => AUTH_REJECTED_STATUS.has(value));
+  const explicit = EXPLICIT_REVOCATION.test(text);
+  // 明确吊销语义优先于瞬态文案；403 例外只覆盖不含吊销语义的纯限流。
+  if (rejectedCode === 403 && !explicit && /(too many requests|rate limit|限流|频繁)/i.test(text)) return false;
+  if (rejectedCode || explicit) return true;
+  if (codes.length && !codes.every((value) => value === 200)) return false;
+  if (TRANSIENT_ERROR_PATTERN.test(text)) return false;
+  return STATUS_REJECTION.test(text);
 }
 
 function responseMessage(payload, status) {
@@ -109,8 +123,9 @@ async function refreshAuthToken(auth, options = {}) {
   }
 
   const code = payload && typeof payload.code === 'number' ? payload.code : null;
+  const responseStatus = response && response.status ? response.status : null;
   if (!response || response.ok !== true || (code !== null && code !== 0 && code !== 200)) {
-    return { ok: false, auth: original, error: responseMessage(payload, response && response.status) };
+    return { ok: false, auth: original, error: responseMessage(payload, responseStatus), status: responseStatus, code };
   }
   const data = payload && payload.data && typeof payload.data === 'object' ? payload.data : {};
   const nextAccessToken = tokenValue(data, 'accessToken', 'access_token');
